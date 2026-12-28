@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import Enum
@@ -38,10 +38,14 @@ from ..models import (
     utcnow,
 )
 
+from .history import EVENT_CAP_BYTES, TEXT_MAX_BYTES, TITLE_MAX_BYTES, HistoryStore, cut_marked
 from .migrations import migrate
 
 LOG_CAP_BYTES = 5 * 1024 * 1024
 LOG_TRUNCATED_TEXT = "лог обрезан: превышен лимит 5 МБ"
+
+# Everything but the prompt and its input findings: they can be large and only `attempt_detail` needs them.
+_ATTEMPT_COLUMNS = ", ".join(Attempt.model_fields)
 
 _TASK_JSON = {"acceptance_criteria"}
 _TASK_BOOL = {"paused"}
@@ -87,10 +91,19 @@ LEFT JOIN attempts ia ON ia.id = f.introduced_attempt_id
 """
 
 
-class Database:
-    def __init__(self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES) -> None:
+class Database(HistoryStore):
+    """`redact` is applied to every text a step hands over (prompts, logs, events, findings, errors, diffs) before
+    the store cuts, saves or returns it. A caller that cuts text itself must redact first: half a token is not
+    recognised any more."""
+
+    def __init__(
+        self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES, *, event_cap_bytes: int = EVENT_CAP_BYTES,
+        redact: Callable[[str], str] = lambda text: text,
+    ) -> None:
         self._path = Path(path)
         self._log_cap_bytes = log_cap_bytes
+        self._event_cap_bytes = event_cap_bytes
+        self._redact = redact
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -98,6 +111,7 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         # attempt_id -> [bytes written, truncated]
         self._log_state: dict[int, list[Any]] = {}
+        self._event_state = {}
 
     def close(self) -> None:
         with self._lock:
@@ -331,14 +345,15 @@ class Database:
         return self.get_attempt(aid)  # type: ignore[return-value]
 
     def get_attempt(self, attempt_id: int) -> Attempt | None:
-        r = self._one("SELECT * FROM attempts WHERE id=?", (attempt_id,))
+        r = self._one(f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE id=?", (attempt_id,))
         return self._attempt(r) if r else None
 
     def list_attempts(self, task_id: int) -> list[Attempt]:
-        return [self._attempt(r) for r in self._all("SELECT * FROM attempts WHERE task_id=? ORDER BY id", (task_id,))]
+        rows = self._all(f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE task_id=? ORDER BY id", (task_id,))
+        return [self._attempt(r) for r in rows]
 
     def running_attempts(self) -> list[Attempt]:
-        rows = self._all("SELECT * FROM attempts WHERE status=? ORDER BY id", (AttemptStatus.running.value,))
+        rows = self._all(f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE status=? ORDER BY id", (AttemptStatus.running.value,))
         return [self._attempt(r) for r in rows]
 
     def interrupt_attempt(self, attempt_id: int) -> None:
@@ -353,7 +368,10 @@ class Database:
     def finish_step(
         self, attempt_id: int, result: StepResult, transition: Transition, task_updates: dict[str, Any]
     ) -> Task:
-        """Finish an attempt, store findings, move the task and enqueue notifications atomically."""
+        """Finish an attempt, store its findings and commit, move the task and enqueue notifications atomically."""
+        result, transition = self._scrub_model(result), self._scrub_model(transition)
+        summary = cut_marked(result.summary, TEXT_MAX_BYTES)
+        error = cut_marked(result.error, TEXT_MAX_BYTES) if result.error is not None else None
         with self._tx() as c:
             att = c.execute("SELECT task_id, status FROM attempts WHERE id=?", (attempt_id,)).fetchone()
             if att is None:
@@ -363,11 +381,13 @@ class Database:
             task_id = att["task_id"]
             c.execute(
                 "UPDATE attempts SET status=?, outcome=?, summary=?, error=?, cost_usd=?, finished_at=? WHERE id=?",
-                (AttemptStatus.finished.value, result.outcome.value, result.summary, result.error,
+                (AttemptStatus.finished.value, result.outcome.value, summary, error,
                  result.cost_usd, _now(), attempt_id),
             )
             for f in result.findings:
                 self._insert_finding(c, task_id, attempt_id, f)
+            if result.commit is not None:
+                self._insert_commit(c, task_id, attempt_id, result.commit)
             row = c.execute("SELECT title, cost_usd, pr_url FROM tasks WHERE id=?", (task_id,)).fetchone()
             fields: dict[str, Any] = {
                 "state": transition.new_state,
@@ -402,7 +422,8 @@ class Database:
             "INSERT INTO findings(task_id, attempt_id, severity, file, line, scenario, title, status, detail,"
             " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject, category)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, attempt_id, f.severity.value, f.file, f.line, f.scenario, f.title,
+            (task_id, attempt_id, f.severity.value, f.file, f.line, cut_marked(f.scenario, TEXT_MAX_BYTES),
+             cut_marked(f.title, TITLE_MAX_BYTES),
              FindingStatus.open.value, f.detail, a.commit, a.attempt_id, a.kind.value, a.snippet, a.commit_subject,
              f.category),
         )
@@ -445,9 +466,13 @@ class Database:
             return
         self._exec(f"UPDATE findings SET status=? WHERE id IN ({_marks(len(ids))})", (status.value, *ids))
 
-    def task_errors(self, task_id: int) -> list[ErrorReport]:
-        rows = self._all(_ERROR_SELECT + " WHERE f.task_id=? ORDER BY f.id DESC", (task_id,))
+    def _errors(self, where: str, params: Sequence[Any]) -> list[ErrorReport]:
+        """Newest first."""
+        rows = self._all(f"{_ERROR_SELECT} WHERE {where} ORDER BY f.id DESC", params)
         return [ErrorReport.model_validate(dict(r)) for r in rows]
+
+    def task_errors(self, task_id: int) -> list[ErrorReport]:
+        return self._errors("f.task_id=?", (task_id,))
 
     def errors_by_agent(self, project_id: int, agent_name: str) -> list[ErrorReport]:
         rows = self._all(
@@ -472,6 +497,7 @@ class Database:
         return st
 
     def append_log(self, attempt_id: int, stream: LogStream, text: str) -> LogLine | None:
+        text = self._scrub(text)
         with self._tx() as c:
             st = self._log_bytes(c, attempt_id)
             if st[1]:
@@ -499,19 +525,17 @@ class Database:
         return [LogLine.model_validate(dict(r)) for r in rows]
 
     def purge_logs(self, now: datetime, retention_days: int) -> None:
+        """Forget old logs and agent actions of tasks waiting for a person; prompts, commits and findings stay."""
         cutoff = _iso(now - timedelta(days=retention_days))
+        old = ("SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id"
+               " WHERE t.state IN ('HUMAN','BLOCKED') AND a.finished_at IS NOT NULL AND a.finished_at < ?")
         with self._tx() as c:
-            ids = [
-                r[0]
-                for r in c.execute(
-                    "SELECT a.id FROM attempts a JOIN tasks t ON t.id = a.task_id"
-                    " WHERE t.state IN ('HUMAN','BLOCKED') AND a.finished_at IS NOT NULL AND a.finished_at < ?",
-                    (cutoff,),
-                )
-            ]
-            c.execute(f"DELETE FROM logs WHERE attempt_id IN ({_marks(len(ids))})", ids)
+            ids = [r[0] for r in c.execute(old, (cutoff,))]
+            for table in ("logs", "attempt_events"):
+                c.execute(f"DELETE FROM {table} WHERE attempt_id IN ({old})", (cutoff,))
         for i in ids:
             self._log_state.pop(i, None)
+            self._event_state.pop(i, None)
 
     # ---- outbox ----
 
