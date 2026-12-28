@@ -94,7 +94,8 @@ class Service:
 
     def _default_githost(self) -> GitHost | None:
         if self.config.githost == "fake-file":  # test-only option, see Config.githost
-            assert self.config.fake_githost_path is not None
+            if self.config.fake_githost_path is None:
+                raise ValueError('githost = "fake-file" requires fake_githost_path')
             return FileGitHost(self.config.fake_githost_path)
         token = self.config.github_token()
         return GitHubHost(token, self._client()) if token else None
@@ -124,6 +125,8 @@ class Service:
     # ---- lifecycle ----
 
     async def run(self, stop: asyncio.Event) -> None:
+        if self.config.githost == "fake-file":
+            log.warning("TEST-ONLY fake git host active: pull requests go to %s, not GitHub", self.config.fake_githost_path)
         self.db.migrate()
         await self.engine.recover()
         await self.api.start()

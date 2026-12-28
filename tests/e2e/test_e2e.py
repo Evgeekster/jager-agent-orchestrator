@@ -68,35 +68,104 @@ async def test_second_project_needs_no_code_change(harness, git_remote, tmp_path
     assert "ao/task-" not in git_out(git_remote, "branch", "--list", f"ao/task-{t2}")
 
 
-async def test_follow_log_survives_restart(harness, git_remote):
+class DropProxy:
+    """Unix-socket proxy between a client and the service whose connections the test can cut."""
+
+    def __init__(self, path, upstream) -> None:
+        self.path, self.upstream = path, upstream
+        self.accepted = 0
+        self._server = None
+        self._writers: list[asyncio.StreamWriter] = []
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_unix_server(self._handle, path=str(self.path), limit=2**24)
+
+    async def _handle(self, reader, writer) -> None:
+        self.accepted += 1
+        try:
+            up_reader, up_writer = await asyncio.open_unix_connection(str(self.upstream), limit=2**24)
+        except OSError:
+            writer.close()
+            return
+        self._writers += [writer, up_writer]
+
+        async def pipe(src, dst) -> None:
+            try:
+                while data := await src.read(65536):
+                    dst.write(data)
+                    await dst.drain()
+            except (ConnectionError, asyncio.CancelledError):
+                pass
+            finally:
+                dst.close()
+
+        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+
+    def drop_connections(self) -> None:
+        for w in self._writers:
+            w.close()
+        self._writers.clear()
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            self._server = None
+        self.drop_connections()
+        self.path.unlink(missing_ok=True)
+
+
+async def _wait_until(cond, what: str, timeout: float = 20.0) -> None:
+    for _ in range(int(timeout / 0.05)):
+        if cond():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timeout waiting for {what}")
+
+
+async def test_follow_log_survives_disconnect_and_restart(harness, git_remote):
     env = dict(FAKE_CLAUDE_SEQUENCE="slow," + HAPPY, FAKE_CLAUDE_SLEEP="20")
     await harness.start_ready("sequence", **env)
     pid = await harness.save_project("demo", git_remote, [("tests", "make test")])
     tid = await harness.add_task(pid)
     attempt = await harness.wait_dev_logging(tid)
 
+    proxy = DropProxy(harness.root / "p.sock", harness.socket)
+    await proxy.start()
     seen: list[int] = []
 
     async def follow() -> None:
-        async for line in follow_log(harness.socket, attempt["id"], 0, reconnect_delay=0.1):
+        async for line in follow_log(proxy.path, attempt["id"], 0, reconnect_delay=0.1):
             seen.append(line.seq)
 
     follower = asyncio.create_task(follow())
     try:
-        for _ in range(200):  # received something over the live connection first
-            if len(seen) >= 2:
-                break
-            await asyncio.sleep(0.05)
-        assert len(seen) >= 2 and not follower.done()
+        # (a) the connection drops while the step is still writing; the service keeps running
+        await _wait_until(lambda: len(seen) >= 2, "two live lines")
+        assert proxy.accepted == 1 and not follower.done()
+        before = len(seen)
+        proxy.drop_connections()
+        await _wait_until(lambda: proxy.accepted >= 2, "the follower to reconnect")
+        await _wait_until(lambda: len(seen) > before, "a line received after the reconnect")
+        assert not follower.done() and harness.proc.poll() is None
+        assert seen == sorted(set(seen))
+
+        # (b) the service itself dies and comes back; the interrupted attempt ends the follower
+        await proxy.stop()
         harness.kill9()
         await harness.start_ready("sequence", **env)
-        await asyncio.wait_for(follower, 30)  # the attempt ends interrupted: follower drains and returns
+        accepted = proxy.accepted
+        await proxy.start()
+        await asyncio.wait_for(follower, 30)
+        assert proxy.accepted > accepted, "the follower must have reconnected to the new process"
     finally:
         follower.cancel()
+        await proxy.stop()
 
-    full = [ln["seq"] for ln in (await harness.call(p.LOG_READ, attempt_id=attempt["id"], from_seq=0, limit=5000))["lines"]]
-    assert seen == sorted(set(seen)), "seqs must be strictly increasing"
-    assert seen == full, "the follower must receive every stored line, no gaps"
+    page = await harness.call(p.LOG_READ, attempt_id=attempt["id"], from_seq=0, limit=5000)
+    full = [ln["seq"] for ln in page["lines"]]
+    assert page["attempt_status"] == "interrupted"
+    assert all(b == a + 1 for a, b in zip(seen, seen[1:])), "seqs must be strictly increasing without gaps"
+    assert seen == full, "the follower must receive every stored line"
     await harness.wait_state(tid, "HUMAN")
 
 
@@ -167,5 +236,11 @@ async def test_preexisting_finding_is_shown_as_such(harness, git_remote):
     errors = (await harness.call(p.TASK_ERRORS, task_id=tid))["errors"]
     [err] = [e for e in errors if e["file"] == "README.md"]
     assert err["attribution"] == "preexisting"
+    for key in ("introduced_attempt_id", "introduced_step", "introduced_agent_name",
+                "introduced_agent_role", "introduced_agent_model"):
+        assert err[key] is None, key
+    d = await harness.detail(tid)  # the blamed commit is the repo's own, not one made by an agent attempt
+    assert err["introduced_commit"] == d["task"]["base_commit"]
+    assert err["introduced_commit"] not in {a["commit_sha"] for a in d["attempts"]}
     out = await harness.ao("task", "errors", str(tid))
     assert "существовало до задачи" in out
