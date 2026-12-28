@@ -85,6 +85,7 @@ EVENTS_READ_DEFAULT_LIMIT = 100
 EVENTS_READ_MAX_LIMIT = 500
 HISTORY_DEFAULT_LIMIT = 50
 HISTORY_MAX_LIMIT = 200
+ERROR_CONTEXT_MAX_EVENTS = 100  # ErrorContext.file_events; the rest comes from attempt.events with `file`
 
 
 class ProtocolError(Exception):
@@ -175,7 +176,7 @@ class LogPage(BaseModel):
 
 class EventPage(BaseModel):
     events: list[AttemptEvent]
-    next_seq: int  # pass as from_seq; an empty page means there is nothing more yet
+    next_seq: int  # pass as from_seq; a page may be short to bound its size, only an empty one means the end
 
 
 class HistoryPage(BaseModel):

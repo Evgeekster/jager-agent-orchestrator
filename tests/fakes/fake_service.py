@@ -226,7 +226,13 @@ class FakeService(ServiceFacade):
         self._find(sec, Severity.critical, "Ключ доступа в коде", blame, dev, file="app/s3.py", line=5,
                    category="secret")
 
-        # 5: finished, with a pull request and a 2 MB diff
+        # ... and one caught by the scan before the commit: the attempt crashes, there is nothing to blame it on
+        t = self._new_task(1, "Отправка писем", TaskState.DEV, crashes=1)
+        dev = self._run(t, Step.DEV, crash, error="секрет в изменениях: app/mail.py:3 (ключ AWS)")
+        self._find(dev, Severity.critical, "Секрет в изменениях", AttributionKind.unknown, file="app/mail.py", line=3,
+                   category="secret", scenario="ключ AWS попал бы в историю ветки")
+
+        # finished, with a pull request and a 2 MB diff
         t = self._new_task(1, "Тестовые данные", TaskState.HUMAN,
                            pr_url="https://github.com/owner/cloud-emulator/pull/7")
         dev = self._run(t, Step.DEV, change=("data/fixtures.json", 1, ["{"]), diff=_big_diff())
@@ -437,7 +443,8 @@ class FakeService(ServiceFacade):
             found, e = self.attempts[f.attempt_id], self._error(f)
             items.append(item(
                 found, kind=HistoryKind.finding, ref=str(f.id), ts=found.finished_at, severity=f.severity,
-                title=f.title, file=f.file, line=f.line, security=found.step == Step.SECURITY, attribution=e.attribution,
+                title=f.title, file=f.file, line=f.line, attribution=e.attribution,
+                security=found.step == Step.SECURITY or f.category is not None,
                 agent_name=e.introduced_agent_name if e.attribution == AttributionKind.blame else None))
         for a in self.attempts.values():
             if a.outcome == Outcome.crash:
@@ -473,7 +480,8 @@ class FakeService(ServiceFacade):
             error=self._error(f), found_by=await self.get_attempt(f.attempt_id),
             commit=self.commits[by] if by is not None else None,
             introduced_by=await self.get_attempt(by) if by is not None else None,
-            file_events=[e for e in events if f.file and e.file == f.file], events_recorded=bool(events),
+            file_events=[e for e in events if f.file and e.file == f.file][:p.ERROR_CONTEXT_MAX_EVENTS],
+            events_recorded=bool(events),
         )
 
     # ---- ServiceFacade: service ----

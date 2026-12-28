@@ -68,6 +68,7 @@ STAGE1_STEPS = [DEV, CHECKS, REVIEW, SECURITY, PUBLISH]  # ordered: the default 
 MANDATORY_STEPS = set(STAGE1_STEPS); SECURITY is returnable; ROLE_FOR_STEP[SECURITY] = Role.security
 decide(..., block_reason: str | None = None)  # set -> BLOCKED at once, blocked_step=DEV, event "blocked"; returns/crashes unchanged
 retry_blocked(task)                            # tainted -> DEV; the engine also sets head_commit=None, tainted=False
+# Marking: the executor calls db.update_task(task.id, tainted=True), then returns StepResult(block_reason=...)
 
 # api/protocol.py, PROTOCOL_VERSION = 2; ServiceFacade gains
 get_attempt(attempt_id) -> AttemptDetail                                             # attempt.get
@@ -81,12 +82,16 @@ service_status() -> ServiceStatus                                               
 stop_service(force: bool) -> None   # service.stop; running step and not force -> invalid_state
 # Wire: request params have the names above. Replies: a model is returned as is (AttemptDetail, EventPage, CommitDetail,
 #   HistoryPage, ErrorContext, ServiceStatus); commit.list -> {"commits": [...]} oldest first; service.stop -> {}.
-# Limits: attempt.events 100, max 500; history.list 50, max 200. from_seq is inclusive, an empty page is the end so far.
+# Limits: attempt.events 100, max 500; history.list 50, max 200. from_seq is inclusive.
+#   read_events may return fewer than limit events to bound the reply size; only an empty page is the end so far.
+#   ErrorContext.file_events: the first ERROR_CONTEXT_MAX_EVENTS (100), the rest via attempt.events with file=.
+#   Both must keep the reply below MAX_REPLY_BYTES (an attempt may hold 20 MB of events; JSON escaping adds more).
 # commit.get: bad or ambiguous sha -> validation_error, none -> not_found. history.list: bad cursor -> validation_error.
-# HistoryItem.security = found by the SECURITY step; agent_name of a finding only when attribution is blame.
+# HistoryItem.security = found by the SECURITY step or category is set (the pre-commit secret scan); agent_name of a finding only when attribution is blame.
 # ErrorContext: checked_commit has commit and introduced_by (the UI labels it "виновник не установлен");
 #   preexisting/unknown have neither, and events_recorded is False.
 # Lines: requests up to MAX_REQUEST_BYTES (1 MiB), replies up to MAX_REPLY_BYTES (64 MiB); a larger reply -> internal.
+# service.stop: the service sends the reply before it goes down; clients treat ConnectionLost after it as success.
 
 # paths.py
 class Paths (frozen): config_file, env_file, state_dir, db, mirrors, clones, log_file, lock_file, socket

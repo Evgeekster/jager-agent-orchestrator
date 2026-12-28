@@ -59,13 +59,21 @@ def test_implementations_define_every_facade_method(impl, name):
     assert [(k, v.default) for k, v in got.items()] == [(k, v.default) for k, v in want.items()]
 
 
-async def test_unimplemented_service_methods_say_so(svc):
-    calls = [svc.get_attempt(1), svc.read_events(1, 0, 10), svc.list_commits(1), svc.get_commit("abcdef0"),
-             svc.list_history(), svc.error_context(1), svc.service_status(), svc.stop_service(False)]
+async def assert_not_implemented(*calls):
     for call in calls:
         with pytest.raises(p.ApiError) as e:
             await call
         assert e.value.code == p.INTERNAL
+
+
+async def test_history_methods_are_not_implemented_yet(svc):  # stream 3 deletes this test
+    await assert_not_implemented(
+        svc.get_attempt(1), svc.read_events(1, 0, 10), svc.list_commits(1), svc.get_commit("abcdef0"),
+        svc.list_history(), svc.error_context(1))
+
+
+async def test_service_control_is_not_implemented_yet(svc):  # stream 2 deletes this test
+    await assert_not_implemented(svc.service_status(), svc.stop_service(False))
 
 
 # ---- round trips ----
@@ -143,7 +151,8 @@ async def test_history_filters(client, fake):
     assert {i["task_id"] for i in await items(task_id=fake.two_round_task)} == {fake.two_round_task}
     assert {i["kind"] for i in await items(kind="crash")} == {"crash"}
     security = await items(security=True)
-    assert security and all(i["step"] == "SECURITY" and i["security"] for i in security)
+    assert security and all(i["security"] for i in security)
+    assert {i["step"] for i in security} == {"SECURITY", "DEV"}  # DEV: the scan before the commit found a secret
     assert not any(i["security"] for i in await items(security=False))
     by_dev = await items(agent="dev")
     assert by_dev and all(i["attribution"] in (None, "blame") for i in by_dev)  # nobody is blamed without proof

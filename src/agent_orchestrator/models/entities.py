@@ -366,7 +366,7 @@ class HistoryItem(BaseModel):
     title: str
     file: str | None = None
     line: int | None = None
-    security: bool = False  # found by the SECURITY step
+    security: bool = False  # found by the SECURITY step, or the finding has a category
     attribution: AttributionKind | None = None
 
 
@@ -377,7 +377,7 @@ class ErrorContext(BaseModel):
     found_by: AttemptDetail
     commit: CommitDetail | None = None
     introduced_by: AttemptDetail | None = None
-    file_events: list[AttemptEvent] = Field(default_factory=list)  # of introduced_by, touching error.file
+    file_events: list[AttemptEvent] = Field(default_factory=list)  # of introduced_by, touching error.file; capped
     events_recorded: bool = False  # False: purged or never recorded
 
 
