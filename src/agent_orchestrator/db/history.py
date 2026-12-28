@@ -60,7 +60,7 @@ CONTEXT_MAX_BYTES = 60 * 1024 * 1024  # the same, for a whole ErrorContext
 CONTEXT_MAX_EVENTS = 100
 HISTORY_TITLE_MAX = 500  # characters
 
-_COMMIT_COLUMNS = ", ".join(CommitRecord.model_fields)
+_COMMIT_COLUMNS = ", ".join(f for f in CommitRecord.model_fields if f != "replaced")
 _EVENT_TEXTS = ("payload", "file", "tool", "tool_use_id")  # every column whose size the agent controls
 _EVENT_SIZE = " + ".join(f"LENGTH(CAST(COALESCE({c}, '') AS BLOB))" for c in _EVENT_TEXTS) + " + ?"
 
@@ -348,16 +348,27 @@ class HistoryStore:
              commit.created_at.isoformat()),
         )
 
-    @staticmethod
-    def _commit(model: type[M], r: sqlite3.Row) -> M:
+    def _commit(self, model: type[M], r: sqlite3.Row, branch: set[str] | None = None) -> M:
         d = dict(r)
         d["files"] = json.loads(d["files"])
+        d["replaced"] = d["sha"] not in (self._branch(d["task_id"]) if branch is None else branch)
         return model.model_validate(d)
+
+    def _branch(self, task_id: int) -> set[str]:
+        """The task's own commits that its head leads back to."""
+        parents = dict(self._all("SELECT sha, parent FROM commits WHERE task_id=?", (task_id,)))
+        sha = self._one("SELECT head_commit FROM tasks WHERE id=?", (task_id,))[0]
+        found: set[str] = set()
+        while sha in parents and sha not in found:
+            found.add(sha)
+            sha = parents[sha]
+        return found
 
     def list_commits(self, task_id: int) -> list[CommitRecord]:
         """Oldest first, without diffs."""
         rows = self._all(f"SELECT {_COMMIT_COLUMNS} FROM commits WHERE task_id=? ORDER BY attempt_id", (task_id,))
-        return [self._commit(CommitRecord, r) for r in rows]
+        branch = self._branch(task_id) if rows else set()
+        return [self._commit(CommitRecord, r, branch) for r in rows]
 
     def find_commits(self, prefix: str) -> list[CommitDetail]:
         """Commits whose SHA starts with the hex string `prefix`; two are enough to know it is ambiguous."""

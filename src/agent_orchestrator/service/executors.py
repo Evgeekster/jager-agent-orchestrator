@@ -109,6 +109,15 @@ class _TooBig(Exception):
                 "либо создайте задачу поменьше")
 
 
+class _NotShown(Exception):
+    """The last check before a reviewer is paid: the diff he would get is not the change."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            f"проверяющий увидел бы не всё изменение ({what}), поэтому он не запущен и ничего не опубликовано. "
+            "Это ошибка сервиса, настройкой её не обойти: сообщите о ней; повтор поможет, если она случайная")
+
+
 def _kb(size: int) -> str:
     return f"{-(-size // 1024)} КБ"
 
@@ -302,8 +311,11 @@ class ReviewExecutor(_Base):
             for old, new in ranges:
                 diffs.append(await self.workspace.rendered_diff(ctx.project, task, old, new, room))
                 room = max(0, room - diffs[-1].size)
-            if (size := sum(d.size for d in diffs)) > limit:
+            if (size := sum(d.size for d in diffs)) > limit or not all(d.complete for d in diffs):
                 raise _TooBig(size, limit, dict(sum((Counter(d.sizes) for d in diffs), Counter())), only_history)
+            for (old, new), d in zip(ranges, diffs):
+                if (lost := await self.workspace.not_shown(ctx.project, task, old, new, d.text)) is not None:
+                    raise _NotShown(lost)
             return diffs
 
         [whole] = await fitting([(task.base_commit, reviewed)], False)  # type: ignore[list-item]
@@ -344,6 +356,9 @@ class ReviewExecutor(_Base):
             if not self._judged_too_big(task) and task.returns < ctx.project.max_returns:
                 return StepResult(outcome=Outcome.fail, summary=TOO_BIG, findings=[e.for_dev()])
             reason = e.for_owner(task.id)
+            return StepResult(outcome=Outcome.crash, error=reason, block_reason=reason, blocked_step=self.step)
+        except _NotShown as e:
+            reason = str(e)
             return StepResult(outcome=Outcome.crash, error=reason, block_reason=reason, blocked_step=self.step)
         request = RunRequest(
             snapshot=self._snapshot(ctx, snapshot),
@@ -465,8 +480,9 @@ class SecurityExecutor(ReviewExecutor):
         """No pattern knows this secret, so what the database keeps of it has to be masked by hand."""
         if not f.file or not f.line:
             return
-        commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
-        for _, sha in commits:  # the line may be meant in any of them
+        commits = [sha for _, sha in await self.workspace.branch_commits(ctx.project, task, reviewed)]
+        commits += [c.sha for c in self.db.list_commits(task.id) if c.replaced]  # type: ignore[arg-type]
+        for sha in commits:  # the line may be meant in any of them
             if line := await self.workspace.raw_line(ctx.project, task, sha, f.file, f.line):
                 await asyncio.to_thread(self.db.hide_line, task.id, line)
 

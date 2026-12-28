@@ -74,6 +74,7 @@ def test_mentions_and_placeholders_are_not_secrets(lines):
     keys.GITHUB + "example", keys.GITHUB + "x" * 20, "gh" + "p_your" + keys.BODY, keys.SLACK + "-your-token",
     keys.STRIPE + "0" * 16, keys.OPENAI + "-example", keys.AWS,
     "postgres://app:" + "Tr0ub4dor" + "example@db.prod/x", "postgres://app:" + "Tr0$ub4{dor@db.prod/x",
+    "postgres://a:$" + "uperS3cret@db.corp/x", "postgres://a:{" + "S3curePa9s}@db.corp/x", "postgres://a:$" + "PASS-Tr0ub4dor@db.corp/x",
     "postgres://app:" + "Tr0ub4dor" + "@db.myexample.com/x", "postgres://app:" + "Tr0ub4dor" + "@localhost.evil.com/x",
 ])
 def test_a_placeholder_word_beside_a_real_value_excuses_nothing(value):
@@ -87,6 +88,7 @@ def test_a_key_with_a_placeholder_word_in_its_lines_is_a_key():
 def test_more_placeholders_stay_quiet():
     lines = ["AKI" + "AI44QH8DHBEXAMPLE", "xox" + "b-your-slack-bot-token-here", "gh" + "p_" + "your_token_here".replace("_", "") * 3,
              "sk-" + "ant-your-api-key-goes-here", "xox" + "b-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx", "https://u:$PASS@h/", "https://u:{pw}@h/",
+             "https://u:${DB_PASS2}@h/", "https://u:{self.db_password}@h/", "https://u:{quote(password)}@h/", "https://u:{{password}}@h/",
              "https://u:changeme@h/", "https://u:Qw3rty9@[::1]:80/", "https://u:Qw3rty9@db.example.org/", "gl" + "pat-<your-token>"]
     assert scan_diff(diff("a", *lines), [], []) == []
 

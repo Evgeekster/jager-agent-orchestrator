@@ -75,8 +75,10 @@ def _commit_lines(c: dict) -> list[str]:
     out = [
         f"Коммит: {_line(c['sha'])}", f"Родитель: {_line(c['parent'])}", f"Заголовок: {_line(c['subject'])}",
         f"Агент: {_line(c['agent_name'])}, задача #{c['task_id']}, попытка #{c['attempt_id']}, {_time(c['created_at'])}",
-        f"Файлы{omitted}:",
     ]
+    if c.get("replaced"):
+        out.append("Заменён: этого коммита больше нет в ветке задачи, он не публикуется")
+    out.append(f"Файлы{omitted}:")
     for f in c["files"]:
         stat = "двоичный" if f["added"] is None else f"+{f['added']} -{f['deleted']}"
         out.append(f"  {_line(f['path'])}  {stat}")

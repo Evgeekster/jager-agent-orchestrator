@@ -9,9 +9,9 @@ import asyncio
 import contextlib
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from pydantic import BaseModel
 
@@ -33,8 +33,10 @@ from agent_orchestrator.security.secrets import OWN_TOKEN, OwnTokenSearch, Secre
 from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxProcess, SandboxSpec, without_noise
 
 from . import git
+from .shown import DiffLedger, declared, not_shown
 from .worktree import remove_special, remove_tree, scan
 
+T = TypeVar("T")
 BASE_COMMIT_KEY = "ao.baseCommit"
 GITLINK = "160000"
 _NOT_A_NAME = re.compile(r"\\x[0-9a-f]{2}")  # how a name that is no UTF-8 is written; no way back from there
@@ -85,6 +87,21 @@ def _input(data: bytes | None) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+async def _in_thread(work: Callable[..., T], *args: object) -> T:
+    """`work` changes a clone. A thread cannot be stopped, so a cancelled caller waits for its end: nothing else may
+    start in that clone before."""
+    running = asyncio.ensure_future(asyncio.to_thread(work, *args))
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        while not running.done():
+            with contextlib.suppress(asyncio.CancelledError):  # asked once more: the answer is the same
+                await asyncio.wait({running})
+        if not running.cancelled():
+            running.exception()  # seen
+        raise
 
 
 def _printable(path: str) -> str:
@@ -230,7 +247,7 @@ class Workspace:
                 return CloneInfo(path=path, branch=branch, base_commit=base)
             if marker.code != 1:  # 1: no such key; anything else says nothing about the clone
                 raise git.GitError(f"не удалось проверить клон {path}: код {marker.code} {marker.err.strip()}")
-        await asyncio.to_thread(remove_tree, path)  # leftovers of an interrupted preparation
+        await _in_thread(remove_tree, path)  # leftovers of an interrupted preparation
 
         mirror = await self.sync_mirror(project)
         if base and (await self._service_git(mirror, "cat-file", "-e", f"{base}^{{commit}}", check=False)).code != 0:
@@ -280,7 +297,7 @@ class Workspace:
     async def _no_nested_repositories(self, clone: Path) -> None:
         """git would run inside a nested repository with that repository's own, agent-written configuration,
         and would commit it as an opaque link: refuse before any git command looks at the tree."""
-        if nested := (await asyncio.to_thread(scan, clone)).nested:
+        if nested := (await _in_thread(scan, clone)).nested:
             names = ", ".join(map(_printable, nested[:5]))
             raise TreeRefused(f"вложенный git-репозиторий не принимается, удалите его каталог .git: {names}")
 
@@ -288,7 +305,7 @@ class Workspace:
         """Build tools leave checkouts in ignored directories. Those cannot reach the commit, but `add` would
         still look into them: remove their `.git`. The walk follows no symlink, so every path is really inside
         the clone, and the sandbox has nothing else to delete from."""
-        nested = (await asyncio.to_thread(scan, clone)).nested
+        nested = (await _in_thread(scan, clone)).nested
         if not nested:
             return
         listed = await self._clone_git(clone, "check-ignore", "-z", "--stdin", check=False,
@@ -303,8 +320,8 @@ class Workspace:
     async def drop_special(self, clone: Path) -> list[str]:
         """Remove FIFOs, sockets and devices: git waits forever for a FIFO named .gitignore or .gitattributes, and
         no commit can hold any of them. Returns their names."""
-        special = (await asyncio.to_thread(scan, clone)).special
-        await asyncio.to_thread(remove_special, clone, special)
+        special = (await _in_thread(scan, clone)).special
+        await _in_thread(remove_special, clone, special)
         return special
 
     async def _stage(self, clone: Path, task: Task, base: str) -> None:
@@ -404,7 +421,7 @@ class Workspace:
         """old..new for a reader. `--text`: a file marked binary (or `-diff`) in .gitattributes must not hide its
         changes; the content alone decides, and then the reader is told what is not shown."""
         clone, renderer = self.clone_path(project, task), DiffRenderer(limit)
-        await self._feed(clone, renderer, *DIFF, "--text", old, new, "--")
+        await self._feed(clone, renderer, *DIFF, "--text", "--full-index", old, new, "--")
         blobs = sorted({p.blob for p in renderer.parts if isinstance(p, Binary) and set(p.blob) != {"0"}})
         known: dict[str, list[str]] = {}  # abbreviated name -> [full name, type, size]
         if blobs:
@@ -419,7 +436,19 @@ class Workspace:
             return (f"[binary file, its content is NOT SHOWN: {known[part.blob][-1]} bytes, git blob {known[part.blob][0]}. "
                     "Source code, scripts and configuration are never binary: such a file is a finding]\n")
 
-        return RenderedDiff("".join(map(text, renderer.parts)), renderer.size, renderer.sizes)
+        return RenderedDiff("".join(map(text, renderer.parts)), renderer.size, renderer.complete, renderer.sizes)
+
+    async def not_shown(self, project: Project, task: Task, old: str, new: str, text: str) -> str | None:
+        """What of old..new a reader of `text` would miss, by git's own account; None: nothing."""
+        clone, ledger = self.clone_path(project, task), DiffLedger(len(text.encode()) + 1)
+        await self._feed(clone, ledger, *DIFF, "--text", "--full-index", old, new, "--")
+        numbers = (await self._clone_git(clone, *DIFF, "--numstat", "-z", old, new, "--")).raw
+        sizes = {}
+        if blobs := sorted(set(declared(text))):
+            listed = await self._clone_git(clone, "cat-file", "--batch-check=%(objectname) %(objectsize)",
+                                           data="\n".join(blobs).encode() + b"\n")
+            sizes = {name: int(size) for name, size in (row.split() for row in listed.out.splitlines()) if size.isdigit()}
+        return await asyncio.to_thread(not_shown, text, ledger, numbers, sizes)
 
     async def diff(self, project: Project, task: Task, rev: str | None = None) -> str:
         if rev is None:

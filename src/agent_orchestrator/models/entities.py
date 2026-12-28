@@ -323,6 +323,7 @@ class CommitRecord(BaseModel):
     files: list[CommitFile] = Field(default_factory=list)
     files_omitted: int = 0  # changed too, but the list was too long
     created_at: UtcDatetime = Field(default_factory=utcnow)
+    replaced: bool = False  # not stored: a later commit took its place, it is not in the task's branch any more
 
 
 class CommitDetail(CommitRecord):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -17,12 +18,16 @@ def _open_dir(path: str) -> None:
         os.chmod(path, stat.S_IMODE(mode) | 0o700)
 
 
+def _is_special(mode: int) -> bool:
+    return not (stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode))
+
+
 def _open_file(path: str) -> bool:
-    """False: neither a file nor a symlink."""
+    """False: a special file."""
     mode = os.lstat(path).st_mode
     if stat.S_ISREG(mode) and not mode & stat.S_IRUSR:
         os.chmod(path, stat.S_IMODE(mode) | 0o600)
-    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
+    return not _is_special(mode)
 
 
 def _holds_repository(dirs: list[str], files: list[str]) -> bool:
@@ -60,8 +65,25 @@ def scan(clone: Path) -> Tree:
 
 
 def remove_special(clone: Path, special: list[str]) -> None:
-    for name in special:  # nothing of the agent runs any more, and the walk went through no symlink
-        (clone / name).unlink(missing_ok=True)
+    """What `scan` has found, unless it is something else by now: no symlink is followed on the way to it."""
+    for name in special:
+        *parents, last = Path(name).parts
+        try:
+            fd = os.open(clone, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                for part in parents:
+                    inner = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                    os.close(fd)
+                    fd = inner
+                if _is_special(os.stat(last, dir_fd=fd, follow_symlinks=False).st_mode):
+                    os.unlink(last, dir_fd=fd)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            if e.errno != errno.ELOOP:  # a symlink on the way
+                raise GitError(f"не удалось удалить {name.encode(errors='backslashreplace').decode()}: {e.strerror}") from None
 
 
 def remove_tree(path: Path) -> None:

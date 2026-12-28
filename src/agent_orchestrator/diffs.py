@@ -89,17 +89,23 @@ class Binary:
 class RenderedDiff:
     text: str
     size: int  # in bytes, of all of it, even if `text` was cut
+    complete: bool = True  # False: `text` was cut
     sizes: dict[str, int] = field(default_factory=dict)  # of the whole diff, by file
 
 
 class DiffRenderer(DiffReader):
     """The diff as a reader wants it: a file whose new content has a NUL byte is one line instead of its bytes.
-    What .gitattributes says about a file does not matter. Keeps about `limit` bytes and counts the rest."""
+    What .gitattributes says about a file does not matter.
+
+    `limit` bounds the memory: about that much is kept of added and context lines and, apart from it, of removed ones,
+    so that a removal never costs the reader a line of the new version. `size` counts everything that belongs into the
+    text; `complete` says whether the text has it all."""
 
     def __init__(self, limit: int | None) -> None:
         super().__init__()
         self.parts: list[str | Binary] = []
         self.size = 0
+        self.complete = True
         self.sizes: dict[str, int] = {}
         self.lines: dict[str, list[int]] = {}  # file -> added, deleted
         self.hidden: dict[str, str] = {}  # file -> "all" or "removed": lines not shown because they are binary
@@ -108,21 +114,19 @@ class DiffRenderer(DiffReader):
 
     def _reset(self) -> None:
         self._head: list[str] = []
-        self._body: list[tuple[str, bytes]] = []
-        self._removed = self._other = self._stored = 0  # bytes
+        self._body: list[tuple[bool, bytes]] = []  # (removed?, text)
+        self._size = {False: 0, True: 0}  # by the same key: of all there was
+        self._kept = {False: 0, True: 0}  # and of what is in `_body`
         self._blob = ""
-        self._binary = self._removed_binary = False
+        self._binary = self._old_binary = False
 
-    def _add(self, mark: str, data: bytes) -> None:
-        if mark == "-":
-            self._removed += len(data)
-        else:
-            self._other += len(data)
+    def _add(self, removed: bool, data: bytes) -> None:
+        self._size[removed] += len(data)
         if self._room is not None:
-            data = data[:max(0, self._room - self._stored)]
+            data = data[:max(0, self._room - self._kept[removed])]
         if data:
-            self._body.append((mark, data))
-            self._stored += len(data)
+            self._body.append((removed, data))
+            self._kept[removed] += len(data)
 
     def header(self, line: str) -> None:
         if line.startswith("diff --git "):
@@ -131,42 +135,44 @@ class DiffRenderer(DiffReader):
         elif line.startswith("index "):
             self._blob = line[6:].partition(" ")[0].partition("..")[2]
         if line.startswith("@@ "):
-            self._add("@", line.encode() + b"\n")
+            self._add(False, line.encode() + b"\n")
         elif line:
             self._head.append(line + "\n")
 
     def content(self, mark: str, piece: bytes, start: bool, end: bool) -> None:
+        removed = mark == "-"
         if start and mark in "+-":
             self.lines.setdefault(self.file, [0, 0])["+-".index(mark)] += 1
-        if b"\0" in piece:
-            if mark == "-":  # the new content must stay visible
-                self._removed_binary = True
-                self._body = [x for x in self._body if x[0] != "-"]
-                self._stored = sum(len(data) for _, data in self._body)  # room for what is still to come
-            else:
-                self._binary, self._body = True, []
-        if not self._binary and not (mark == "-" and self._removed_binary):
-            self._add(mark, (mark.encode() if start else b"") + piece + (b"\n" if end else b""))
+        if b"\0" in piece and not removed:
+            self._binary, self._body = True, []
+        elif b"\0" in piece:  # the new content stays visible
+            self._old_binary = True
+            self._body = [x for x in self._body if not x[0]]
+        if not self._binary and not (removed and self._old_binary):
+            self._add(removed, (mark.encode() if start else b"") + piece + (b"\n" if end else b""))
 
     def _finish(self) -> None:
         if not self._head:
             return
-        head = "".join(self._head)
-        if self._binary or self._removed_binary:
-            self.hidden[self.file] = "all" if self._binary else "removed"
-        if self._removed_binary and not self._binary:
-            head += "[the old content was binary: removed lines are not shown]\n"
-        size = len(head.encode())
+        parts: list[str | Binary] = ["".join(self._head)]
+        body = [False] if self._old_binary else [False, True]
         if self._binary:
-            size += 200  # the line that stands for it
+            self.hidden[self.file] = "all"
+            parts.append(Binary(self._blob))
+            size = 200  # the line that stands for it
         else:
-            size += self._other + (0 if self._removed_binary else self._removed)
+            if self._old_binary:
+                self.hidden[self.file] = "removed"
+                parts.append("[the old content was binary: removed lines are not shown]\n")
+            parts.append(b"".join(data for _, data in self._body).decode("utf-8", "backslashreplace"))
+            size = sum(self._size[k] for k in body)
+        size += sum(len(p.encode()) for p in parts[:-1] if isinstance(p, str))
+        if not self._binary and any(self._kept[k] < self._size[k] for k in body):
+            self.complete = False
         if self._room is None or self._room > 0:
-            self.parts.append(head)
-            if self._binary:
-                self.parts.append(Binary(self._blob))
-            else:
-                self.parts.append(b"".join(data for _, data in self._body).decode("utf-8", "backslashreplace"))
+            self.parts += parts
+        else:
+            self.complete = False
         if self._room is not None:
             self._room = max(0, self._room - size)
         self.size += size

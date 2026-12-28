@@ -49,7 +49,8 @@ _FILLER = re.compile(
     r"npm|oauth|openai|pass(?:word)?|personal|project|real|sample|secret|slack|stripe|telegram|test|the|this|token|user|"
     r"value|with|(.)\1{3,}|[^A-Za-z0-9]+", re.IGNORECASE
 )
-_TEMPLATE = re.compile(r"\$?\{\{?[^{}]*\}\}?|\$[A-Za-z_]\w*|\$\([^()]*\)|%[sd]|%\([^()]*\)[sd]|\.\.\.")
+# A password that is a name to be filled in, as a whole: ${VAR}, $VAR, {name}, {quote(name)}, %s, %(name)s.
+_TEMPLATE = re.compile(r"\$[A-Z_][A-Z0-9_]*|%[sd]|(?:\$\{|\{\{?|%\()([A-Za-z_][\w.()\[\]]*)(?:\}\}?|\)[sd])")
 _EXAMPLE_HOST = re.compile(r"(?:[a-z0-9-]+\.)*(?:example(?:\.(?:com|net|org))?|localhost)|127\.0\.0\.1")  # RFC 2606
 _USUAL_PASSWORDS = {
     "password", "pass", "passwd", "pwd", "secret", "s3cret", "token", "test", "testing", "admin", "root", "user",
@@ -86,8 +87,9 @@ def is_placeholder(value: str) -> bool:
 
 
 def _harmless_password(password: str) -> bool:
-    rest = _TEMPLATE.sub("", password)
-    return not rest or rest.lower() in _USUAL_PASSWORDS or is_placeholder(rest)
+    if m := _TEMPLATE.fullmatch(password):
+        return password.startswith("${") or not mixed(m[1] or "")  # {S3curePa9s} is no name anybody would choose
+    return password.lower() in _USUAL_PASSWORDS or is_placeholder(password)
 
 
 def _harmless_login(m: re.Match[str]) -> bool:

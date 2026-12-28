@@ -370,3 +370,44 @@ async def test_a_file_that_could_not_be_read_may_hold_a_token(workspace, project
     monkeypatch.setattr(workspace, "_feed", slow)
     assert await workspace.holds_own_token(project, task, clone.base_commit, "README.md")
     assert not await workspace.holds_own_token(project, task, clone.base_commit, "no-such-file")
+
+
+def test_special_files_are_removed_only_where_they_were_found(tmp_path):
+    clone, outside = tmp_path / "c", tmp_path / "o"
+    (clone / "d/sub").mkdir(parents=True)
+    outside.mkdir()
+    for p in (clone / "d/f", clone / "d/sub/f", clone / "g", clone / "h", outside / "f"):
+        os.mkfifo(p)
+    found = worktree.scan(clone).special
+    assert found == ["d/f", "d/sub/f", "g", "h"]
+    (clone / "d").rename(clone / "e")
+    (clone / "d").symlink_to(outside)  # the way to the first two now leads out of the clone
+    (clone / "g").unlink()
+    (clone / "g").write_text("a file by now")
+    worktree.remove_special(clone, found)
+    assert (outside / "f").exists() and (clone / "g").exists() and not (clone / "h").exists()
+
+
+async def test_a_cancelled_step_waits_for_its_thread(workspace, project, task, clone, monkeypatch):
+    import threading
+    import time
+
+    from agent_orchestrator.workspace import workspace as module
+
+    started, finished = threading.Event(), []
+
+    def slow(*args):
+        started.set()
+        time.sleep(0.5)
+        finished.append(1)
+        return worktree.Tree()
+
+    monkeypatch.setattr(module, "scan", slow)
+    work = asyncio.ensure_future(workspace.reset_to(project, task, clone.base_commit))
+    await asyncio.to_thread(started.wait)
+    work.cancel()
+    await asyncio.sleep(0.1)
+    work.cancel()  # impatient
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert finished == [1]

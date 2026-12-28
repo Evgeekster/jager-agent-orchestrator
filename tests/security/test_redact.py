@@ -174,3 +174,12 @@ def test_a_key_goes_on_in_the_next_hunk_of_the_same_file_only():
     start = want.index("@@ -40,3 +40,5 @@")
     assert masked == {5, 6, start + 1, start + 2, start + 3, start + 4}
     assert got[start + 1:start + 4] == ["-***", "+***", " ***"]
+
+
+def test_a_key_left_open_is_masked_later_in_the_file_whatever_stands_between():
+    code = [f"x{i} = call(a, b)" for i in range(9)] + ["ParseRSA256SignatureFromKey1", "return"]
+    text = "\n".join([*[x.format("k") for x in FILES], "@@ -1,2 +1,2 @@", "+" + keys.PEM_HEAD, "+" + keys.PEM_BODY[0],
+                      *[" " + c for c in code], "@@ -90,2 +90,2 @@", "+" + keys.PEM_BODY[1], "+" + keys.PEM_BODY[3], "+" + keys.PEM_TAIL])
+    want = text.split("\n")
+    got = Redactor([]).redact(text).split("\n")
+    assert [i for i, (a, b) in enumerate(zip(got, want)) if a != b] == [len(FILES) + 1, len(FILES) + 2, len(want) - 3, len(want) - 2, len(want) - 1]
