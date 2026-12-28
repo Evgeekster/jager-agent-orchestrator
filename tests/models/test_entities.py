@@ -28,9 +28,10 @@ def test_project_full_steps_ok():
 @pytest.mark.parametrize(
     "steps",
     [
-        [Step.DEV, Step.CHECKS, Step.PUBLISH],  # missing REVIEW
-        [Step.CHECKS, Step.DEV, Step.REVIEW, Step.PUBLISH],  # wrong order
-        [Step.DEV, Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH],  # duplicate
+        [Step.DEV, Step.CHECKS, Step.SECURITY, Step.PUBLISH],  # missing REVIEW
+        [Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH],  # missing SECURITY
+        [Step.CHECKS, Step.DEV, Step.REVIEW, Step.SECURITY, Step.PUBLISH],  # wrong order
+        [Step.DEV, Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.PUBLISH],  # duplicate
     ],
 )
 def test_project_bad_steps(steps):
@@ -164,3 +165,36 @@ def test_error_report_roundtrip():
         attempt_number=1, status=FindingStatus.open, task_id=9, task_title="T",
     )
     assert bare.attribution == "unknown" and bare.introduced_commit is None and bare.introduced_agent_model is None
+
+
+def test_history_models_roundtrip():
+    from agent_orchestrator.models import (
+        AttemptDetail, AttemptEvent, AttemptEventIn, CommitDetail, CommitFile, ErrorContext, ErrorReport, EventKind,
+        FindingStatus, HistoryItem, HistoryKind, Outcome, ServiceStatus, Severity, StepResult, utcnow,
+    )
+
+    commit = CommitDetail(
+        sha="a" * 40, parent="b" * 40, task_id=1, attempt_id=2, subject="s", agent_name="dev",
+        files=[CommitFile(path="a.py", added=1, deleted=0), CommitFile(path="x.png", added=None, deleted=None)],
+        diff="+x", created_at=utcnow(),
+    )
+    assert commit.diff_truncated is False
+    result = StepResult(outcome=Outcome.ok, commit=commit, block_reason="r")
+    assert StepResult.model_validate_json(result.model_dump_json()) == result
+    assert StepResult(outcome=Outcome.ok).commit is None and StepResult(outcome=Outcome.ok).block_reason is None
+
+    ev_in = AttemptEventIn(kind=EventKind.tool_use, tool="Edit", file="a.py", tool_use_id="t1", payload="{}")
+    event = AttemptEvent(**ev_in.model_dump(), attempt_id=2, seq=1)
+    err = ErrorReport(
+        finding_id=1, severity=Severity.low, title="t", scenario="s", attempt_id=5, attempt_step=Step.SECURITY,
+        attempt_number=1, status=FindingStatus.open, task_id=9, task_title="T", category="secret",
+    )
+    detail = AttemptDetail(id=2, task_id=1, step=Step.DEV, number=1, prompt="p", input_findings=[err])
+    ctx = ErrorContext(error=err, found_by=detail, commit=commit, introduced_by=detail, file_events=[event],
+                       events_recorded=True)
+    assert ErrorContext.model_validate_json(ctx.model_dump_json()) == ctx
+    item = HistoryItem(kind=HistoryKind.crash, ref="2", ts=utcnow(), project_id=1, task_id=1, task_title="T",
+                       attempt_id=2, step=Step.DEV, title="boom")
+    assert item.security is False and item.agent_name is None and item.attribution is None
+    status = ServiceStatus(pid=1, version="0.1.0", protocol=2, started_at=utcnow(), env_path="/e")
+    assert status.running_task_id is None and status.problems == [] and status.missing_tokens == []

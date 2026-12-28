@@ -49,10 +49,10 @@ async def test_happy_path_to_human(db, task, make_engine):
     while t.state != TaskState.HUMAN:
         t = await engine.run_one_step(t)
         states.append(t.state)
-    assert states == [TaskState.CHECKS, TaskState.REVIEW, TaskState.PUBLISH, TaskState.HUMAN]
+    assert states == [TaskState.CHECKS, TaskState.REVIEW, TaskState.SECURITY, TaskState.PUBLISH, TaskState.HUMAN]
     assert t.pr_url == "http://pr/1" and t.head_commit == "abc"
     atts = db.list_attempts(task.id)
-    assert [a.step for a in atts] == [Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH]
+    assert [a.step for a in atts] == [Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.PUBLISH]
     assert atts[0].agent_snapshot.name == "dev-1" and atts[1].agent_id is None
     assert [m.event for m in db.pending_outbox(10)] == ["pr_ready"]
 
@@ -84,7 +84,7 @@ async def test_exception_is_crash_and_third_blocks(db, task, make_engine):
     t = await engine.run_one_step(t)
     assert (t.state, t.crashes) == (TaskState.DEV, 1)
     att = db.list_attempts(task.id)[0]
-    assert att.outcome == Outcome.crash and "boom" in att.summary
+    assert att.outcome == Outcome.crash and "boom" in att.error and att.summary == ""
     t = await engine.run_one_step(t)
     t = await engine.run_one_step(t)
     assert t.state == TaskState.BLOCKED and t.blocked_step == Step.DEV
@@ -96,7 +96,7 @@ async def test_timeout_is_crash(db, task, make_engine):
     t = await engine.run_one_step(t)  # DEV ok
     t = await engine.run_one_step(t)  # CHECKS times out
     assert (t.state, t.crashes) == (TaskState.CHECKS, 1)
-    assert "таймаут" in db.list_attempts(task.id)[-1].summary
+    assert "таймаут" in db.list_attempts(task.id)[-1].error
 
 
 async def test_agent_timeout_uses_agent_setting(db, project, task, make_engine):
@@ -105,7 +105,7 @@ async def test_agent_timeout_uses_agent_setting(db, project, task, make_engine):
     engine, _, _ = make_engine({Step.DEV: Blocking()}, agent_timeout_margin_s=0)
     t = await engine.run_one_step(task)
     t = await engine.run_one_step(t)
-    assert t.crashes == 1 and "таймаут" in db.list_attempts(task.id)[0].summary
+    assert t.crashes == 1 and "таймаут" in db.list_attempts(task.id)[0].error
 
 
 async def test_missing_agent_crashes(db, project, task, make_engine):
@@ -116,7 +116,7 @@ async def test_missing_agent_crashes(db, project, task, make_engine):
     t = await engine.run_one_step(task)
     t = await engine.run_one_step(t)
     assert t.crashes == 1 and ex[Step.DEV].calls == []
-    assert db.list_attempts(task.id)[0].summary == "нет активного агента роли dev"
+    assert db.list_attempts(task.id)[0].error == "нет активного агента роли dev"
 
 
 async def test_stop_cancels_running_step_and_resume_reruns(db, task, make_engine):
@@ -170,6 +170,51 @@ async def test_retry_blocked_resets_counters(db, task, make_engine):
     assert (t.state, t.returns, t.crashes, t.paused) == (TaskState.DEV, 0, 0, False)
     assert t.blocked_reason is None and t.blocked_step is None
     assert db.next_runnable_task().id == task.id
+
+
+async def test_security_fail_returns_to_dev(db, task, make_engine):
+    engine, ex, _ = make_engine({Step.SECURITY: Scripted(fail_result())})
+    t = await drive(engine, db, task.id)
+    assert t.state == TaskState.HUMAN and t.returns == 1
+    steps = [a.step for a in db.list_attempts(task.id)]
+    round_ = [Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY]
+    assert steps == [*round_, *round_, Step.PUBLISH]
+    assert ex[Step.SECURITY].calls[0].agent.name == "sec-1"
+
+
+async def test_security_without_executor_is_a_crash_not_a_skip(db, task, make_engine):
+    engine, ex, _ = make_engine()
+    del ex[Step.SECURITY]
+    t = await drive(engine, db, task.id)
+    assert t.state == TaskState.BLOCKED and t.blocked_step == Step.SECURITY and ex[Step.PUBLISH].calls == []
+    assert db.list_attempts(task.id)[-1].error == "нет исполнителя шага SECURITY"
+
+
+async def test_block_reason_blocks_and_tainted_retry_restarts_from_base(db, task, make_engine):
+    class Taints:
+        async def execute(self, ctx):
+            db.update_task(ctx.task.id, tainted=True)
+            return StepResult(outcome=Outcome.fail, block_reason="секрет в коммите")
+
+    engine, _, _ = make_engine({
+        Step.DEV: Scripted(StepResult(outcome=Outcome.ok, head_commit="abc")), Step.SECURITY: Taints(),
+    })
+    t = await drive(engine, db, task.id)
+    assert (t.state, t.blocked_reason, t.returns) == (TaskState.BLOCKED, "секрет в коммите", 0)
+    assert t.tainted and t.head_commit == "abc"
+    t = await engine.retry_task(task.id)
+    assert (t.state, t.head_commit, t.tainted) == (TaskState.DEV, None, False)
+
+
+async def test_context_has_history_callbacks(db, task, make_engine):
+    from agent_orchestrator.models import AttemptEventIn, EventKind
+
+    engine, ex, _ = make_engine()
+    t = await engine.run_one_step(task)
+    await engine.run_one_step(t)
+    ctx = ex[Step.DEV].calls[0]
+    assert await ctx.record_event(AttemptEventIn(kind=EventKind.text, payload="x")) is None
+    assert ctx.record_prompt("prompt", [1]) is None
 
 
 async def test_recover_interrupts_running_attempts(db, task, make_engine):
@@ -311,7 +356,7 @@ async def test_only_dev_moves_the_head_and_a_different_head_elsewhere_is_a_crash
         t = await engine.run_one_step(t)
     t = await engine.run_one_step(t)
     att = db.list_attempts(task.id)[-1]
-    assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "other" in att.summary
+    assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "other" in att.error
     assert t.state == TaskState.PUBLISH and t.head_commit == "reviewed" and t.pr_url is None
 
 

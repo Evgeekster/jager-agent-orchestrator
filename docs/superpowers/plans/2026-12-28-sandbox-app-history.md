@@ -38,6 +38,7 @@ Step.SECURITY, TaskState.SECURITY = "SECURITY"
 Project.sandbox_ro_paths: list[str] = []      ; Project.secret_exceptions: list[str] = []
 Task.tainted: bool = False                    # a secret is in the branch history; retry restarts from base
 Attempt.error: str | None = None              # step failure text; no longer mixed into summary
+                                              # (attempts older than schema 3 keep it in summary)
 FindingBase.category: str | None = None       ; ErrorReport.category: str | None = None
 StepResult.commit: CommitDetail | None = None ; StepResult.block_reason: str | None = None
 
@@ -63,8 +64,9 @@ class ServiceStatus: pid: int; version: str; protocol: int; started_at; running_
 
 # models/pipeline.py
 STEP_ORDER = [TESTS, DEV, CHECKS, REVIEW, SECURITY, QA, PUBLISH]
-MANDATORY_STEPS = STAGE1_STEPS = {DEV, CHECKS, REVIEW, SECURITY, PUBLISH}; SECURITY is returnable
-decide(..., block_reason: str | None = None)  # set -> BLOCKED at once, blocked_step=DEV, event "blocked"
+STAGE1_STEPS = [DEV, CHECKS, REVIEW, SECURITY, PUBLISH]  # ordered: the default of Project.enabled_steps
+MANDATORY_STEPS = set(STAGE1_STEPS); SECURITY is returnable; ROLE_FOR_STEP[SECURITY] = Role.security
+decide(..., block_reason: str | None = None)  # set -> BLOCKED at once, blocked_step=DEV, event "blocked"; returns/crashes unchanged
 retry_blocked(task)                            # tainted -> DEV; the engine also sets head_commit=None, tainted=False
 
 # api/protocol.py, PROTOCOL_VERSION = 2; ServiceFacade gains
@@ -103,7 +105,7 @@ StepContext.record_event: EventCallback; StepContext.record_prompt: Callable[[st
 
 CLI: `cli/main.py` calls `register(subparsers)` of `cli/service_cmds.py`, `cli/history_cmds.py`, `cli/app_cmd.py`; each command sets `args.handler`. Streams edit only their own module.
 
-DB schema 3: `attempts` + prompt, input_finding_ids (JSON), error; `tasks` + tainted; `projects` + sandbox_ro_paths, secret_exceptions; `findings` + category; tables `commits(attempt_id PK, sha, parent, task_id, subject, agent_name, files, diff, diff_truncated, created_at)` and `attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated, PK(attempt_id, seq))`. SECURITY is added to `enabled_steps` of existing projects.
+DB schema 3: `attempts` + prompt, input_finding_ids (JSON), error; `tasks` + tainted; `projects` + sandbox_ro_paths, secret_exceptions; `findings` + category; tables `commits(attempt_id PK, sha, parent, task_id, subject, agent_name, files, diff, diff_truncated, created_at)` and `attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated, PK(attempt_id, seq))`. SECURITY is added to `enabled_steps` of existing projects. `prompt` and `input_finding_ids` are NULL when not recorded.
 
 ---
 

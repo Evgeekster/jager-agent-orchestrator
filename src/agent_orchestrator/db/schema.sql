@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '3');
 
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS projects (
     protected_paths TEXT NOT NULL,         -- JSON list
     max_returns INTEGER NOT NULL DEFAULT 3,
     notify_channel TEXT,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    sandbox_ro_paths TEXT NOT NULL DEFAULT '[]',   -- JSON list
+    secret_exceptions TEXT NOT NULL DEFAULT '[]'   -- JSON list
 );
 
 CREATE TABLE IF NOT EXISTS checks (
@@ -60,7 +62,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     blocked_reason TEXT,
     blocked_step TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    tainted INTEGER NOT NULL DEFAULT 0     -- a secret is in the branch history
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 
@@ -79,6 +82,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     agent_snapshot TEXT,                   -- JSON object
     base_sha TEXT,                         -- clone HEAD before the attempt
     commit_sha TEXT,                       -- HEAD after its checkpoint
+    prompt TEXT,                           -- NULL: not recorded
+    input_finding_ids TEXT,                -- JSON list; NULL: not recorded
+    error TEXT,                            -- step failure text
     UNIQUE (task_id, step, number)
 );
 
@@ -106,9 +112,38 @@ CREATE TABLE IF NOT EXISTS findings (
     introduced_attempt_id INTEGER REFERENCES attempts(id),
     attribution TEXT NOT NULL DEFAULT 'unknown',
     snippet TEXT,
-    commit_subject TEXT
+    commit_subject TEXT,
+    category TEXT
 );
 CREATE INDEX IF NOT EXISTS findings_introduced_attempt ON findings(introduced_attempt_id);
+
+CREATE TABLE IF NOT EXISTS commits (
+    attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
+    sha TEXT NOT NULL,
+    parent TEXT NOT NULL,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    subject TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    files TEXT NOT NULL,                   -- JSON list of CommitFile
+    diff TEXT NOT NULL,
+    diff_truncated INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS commits_sha ON commits(sha);
+CREATE INDEX IF NOT EXISTS commits_task ON commits(task_id);
+
+CREATE TABLE IF NOT EXISTS attempt_events (
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    tool TEXT,
+    file TEXT,                             -- repo-relative
+    tool_use_id TEXT,
+    payload TEXT NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (attempt_id, seq)
+);
 
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

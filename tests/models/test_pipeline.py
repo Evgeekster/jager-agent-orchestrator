@@ -35,9 +35,9 @@ def make_task(step: Step, **kw) -> Task:
 
 
 def test_constants():
-    assert STAGE1_STEPS == [Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH]
+    assert STAGE1_STEPS == [Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.PUBLISH]
     assert MANDATORY_STEPS == set(STAGE1_STEPS)
-    assert RETURNABLE_STEPS == {Step.CHECKS, Step.REVIEW, Step.QA}
+    assert RETURNABLE_STEPS == {Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.QA}
     assert MAX_CRASH_RETRIES == 2
     assert DEFAULT_MAX_RETURNS == 3
 
@@ -47,8 +47,10 @@ def test_first_step_and_next_state():
     assert first_step(FULL) == TaskState.TESTS
     assert next_state(Step.DEV, STAGE1_STEPS) == TaskState.CHECKS
     assert next_state(Step.DEV, FULL) == TaskState.CHECKS
-    assert next_state(Step.REVIEW, STAGE1_STEPS) == TaskState.PUBLISH
-    assert next_state(Step.REVIEW, FULL) == TaskState.QA
+    assert next_state(Step.REVIEW, STAGE1_STEPS) == TaskState.SECURITY
+    assert next_state(Step.SECURITY, STAGE1_STEPS) == TaskState.PUBLISH
+    assert next_state(Step.REVIEW, FULL) == TaskState.SECURITY
+    assert next_state(Step.SECURITY, FULL) == TaskState.QA
     assert next_state(Step.PUBLISH, FULL) == TaskState.HUMAN
 
 
@@ -137,6 +139,21 @@ def test_retry_blocked():
     assert (t.returns, t.crashes) == (0, 0)
     assert t.blocked_reason is None and t.blocked_step is None
     assert t.events == []
+
+
+def test_retry_of_a_tainted_task_restarts_at_dev():
+    task = make_task(Step.DEV, state=TaskState.BLOCKED, blocked_step=Step.PUBLISH, tainted=True)
+    assert retry_blocked(task).new_state == TaskState.DEV
+
+
+@pytest.mark.parametrize("outcome", list(Outcome))
+def test_block_reason_blocks_at_once(outcome):
+    crit = FindingIn(severity=Severity.critical, scenario="s", title="t", category="secret")
+    task = make_task(Step.SECURITY, returns=1, crashes=1)
+    t = decide(task, Step.SECURITY, outcome, STAGE1_STEPS, 3, [crit], block_reason="секрет в коммите")
+    assert (t.new_state, t.blocked_reason, t.blocked_step) == (TaskState.BLOCKED, "секрет в коммите", Step.DEV)
+    assert t.events == ["blocked", "critical_finding"]
+    assert (t.returns, t.crashes) == (1, 1)  # neither a return nor a crash is counted
 
 
 def test_retry_blocked_requires_blocked():

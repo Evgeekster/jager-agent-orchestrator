@@ -8,9 +8,11 @@ import pytest
 
 from agent_orchestrator.api.protocol import ApiError
 from agent_orchestrator.models import (
+    STAGE1_STEPS,
     AttemptStatus, AttributionKind, Check, FindingStatus, LogStream, Outcome, Project, Step, TaskState,
 )
 from agent_orchestrator.service import service as service_mod
+from tests.fakes.security import StubbedSecurityService
 from tests.service.conftest import GITHUB_TOKEN, TELEGRAM_TOKEN, setup_project, step_until
 
 
@@ -31,7 +33,8 @@ async def test_task_goes_queued_to_human_with_one_return(svc, git_remote, fake_c
     assert [c[0] for c in githost.calls] == ["find_open_pr", "create_pr"]
     attempts = svc.db.list_attempts(task.id)
     assert [a.step for a in attempts] == [
-        Step.DEV, Step.CHECKS, Step.REVIEW, Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH,
+        Step.DEV, Step.CHECKS, Step.REVIEW, Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY,
+        Step.PUBLISH,
     ]
     assert all(a.status == AttemptStatus.finished for a in attempts)
     dev1, dev2 = attempts[0], attempts[3]
@@ -104,7 +107,7 @@ async def test_crash_produces_no_findings_or_attribution(svc, git_remote, fake_c
     task = await step_until(svc, task.id, states=(TaskState.DEV,), limit=3)
     task = await svc.engine.run_one_step(task)
     att = svc.db.list_attempts(task.id)[0]
-    assert att.outcome == Outcome.crash and "exit code 1" in att.summary
+    assert att.outcome == Outcome.crash and "exit code 1" in att.error
     assert task.state == TaskState.DEV and task.crashes == 1
     assert await svc.task_errors(task.id) == []
 
@@ -120,6 +123,20 @@ async def test_review_parse_error_is_a_crash(svc, git_remote, fake_claude_env):
     assert task.state == TaskState.REVIEW and await svc.task_errors(task.id) == []
 
 
+async def test_production_service_never_skips_security(cfg, git_remote, fake_claude_env, githost):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
+    s = service_mod.Service(cfg, githost_factory=lambda: githost)
+    s.db.migrate()
+    try:
+        project = await setup_project(s, git_remote)
+        task = await step_until(s, (await add(s, project)).id)
+        assert task.state == TaskState.BLOCKED and task.blocked_step == Step.SECURITY
+        assert s.db.list_attempts(task.id)[-1].error == "нет исполнителя шага SECURITY"
+        assert githost.calls == []
+    finally:
+        s.db.close()
+
+
 async def test_minor_findings_go_into_the_pr_and_become_reported(svc, git_remote, fake_claude_env, githost):
     fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_low")
     project = await setup_project(svc, git_remote)
@@ -133,14 +150,14 @@ async def test_minor_findings_go_into_the_pr_and_become_reported(svc, git_remote
 async def test_publish_without_github_token_crashes_clearly(cfg, git_remote, fake_claude_env, monkeypatch):
     monkeypatch.delenv("AO_GITHUB_TOKEN", raising=False)
     fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
-    s = service_mod.Service(cfg)
+    s = StubbedSecurityService(cfg)
     s.db.migrate()
     try:
         project = await setup_project(s, git_remote)
         task = await step_until(s, (await add(s, project)).id, states=(TaskState.PUBLISH,))
         await s.engine.run_one_step(task)
         att = s.db.list_attempts(task.id)[-1]
-        assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "нет токена GitHub" in att.summary
+        assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "нет токена GitHub" in att.error
     finally:
         s.db.close()
 
@@ -178,7 +195,7 @@ async def test_save_project_validates_steps(svc, git_remote):
         await svc.save_project(bad, [])
     assert e.value.code == "validation_error"
     with_tests = Project(name="y", repo="o/y", remote_url="/srv/git/x.git").model_copy(
-        update={"enabled_steps": [Step.TESTS, Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH]}
+        update={"enabled_steps": [Step.TESTS, *STAGE1_STEPS]}
     )
     with pytest.raises(ApiError) as e:  # no TESTS executor in stage 1
         await svc.save_project(with_tests, [])

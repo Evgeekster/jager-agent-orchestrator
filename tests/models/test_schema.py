@@ -15,8 +15,8 @@ def conn():
 def test_schema_executes_and_is_idempotent():
     c = conn()
     names = {r[0] for r in c.execute("select name from sqlite_master where type='table'")}
-    assert {"projects", "checks", "agents", "tasks", "attempts", "logs", "findings", "outbox", "meta"} <= names
-    assert c.execute("select value from meta where key='schema_version'").fetchone()[0] == "2"
+    assert {"projects", "checks", "agents", "tasks", "attempts", "logs", "findings", "outbox", "meta", "commits", "attempt_events"} <= names
+    assert c.execute("select value from meta where key='schema_version'").fetchone()[0] == "3"
     c.executescript((resources.files("agent_orchestrator") / "db" / "schema.sql").read_text("utf-8"))
     assert c.execute("select count(*) from meta").fetchone()[0] == 1
 

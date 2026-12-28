@@ -18,7 +18,7 @@ def db(tmp_path):
 @pytest.fixture
 def project(db):
     p = db.save_project(Project(name="demo", repo="r", remote_url="u"))
-    for name, role in (("dev-1", Role.dev), ("rev-1", Role.reviewer)):
+    for name, role in (("dev-1", Role.dev), ("rev-1", Role.reviewer), ("sec-1", Role.security)):
         db.save_agent(Agent(project_id=p.id, name=name, role=role, model="m", prompt="p", allowed_tools=["Read"]))
     return p
 

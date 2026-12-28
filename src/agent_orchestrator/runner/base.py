@@ -6,7 +6,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from agent_orchestrator.models import AgentSnapshot, LogStream
+from agent_orchestrator.models import AgentSnapshot, AttemptEventIn, LogStream
 
 
 class RunRequest(BaseModel):
@@ -27,7 +27,10 @@ class RunResult(BaseModel):
 
 
 LineCallback = Callable[[LogStream, str], Awaitable[None]]
+EventCallback = Callable[[AttemptEventIn], Awaitable[None]]
 
 
 class AgentRunner(Protocol):
-    async def run(self, request: RunRequest, on_line: LineCallback) -> RunResult: ...
+    async def run(
+        self, request: RunRequest, on_line: LineCallback, on_event: EventCallback | None = None
+    ) -> RunResult: ...

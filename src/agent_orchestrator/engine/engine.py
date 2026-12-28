@@ -12,6 +12,7 @@ from agent_orchestrator.api.protocol import ATTEMPT_CHANGED, LOG, TASK_CHANGED, 
 from agent_orchestrator.db import Database
 from agent_orchestrator.models import (
     Attempt,
+    AttemptEventIn,
     AttemptStatus,
     FindingStatus,
     LogStream,
@@ -39,10 +40,19 @@ ROLE_FOR_STEP: dict[Step, Role | None] = {
     Step.DEV: Role.dev,
     Step.REVIEW: Role.reviewer,
     Step.TESTS: Role.tester,
+    Step.SECURITY: Role.security,
     Step.QA: Role.qa,
     Step.CHECKS: None,
     Step.PUBLISH: None,
 }
+
+
+async def _drop_event(event: AttemptEventIn) -> None:
+    """Until the history store exists, agent actions are not recorded."""
+
+
+def _drop_prompt(prompt: str, input_finding_ids: list[int]) -> None:
+    """Until the history store exists, prompts are not recorded."""
 
 
 def role_for(step: Step) -> Role | None:
@@ -171,6 +181,8 @@ class Engine:
             agent=agent,
             findings=self.db.list_findings(task.id, FindingStatus.open),
             log=on_line,
+            record_event=_drop_event,
+            record_prompt=_drop_prompt,
         )
         timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
         running = _Running(task.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
@@ -214,7 +226,8 @@ class Engine:
                 error=f"шаг {step.value} вернул коммит {result.head_commit} вместо {task.head_commit}",
             )
         transition = decide(
-            task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings
+            task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings,
+            result.block_reason,
         )
         updates = {}
         if result.head_commit and step == Step.DEV:  # only DEV moves the head
@@ -261,6 +274,8 @@ class Engine:
         if task.state != TaskState.BLOCKED:
             raise ApiError("invalid_state", f"task {task_id} is {task.state}, not BLOCKED")
         t = retry_blocked(task)
+        # a secret in the branch history cannot be fixed by another commit: start again from the base commit
+        clean = {"head_commit": None, "tainted": False} if task.tainted else {}
         task = self.db.update_task(
             task_id,
             state=t.new_state,
@@ -269,6 +284,7 @@ class Engine:
             blocked_reason=None,
             blocked_step=None,
             paused=False,
+            **clean,
         )
         self._publish_task(task)
         return task

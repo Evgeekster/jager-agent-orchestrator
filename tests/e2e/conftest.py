@@ -25,6 +25,10 @@ from agent_orchestrator.api.client import ApiClient
 from tests.conftest import FAKE_CLAUDE, _git
 
 DEFAULT_TIMEOUT_S = 40.0
+REPO_ROOT = Path(__file__).parents[2]
+# SECURITY has no executor yet: by default the service runs with a stub that passes. Production has no such switch.
+STUB_SECURITY_ENTRY = "tests.fakes.service_main"
+PRODUCTION_ENTRY = "agent_orchestrator.service"
 
 
 def project_toml(name: str, remote: Path, checks: list[tuple[str, str]], repo: str = "owner/demo") -> str:
@@ -36,7 +40,7 @@ name = "{name}"
 repo = "{repo}"
 remote_url = "{remote}"
 base_branch = "main"
-enabled_steps = ["DEV", "CHECKS", "REVIEW", "PUBLISH"]
+enabled_steps = ["DEV", "CHECKS", "REVIEW", "SECURITY", "PUBLISH"]
 {check_tables}
 [[agents]]
 name = "dev"
@@ -53,12 +57,21 @@ model = "claude-opus-4-5"
 prompt = "Review the diff."
 allowed_tools = ["Read"]
 timeout_s = 120
+
+[[agents]]
+name = "security"
+role = "security"
+model = "claude-opus-4-5"
+prompt = "Look for vulnerabilities."
+allowed_tools = ["Read"]
+timeout_s = 120
 """
 
 
 class Harness:
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.entry = STUB_SECURITY_ENTRY
         self.socket = root / "api.sock"
         self.config_path = root / "config.toml"
         self.prs_path = root / "prs.json"
@@ -82,8 +95,8 @@ class Harness:
         self._log_files.append(log)
         with open(log, "wb") as out:
             self.proc = subprocess.Popen(
-                [sys.executable, "-m", "agent_orchestrator.service", "serve", "--config", str(self.config_path)],
-                env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                [sys.executable, "-m", self.entry, "serve", "--config", str(self.config_path)],
+                env=env, cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
             )
 
     def service_log(self) -> str:

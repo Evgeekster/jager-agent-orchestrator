@@ -8,7 +8,7 @@ import pytest
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import follow_log
 
-from .conftest import git_out, make_remote
+from .conftest import PRODUCTION_ENTRY, git_out, make_remote
 
 pytestmark = pytest.mark.e2e
 
@@ -28,6 +28,18 @@ async def test_task_reaches_pr(harness, git_remote):
     assert pr["repo"] == "owner/demo" and pr["branch"] == f"ao/task-{tid}" and pr["url"] == task["pr_url"]
     assert git_out(git_remote, "show", f"{task['branch']}:fake_change.txt") == "change\n"
     assert git_out(git_remote, "rev-parse", task["branch"]).strip() == task["head_commit"]
+
+
+async def test_production_service_blocks_without_a_security_executor(harness, git_remote):
+    harness.entry = PRODUCTION_ENTRY
+    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE=HAPPY)
+    pid = await harness.save_project("demo", git_remote, [("tests", "make test")])
+    tid = await harness.add_task(pid)
+
+    d = await harness.wait_state(tid, "BLOCKED")
+
+    assert d["task"]["blocked_step"] == "SECURITY" and d["task"]["pr_url"] is None and harness.prs() == []
+    assert d["attempts"][-1]["error"] == "нет исполнителя шага SECURITY"
 
 
 async def test_crash_resumes_same_step(harness, git_remote):

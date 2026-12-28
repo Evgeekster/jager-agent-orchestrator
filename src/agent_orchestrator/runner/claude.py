@@ -10,7 +10,7 @@ import signal
 from collections import deque
 
 from agent_orchestrator.models import Config, LogStream, Role
-from agent_orchestrator.runner.base import LineCallback, RunRequest, RunResult
+from agent_orchestrator.runner.base import EventCallback, LineCallback, RunRequest, RunResult
 
 # Read-only roles (reviewer, security) get an allowlist of built-in tools, whatever their configuration says,
 # and the write tools are denied explicitly as well.
@@ -156,7 +156,10 @@ class ClaudeCodeRunner:
         self._config = config
         self._grace = kill_grace_s
 
-    async def run(self, request: RunRequest, on_line: LineCallback) -> RunResult:
+    async def run(
+        self, request: RunRequest, on_line: LineCallback, on_event: EventCallback | None = None
+    ) -> RunResult:
+        # on_event is accepted but not called yet: the event parser arrives with the history stream
         argv = build_argv(self._config, request)
         try:
             proc = await asyncio.create_subprocess_exec(

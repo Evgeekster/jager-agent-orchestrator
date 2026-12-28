@@ -6,11 +6,11 @@ from collections.abc import Iterable, Sequence
 
 from .entities import FindingIn, Outcome, Severity, Step, Task, TaskState, Transition
 
-STEP_ORDER: list[Step] = [Step.TESTS, Step.DEV, Step.CHECKS, Step.REVIEW, Step.QA, Step.PUBLISH]
-MANDATORY_STEPS: set[Step] = {Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH}
-STAGE1_STEPS: list[Step] = [Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH]
+STEP_ORDER: list[Step] = [Step.TESTS, Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.QA, Step.PUBLISH]
+MANDATORY_STEPS: set[Step] = {Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.PUBLISH}
+STAGE1_STEPS: list[Step] = [Step.DEV, Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.PUBLISH]
 OPTIONAL_STEPS: set[Step] = {Step.TESTS, Step.QA}
-RETURNABLE_STEPS: set[Step] = {Step.CHECKS, Step.REVIEW, Step.QA}
+RETURNABLE_STEPS: set[Step] = {Step.CHECKS, Step.REVIEW, Step.SECURITY, Step.QA}
 MAX_CRASH_RETRIES = 2
 DEFAULT_MAX_RETURNS = 3
 
@@ -40,7 +40,9 @@ def decide(
     enabled_steps: Iterable[Step],
     max_returns: int,
     findings: Sequence[FindingIn] = (),
+    block_reason: str | None = None,
 ) -> Transition:
+    """`block_reason` overrides the outcome: BLOCKED at once, the counters stay as they were."""
     if task.state.value != step.value:
         raise ValueError(f"task state {task.state} does not match step {step}")
 
@@ -49,7 +51,12 @@ def decide(
 
     t = Transition(new_state=TaskState(step.value), returns=task.returns, crashes=task.crashes)
 
-    if outcome == Outcome.ok:
+    if block_reason is not None:
+        t.new_state = TaskState.BLOCKED
+        t.blocked_reason = block_reason
+        t.blocked_step = Step.DEV
+        t.events.append("blocked")
+    elif outcome == Outcome.ok:
         t.new_state = next_state(step, enabled_steps)
         t.crashes = 0
         if t.new_state == TaskState.HUMAN:
@@ -78,8 +85,8 @@ def decide(
 
 
 def retry_blocked(task: Task) -> Transition:
+    """A tainted task always restarts at DEV; the caller also drops its head commit and the mark."""
     if task.state != TaskState.BLOCKED or task.blocked_step is None:
         raise ValueError("task is not blocked")
-    return Transition(
-        new_state=TaskState(task.blocked_step.value), returns=0, crashes=0
-    )
+    step = Step.DEV if task.tainted else task.blocked_step
+    return Transition(new_state=TaskState(step.value), returns=0, crashes=0)

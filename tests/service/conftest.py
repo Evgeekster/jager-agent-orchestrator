@@ -6,6 +6,7 @@ from agent_orchestrator.models import Agent, Check, Config, Project, Role, TaskS
 from agent_orchestrator.service.service import Service
 from tests.fakes.githost import FakeGitHost
 from tests.fakes.notifier import FakeNotifier
+from tests.fakes.security import StubbedSecurityService
 
 GITHUB_TOKEN = "ghp_secret_github_token_123"
 TELEGRAM_TOKEN = "123456:secret-telegram-token"
@@ -35,7 +36,7 @@ def notifier() -> FakeNotifier:
 
 @pytest.fixture
 def svc(cfg, githost, notifier):
-    s = Service(cfg, githost_factory=lambda: githost, notifier_factory=lambda project: notifier)
+    s = StubbedSecurityService(cfg, githost_factory=lambda: githost, notifier_factory=lambda project: notifier)
     s.db.migrate()
     yield s
     s.db.close()
@@ -47,7 +48,7 @@ async def setup_project(svc: Service, git_remote, checks: list[str] | None = Non
         [Check(project_id=0, position=i, name=f"check{i}", command=c, timeout_s=30)
          for i, c in enumerate(checks if checks is not None else ["make test"])],
     )
-    for name, role in (("dev-1", Role.dev), ("rev-1", Role.reviewer)):
+    for name, role in (("dev-1", Role.dev), ("rev-1", Role.reviewer), ("sec-1", Role.security)):
         await svc.save_agent(Agent(
             project_id=project.id, name=name, role=role, model="sonnet", prompt="p",
             allowed_tools=["Read", "Edit"], timeout_s=60,

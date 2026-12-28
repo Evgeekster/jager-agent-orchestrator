@@ -9,7 +9,6 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from enum import Enum
-from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +37,8 @@ from ..models import (
     Transition,
     utcnow,
 )
+
+from .migrations import migrate
 
 LOG_CAP_BYTES = 5 * 1024 * 1024
 LOG_TRUNCATED_TEXT = "лог обрезан: превышен лимит 5 МБ"
@@ -78,7 +79,7 @@ SELECT f.id AS finding_id, f.severity, f.title, f.scenario, f.detail, f.file, f.
        json_extract(ia.agent_snapshot, '$.model') AS introduced_agent_model,
        fa.id AS attempt_id, fa.step AS attempt_step, fa.number AS attempt_number,
        json_extract(fa.agent_snapshot, '$.name') AS attempt_agent_name,
-       f.status, f.task_id, t.title AS task_title
+       f.status, f.category, f.task_id, t.title AS task_title
 FROM findings f
 JOIN tasks t ON t.id = f.task_id
 JOIN attempts fa ON fa.id = f.attempt_id
@@ -88,6 +89,7 @@ LEFT JOIN attempts ia ON ia.id = f.introduced_attempt_id
 
 class Database:
     def __init__(self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES) -> None:
+        self._path = Path(path)
         self._log_cap_bytes = log_cap_bytes
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
@@ -102,9 +104,8 @@ class Database:
             self._conn.close()
 
     def migrate(self) -> None:
-        sql = (resources.files("agent_orchestrator") / "db" / "schema.sql").read_text("utf-8")
         with self._lock:
-            self._conn.executescript(sql)
+            migrate(self._conn, self._path)
 
     # ---- plumbing ----
 
@@ -137,8 +138,8 @@ class Database:
     @staticmethod
     def _project(r: sqlite3.Row) -> Project:
         d = dict(r)
-        d["enabled_steps"] = json.loads(d["enabled_steps"])
-        d["protected_paths"] = json.loads(d["protected_paths"])
+        for key in ("enabled_steps", "protected_paths", "sandbox_ro_paths", "secret_exceptions"):
+            d[key] = json.loads(d[key])
         return Project.model_validate(d)
 
     @staticmethod
@@ -181,18 +182,20 @@ class Database:
             json.dumps([s.value for s in project.enabled_steps]),
             json.dumps(project.protected_paths), project.max_returns,
             project.notify_channel, int(project.archived),
+            json.dumps(project.sandbox_ro_paths), json.dumps(project.secret_exceptions),
         )
         with self._tx() as c:
             if project.id is None:
                 pid = c.execute(
                     "INSERT INTO projects(name, repo, remote_url, base_branch, enabled_steps, protected_paths,"
-                    " max_returns, notify_channel, archived) VALUES (?,?,?,?,?,?,?,?,?)", values,
+                    " max_returns, notify_channel, archived, sandbox_ro_paths, secret_exceptions) VALUES (?,?,?,?,?,?,?,?,?,?,?)", values,
                 ).lastrowid
             else:
                 pid = project.id
                 c.execute(
                     "UPDATE projects SET name=?, repo=?, remote_url=?, base_branch=?, enabled_steps=?,"
-                    " protected_paths=?, max_returns=?, notify_channel=?, archived=? WHERE id=?",
+                    " protected_paths=?, max_returns=?, notify_channel=?, archived=?, sandbox_ro_paths=?,"
+                    " secret_exceptions=? WHERE id=?",
                     (*values, pid),
                 )
         return self.get_project(pid)  # type: ignore[return-value]
@@ -261,11 +264,12 @@ class Database:
             tid = c.execute(
                 "INSERT INTO tasks(project_id, title, description, acceptance_criteria, state, paused, returns,"
                 " crashes, branch, base_commit, head_commit, pr_url, cost_usd, blocked_reason, blocked_step,"
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, updated_at, tainted) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task.project_id, task.title, task.description, json.dumps(task.acceptance_criteria),
                  task.state.value, int(task.paused), task.returns, task.crashes, task.branch, task.base_commit,
                  task.head_commit, task.pr_url, task.cost_usd, task.blocked_reason,
-                 _enc(task.blocked_step), _iso(task.created_at), _iso(task.updated_at)),
+                 _enc(task.blocked_step), _iso(task.created_at), _iso(task.updated_at),
+                 int(task.tainted)),
             ).lastrowid
         return self.get_task(tid)  # type: ignore[return-value]
 
@@ -358,8 +362,8 @@ class Database:
                 raise ValueError(f"attempt {attempt_id} is {att['status']}, not running")
             task_id = att["task_id"]
             c.execute(
-                "UPDATE attempts SET status=?, outcome=?, summary=?, cost_usd=?, finished_at=? WHERE id=?",
-                (AttemptStatus.finished.value, result.outcome.value, result.summary or result.error,
+                "UPDATE attempts SET status=?, outcome=?, summary=?, error=?, cost_usd=?, finished_at=? WHERE id=?",
+                (AttemptStatus.finished.value, result.outcome.value, result.summary, result.error,
                  result.cost_usd, _now(), attempt_id),
             )
             for f in result.findings:
@@ -396,10 +400,11 @@ class Database:
         a = f.attribution or Attribution(kind=AttributionKind.unknown)
         c.execute(
             "INSERT INTO findings(task_id, attempt_id, severity, file, line, scenario, title, status, detail,"
-            " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject, category)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, attempt_id, f.severity.value, f.file, f.line, f.scenario, f.title,
-             FindingStatus.open.value, f.detail, a.commit, a.attempt_id, a.kind.value, a.snippet, a.commit_subject),
+             FindingStatus.open.value, f.detail, a.commit, a.attempt_id, a.kind.value, a.snippet, a.commit_subject,
+             f.category),
         )
 
     @staticmethod

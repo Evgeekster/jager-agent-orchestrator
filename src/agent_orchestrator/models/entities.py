@@ -24,6 +24,7 @@ class TaskState(StrEnum):
     DEV = "DEV"
     CHECKS = "CHECKS"
     REVIEW = "REVIEW"
+    SECURITY = "SECURITY"
     QA = "QA"
     PUBLISH = "PUBLISH"
     HUMAN = "HUMAN"
@@ -35,6 +36,7 @@ class Step(StrEnum):
     DEV = "DEV"
     CHECKS = "CHECKS"
     REVIEW = "REVIEW"
+    SECURITY = "SECURITY"
     QA = "QA"
     PUBLISH = "PUBLISH"
 
@@ -122,6 +124,8 @@ class Project(BaseModel):
     max_returns: int = 3
     notify_channel: str | None = None
     archived: bool = False
+    sandbox_ro_paths: list[str] = Field(default_factory=list)  # extra read-only mounts for project tools
+    secret_exceptions: list[str] = Field(default_factory=list)  # false positives of the secret scan
 
     @field_validator("enabled_steps")
     @classmethod
@@ -193,6 +197,7 @@ class Task(BaseModel):
     cost_usd: float = 0.0
     blocked_reason: str | None = None
     blocked_step: Step | None = None
+    tainted: bool = False  # a secret is in the branch history; retry restarts from base
     created_at: UtcDatetime = Field(default_factory=utcnow)
     updated_at: UtcDatetime = Field(default_factory=utcnow)
 
@@ -206,6 +211,7 @@ class Attempt(BaseModel):
     status: AttemptStatus = AttemptStatus.running
     outcome: Outcome | None = None
     summary: str | None = None
+    error: str | None = None  # step failure text; before schema 3 it was stored in summary
     cost_usd: float = 0.0
     started_at: UtcDatetime = Field(default_factory=utcnow)
     finished_at: UtcDatetime | None = None
@@ -243,6 +249,7 @@ class FindingBase(BaseModel):
     scenario: str  # what goes wrong
     title: str
     detail: str | None = None  # raw error text, truncated to DETAIL_MAX
+    category: str | None = None  # security findings only; "secret" is a leaked secret
 
     _cut_detail = field_validator("detail")(_truncate(DETAIL_MAX))
 
@@ -286,6 +293,104 @@ class ErrorReport(BaseModel):
     status: FindingStatus
     task_id: int
     task_title: str
+    category: str | None = None
+
+
+class AttemptDetail(Attempt):
+    prompt: str | None = None  # None: not recorded
+    input_findings: list[ErrorReport] = Field(default_factory=list)
+
+
+class CommitFile(BaseModel):
+    path: str
+    added: int | None = None  # None: binary file
+    deleted: int | None = None
+
+
+class CommitRecord(BaseModel):
+    sha: str
+    parent: str
+    task_id: int
+    attempt_id: int
+    subject: str
+    agent_name: str
+    files: list[CommitFile] = Field(default_factory=list)
+    created_at: UtcDatetime = Field(default_factory=utcnow)
+
+
+class CommitDetail(CommitRecord):
+    diff: str
+    diff_truncated: bool = False
+
+
+class EventKind(StrEnum):
+    text = "text"
+    tool_use = "tool_use"
+    tool_result = "tool_result"
+
+
+class AttemptEventIn(BaseModel):
+    """One agent action as parsed from the runner's stream."""
+
+    kind: EventKind
+    tool: str | None = None
+    file: str | None = None  # repo-relative
+    tool_use_id: str | None = None
+    payload: str
+
+
+class AttemptEvent(AttemptEventIn):
+    attempt_id: int
+    seq: int
+    ts: UtcDatetime = Field(default_factory=utcnow)
+    truncated: bool = False
+
+
+class HistoryKind(StrEnum):
+    commit = "commit"
+    finding = "finding"
+    crash = "crash"
+
+
+class HistoryItem(BaseModel):
+    kind: HistoryKind
+    ref: str  # commit sha | finding id | attempt id
+    ts: UtcDatetime
+    project_id: int
+    task_id: int
+    task_title: str
+    attempt_id: int
+    step: Step
+    agent_name: str | None = None  # who wrote the commit / introduced the finding (blame only) / crashed
+    severity: Severity | None = None
+    title: str
+    file: str | None = None
+    line: int | None = None
+    security: bool = False  # found by the SECURITY step
+    attribution: AttributionKind | None = None
+
+
+class ErrorContext(BaseModel):
+    """Everything that led to one finding."""
+
+    error: ErrorReport
+    found_by: AttemptDetail
+    commit: CommitDetail | None = None
+    introduced_by: AttemptDetail | None = None
+    file_events: list[AttemptEvent] = Field(default_factory=list)  # of introduced_by, touching error.file
+    events_recorded: bool = False  # False: purged or never recorded
+
+
+class ServiceStatus(BaseModel):
+    pid: int
+    version: str
+    protocol: int
+    started_at: UtcDatetime
+    running_task_id: int | None = None
+    running_attempt_id: int | None = None
+    problems: list[str] = Field(default_factory=list)
+    missing_tokens: list[str] = Field(default_factory=list)  # variable names, never values
+    env_path: str
 
 
 class OutboxMessage(BaseModel):
@@ -305,6 +410,8 @@ class StepResult(BaseModel):
     head_commit: str | None = None
     pr_url: str | None = None
     error: str | None = None
+    commit: CommitDetail | None = None  # DEV only: stored together with the attempt
+    block_reason: str | None = None  # set: the task goes to BLOCKED at once
 
 
 class Transition(BaseModel):
