@@ -30,7 +30,7 @@ FINDINGS_SCHEMA: dict = {
 }
 
 
-def _task_block(task: Task) -> str:
+def task_block(task: Task) -> str:
     criteria = "\n".join(f"- {c}" for c in task.acceptance_criteria)
     return f"# Task: {task.title}\n\n{task.description}\n\n## Acceptance criteria\n{criteria}\n"
 
@@ -49,7 +49,7 @@ def _location(f: Finding) -> str:
 
 
 def build_dev_prompt(task: Task, open_findings: list[Finding]) -> str:
-    parts = [_task_block(task)]
+    parts = [task_block(task)]
     blocking = [f for f in open_findings if f.status is FindingStatus.open and f.severity.blocking]
     if blocking:
         lines = [f"- [{f.severity.value}] {f.title}{_location(f)}: {f.scenario}" for f in blocking]
@@ -63,7 +63,7 @@ def build_dev_prompt(task: Task, open_findings: list[Finding]) -> str:
 
 def build_review_prompt(task: Task, diff: str) -> str:
     return (
-        _task_block(task)
+        task_block(task)
         + "\n## Diff under review\n" + fenced(diff) + "\n"
         "## Rules\nReview only this diff against the task and its acceptance criteria. "
         "Report real defects as findings with severity critical, high, medium or low; "

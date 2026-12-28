@@ -8,11 +8,13 @@ import pytest
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import follow_log
 
+from tests.security import keys
+
 from .conftest import git_out, make_remote
 
 pytestmark = pytest.mark.e2e
 
-HAPPY = "edit,findings_none"
+HAPPY = "edit,findings_none,findings_none"  # DEV, REVIEW, SECURITY
 
 
 async def test_task_reaches_pr(harness, git_remote):
@@ -30,15 +32,35 @@ async def test_task_reaches_pr(harness, git_remote):
     assert git_out(git_remote, "rev-parse", task["branch"]).strip() == task["head_commit"]
 
 
-async def test_production_service_blocks_without_a_security_executor(harness, git_remote):
-    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE=HAPPY, E2E_REAL_SECURITY="1")
+async def test_secret_found_by_the_security_agent_never_leaves_the_machine(harness, git_remote):
+    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none,security_secret," + HAPPY)
     pid = await harness.save_project("demo", git_remote, [("tests", "make test")])
     tid = await harness.add_task(pid)
 
     d = await harness.wait_state(tid, "BLOCKED")
 
-    assert d["task"]["blocked_step"] == "SECURITY" and d["task"]["pr_url"] is None and harness.prs() == []
-    assert d["attempts"][-1]["error"] == "нет исполнителя шага SECURITY"
+    leaked = d["task"]["head_commit"]
+    assert d["task"]["tainted"] and "отзовите" in d["task"]["blocked_reason"] and d["task"]["pr_url"] is None
+    assert harness.prs() == [] and "ao/task" not in git_out(git_remote, "branch", "--list")
+    await harness.ao("task", "retry", str(tid))
+    d = await harness.wait_state(tid, "HUMAN")
+    assert git_out(git_remote, "rev-list", f"main..ao/task-{tid}").split() == [d["task"]["head_commit"]]
+    assert d["task"]["head_commit"] != leaked and len(harness.prs()) == 1
+
+
+async def test_planted_key_never_becomes_a_commit(harness, git_remote):
+    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE="write", FAKE_CLAUDE_CONTENT=keys.GITHUB)
+    pid = await harness.save_project("demo", git_remote, [("tests", "make test")])
+    tid = await harness.add_task(pid)
+
+    d = await harness.wait_state(tid, "BLOCKED")
+
+    assert [(a["step"], a["outcome"], a["commit_sha"]) for a in d["attempts"]] == [("DEV", "crash", None)] * 3
+    errors = await harness.ao("task", "errors", str(tid))
+    assert "settings.py:1" in errors and keys.GITHUB not in errors
+    for f in harness.root.glob("state.db*"):
+        assert keys.GITHUB.encode() not in f.read_bytes()
+    assert keys.GITHUB not in harness.service_log()
 
 
 async def test_crash_resumes_same_step(harness, git_remote):
@@ -63,7 +85,7 @@ async def test_crash_resumes_same_step(harness, git_remote):
 
 async def test_second_project_needs_no_code_change(harness, git_remote, tmp_path):
     other = make_remote(tmp_path / "other", "# other repo\n", "test:\n\t@test -f README.md\n")
-    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none,edit,findings_none")
+    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE=f"{HAPPY},{HAPPY}")
     p1 = await harness.save_project("demo", git_remote, [("tests", "make test")])
     t1 = await harness.add_task(p1)
     await harness.wait_state(t1, "HUMAN")

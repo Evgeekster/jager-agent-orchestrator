@@ -41,6 +41,18 @@ FINDING_PREEXISTING = {
 }
 
 
+SECURITY = {
+    "security_high": [dict(FINDING_HIGH, category="injection")],
+    "security_secret": [dict(FINDING_HIGH, category="secret", severity="critical", title="Leaked key")],
+    "security_secret_low": [dict(FINDING_LOW, category="secret", title="Leaked key")],
+    "security_bad_category": [dict(FINDING_HIGH, category="style")],
+    "security_minor": [
+        dict(FINDING_LOW, category="configuration", severity="medium", title="Verbose errors", scenario="attacker reads"),
+        dict(FINDING_LOW, category="cryptography", title="Old hash", scenario="attacker waits"),
+    ],
+}
+
+
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -254,6 +266,8 @@ def run(scenario, state_dir=None):
         return run_ok(structured={"findings": [FINDING_PREEXISTING]})
     if scenario == "findings_none":
         return run_ok(structured={"findings": []})
+    if scenario in SECURITY:
+        return run_ok(structured={"findings": SECURITY[scenario]})
     if scenario == "bad_json":
         return run_ok(structured={"findings": "not-a-list", "unexpected": True})
     if scenario == "crash":

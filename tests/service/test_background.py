@@ -216,3 +216,35 @@ async def test_stop_is_refused_while_a_step_runs_unless_forced(cfg, sandbox, git
         stop.set()
         await asyncio.wait({run}, timeout=15)
         service.close()
+
+
+@pytest.mark.parametrize("how", ["request", "signal"])
+async def test_clients_hear_that_the_service_stops_on_purpose(paths, how):
+    import json
+
+    await ensure_running(paths)
+    pid = (await status(paths.socket))["pid"]
+    readers = []
+    for i in range(5):
+        r, w = await asyncio.open_unix_connection(str(paths.socket))
+        assert json.loads(await r.readline())["event"] == p.HELLO
+        w.write(p.encode(p.Request(id=1, method=p.SUBSCRIBE)))
+        assert p.SERVICE_STOPPING in json.loads(await r.readline())["result"]["subscribed"]
+        readers.append((r, w))  # a collected writer closes its connection
+    if how == "signal":
+        os.kill(pid, signal.SIGTERM)
+    else:
+        async with ApiClient(paths.socket) as c:
+            await c.call(p.SERVICE_STOP)
+    for r, w in readers:
+        rest = await asyncio.wait_for(r.read(), 15)
+        assert json.loads(rest.splitlines()[-1]) == {"event": "service_stopping", "data": {}}
+    await gone(pid)
+
+
+async def test_version_is_that_of_the_installed_package(paths):
+    from importlib.metadata import version
+
+    await ensure_running(paths)
+    async with ApiClient(paths.socket) as c:
+        assert c.service_version == version("agent-orchestrator") == (await c.call(p.SERVICE_STATUS))["version"]

@@ -12,6 +12,9 @@ from .github import GitHostError
 
 def build_body(task: Task, minor_findings: list[FindingIn]) -> str:
     parts = [task.description, "## Критерии приёмки\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria)]
+    # a security finding has a category; the repository may be public, so only their number is told
+    security = {(f.file, f.line, f.title) for f in minor_findings if f.category is not None}
+    minor_findings = [f for f in minor_findings if f.category is None]
     if minor_findings:
         lines, seen = [], set()
         for f in minor_findings:
@@ -21,6 +24,8 @@ def build_body(task: Task, minor_findings: list[FindingIn]) -> str:
             where = f" (`{f.file}:{f.line}`)" if f.file and f.line else f" (`{f.file}`)" if f.file else ""
             lines.append(f"- **{f.severity.value}** {f.title}{where}: {f.scenario}")
         parts.append("## Замечания\n" + "\n".join(lines))
+    if security:
+        parts.append(f"Незначительных замечаний безопасности: {len(security)}. Подробности видит автор задачи.")
     return "\n\n".join(parts) + "\n"
 
 

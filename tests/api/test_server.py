@@ -334,7 +334,8 @@ async def test_subscribe_honours_the_event_filter(server, sock, bus):
         bus.publish(p.LOG, log_line(1))
         ev = await asyncio.wait_for(anext(c.events()), 5)
         assert ev.event == p.LOG
-        assert (await c.call(p.SUBSCRIBE))["subscribed"] == sorted([p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG])
+        assert (await c.call(p.SUBSCRIBE))["subscribed"] == sorted(
+            [p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG, p.SERVICE_STOPPING])
         bus.publish(p.TASK_CHANGED, make_task(5))
         ev = await asyncio.wait_for(anext(c.events()), 5)
         assert ev.event == p.TASK_CHANGED and ev.data["id"] == 5
@@ -361,3 +362,23 @@ async def test_stop_does_not_hang_on_a_connection_being_accepted(sock, facade, b
     finally:
         client.close()
     assert not sock.exists()
+
+
+async def test_announcing_a_stop_is_bounded_and_reaches_late_subscribers(server, sock):
+    import time
+
+    deaf_r, deaf_w = await asyncio.open_unix_connection(str(sock), limit=1024)
+    deaf_w.write(p.encode(p.Request(id=1, method=p.SUBSCRIBE)))
+    await asyncio.sleep(0.05)
+    for w in list(server._writers):
+        w.write(b"x" * 5_000_000)  # it never reads: the buffer stays full
+    started = time.monotonic()
+    await server.announce_stop()
+    assert time.monotonic() - started < 2
+    r, w = await asyncio.open_unix_connection(str(sock))
+    await r.readline()
+    w.write(p.encode(p.Request(id=1, method=p.SUBSCRIBE, params={"events": [p.SERVICE_STOPPING]})))
+    await r.readline()
+    assert p.decode(await asyncio.wait_for(r.readline(), 2)) == p.Event(event=p.SERVICE_STOPPING)
+    deaf_w.close()
+    w.close()

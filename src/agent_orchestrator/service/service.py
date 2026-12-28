@@ -62,7 +62,7 @@ from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
 
 from .env_file import TOKENS
-from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor
+from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor, SecurityExecutor
 from .fake_githost import FileGitHost
 
 log = logging.getLogger(__name__)
@@ -110,6 +110,7 @@ class Service:
             Step.DEV: DevExecutor(self.db, self.workspace, self.runner),
             Step.CHECKS: ChecksExecutor(self.db, self.workspace),
             Step.REVIEW: ReviewExecutor(self.db, self.workspace, self.runner),
+            Step.SECURITY: SecurityExecutor(self.db, self.workspace, self.runner),
             Step.PUBLISH: PublishExecutor(self.db, self.workspace, self._githost_factory),
         }
         self.engine = Engine(
@@ -174,6 +175,7 @@ class Service:
         ]
         try:
             await stop.wait()
+            await self.api.announce_stop()
         finally:
             engine.cancel()  # interrupts a running attempt; the task keeps its state and the step re-runs
             for t in side:

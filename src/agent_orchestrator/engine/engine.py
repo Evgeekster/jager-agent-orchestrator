@@ -184,7 +184,9 @@ class Engine:
         if role is not None and agent is None:
             error = f"нет активного агента роли {role.value}"
             await on_line(LogStream.system, error)
-            return self._finish(task, project, attempt, StepResult(outcome=Outcome.crash, error=error))
+            reason = f"{error}: добавьте его в проект и повторите задачу"  # trying again by itself cannot help
+            result = StepResult(outcome=Outcome.crash, error=error, block_reason=reason)
+            return self._finish(task, project, attempt, result, blocked_step=step)
 
         ctx = StepContext(
             project=project,
@@ -231,7 +233,9 @@ class Engine:
             log.exception("step %s crashed", step)
             return StepResult(outcome=Outcome.crash, error=f"{type(exc).__name__}: {exc}")
 
-    def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
+    def _finish(
+        self, task: Task, project, attempt: Attempt, result: StepResult, blocked_step: Step | None = None
+    ) -> Task:
         step = Step(task.state.value)
         result = self.redactor.model(result)  # everything a step says is stored from here
         if result.head_commit and step != Step.DEV and result.head_commit != task.head_commit:
@@ -243,6 +247,8 @@ class Engine:
             task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings,
             result.block_reason,
         )
+        if blocked_step is not None:  # where a retry goes on; a block normally means a new DEV round
+            transition.blocked_step = blocked_step
         updates = {}
         if result.head_commit and step == Step.DEV:  # only DEV moves the head
             updates["head_commit"] = result.head_commit

@@ -10,8 +10,7 @@ from agent_orchestrator.models import (
     STAGE1_STEPS,
     AttemptStatus, AttributionKind, Check, FindingStatus, LogStream, Outcome, Project, Step, TaskState,
 )
-from agent_orchestrator.service import service as service_mod
-from tests.fakes.security import StubbedSecurityService
+from agent_orchestrator.service.service import Service
 from tests.service.conftest import GITHUB_TOKEN, TELEGRAM_TOKEN, setup_project, step_until
 
 
@@ -122,22 +121,8 @@ async def test_review_parse_error_is_a_crash(svc, git_remote, fake_claude_env):
     assert task.state == TaskState.REVIEW and await svc.task_errors(task.id) == []
 
 
-async def test_production_service_never_skips_security(cfg, sandbox, git_remote, fake_claude_env, githost):
-    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
-    s = service_mod.Service(cfg, sandbox=sandbox, githost_factory=lambda: githost)
-    s.db.migrate()
-    try:
-        project = await setup_project(s, git_remote)
-        task = await step_until(s, (await add(s, project)).id)
-        assert task.state == TaskState.BLOCKED and task.blocked_step == Step.SECURITY
-        assert s.db.list_attempts(task.id)[-1].error == "нет исполнителя шага SECURITY"
-        assert githost.calls == []
-    finally:
-        s.db.close()
-
-
 async def test_minor_findings_go_into_the_pr_and_become_reported(svc, git_remote, fake_claude_env, githost):
-    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_low")
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_low,findings_none")
     project = await setup_project(svc, git_remote)
     task = await step_until(svc, (await add(svc, project)).id)
     assert task.state == TaskState.HUMAN and task.returns == 0
@@ -149,7 +134,7 @@ async def test_minor_findings_go_into_the_pr_and_become_reported(svc, git_remote
 async def test_publish_without_github_token_crashes_clearly(cfg, sandbox, git_remote, fake_claude_env, monkeypatch):
     monkeypatch.delenv("AO_GITHUB_TOKEN", raising=False)
     fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
-    s = StubbedSecurityService(cfg, sandbox=sandbox)
+    s = Service(cfg, sandbox=sandbox)
     s.db.migrate()
     try:
         project = await setup_project(s, git_remote)
@@ -345,7 +330,7 @@ async def test_save_project_rejects_option_like_and_credentialed_remote_urls(svc
 
 
 async def test_log_cap_comes_from_the_config(cfg, git_remote):
-    s = service_mod.Service(cfg.model_copy(update={"log_cap_bytes": 100}))
+    s = Service(cfg.model_copy(update={"log_cap_bytes": 100}))
     s.db.migrate()
     try:
         project = await setup_project(s, git_remote)

@@ -12,7 +12,7 @@ from agent_orchestrator.models import (
 from agent_orchestrator.security.redact import RedactingFormatter, Redactor
 from agent_orchestrator.workspace.git import GitError
 from agent_orchestrator.workspace.workspace import SecretsFound
-from tests.fakes.security import StubbedSecurityService
+from agent_orchestrator.service.service import Service
 from tests.security import keys
 from tests.service.conftest import setup_project, step_until
 from tests.service.test_service import add, git_out
@@ -27,7 +27,7 @@ def own(monkeypatch):
 
 @pytest.fixture
 def service(own, cfg, sandbox, githost):
-    s = StubbedSecurityService(cfg, sandbox=sandbox, githost_factory=lambda: githost, notifier_factory=lambda p: None)
+    s = Service(cfg, sandbox=sandbox, githost_factory=lambda: githost, notifier_factory=lambda p: None)
     s.db.migrate()
     yield s
     s.db.close()

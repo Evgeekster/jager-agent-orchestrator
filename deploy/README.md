@@ -6,7 +6,7 @@
 
 ## Шаги
 
-1. Поставить зависимости проекта: `uv sync`.
+1. Поставить зависимости: `uv sync --extra app` (без окна приложения достаточно `uv sync`).
 2. `uv run ao setup`. Команда создаёт каталоги, `config.toml`, пустой файл `env` и ярлык приложения. Существующее не меняет.
 3. Выполнить `claude setup-token` и записать токены в `~/.config/agent-orchestrator/env` (права 0600):
 
@@ -17,6 +17,7 @@
    `AO_GITHUB_TOKEN` нужен для push и PR, `AO_TELEGRAM_TOKEN` для уведомлений.
 4. `uv run ao doctor`. Команда запускает настоящую песочницу и проверяет сеть, `claude`, git и наличие токенов.
 5. `uv run ao project save docs/examples/project.toml` со своим проектом. Сервис запустится сам.
+6. `uv run ao app` или ярлык Agent Orchestrator открывает окно приложения.
 
 ## Где что лежит
 

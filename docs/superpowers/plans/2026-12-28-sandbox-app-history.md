@@ -92,6 +92,8 @@ stop_service(force: bool) -> None   # service.stop; running step and not force -
 # ErrorContext: checked_commit has commit and introduced_by (the UI labels it "виновник не установлен");
 #   preexisting/unknown have neither, and events_recorded is False.
 # Lines: requests up to MAX_REQUEST_BYTES (1 MiB), replies up to MAX_REPLY_BYTES (64 MiB); a larger reply -> internal.
+# Event service_stopping (p.SERVICE_STOPPING, no data, subscribable): sent to every subscriber just before the service goes
+#   down on purpose (service.stop, SIGTERM); a client must not take what follows for a crash and start it again.
 # service.stop: the service sends the reply before it goes down; clients treat ConnectionLost after it as success.
 
 # paths.py

@@ -26,6 +26,10 @@ class Subscription:
             raise SubscriberOverflow
         return item
 
+    @property
+    def empty(self) -> bool:
+        return self._queue.empty()
+
     def _offer(self, item: tuple[str, Any]) -> bool:
         try:
             self._queue.put_nowait(item)

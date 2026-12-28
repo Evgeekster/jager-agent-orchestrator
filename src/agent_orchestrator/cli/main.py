@@ -14,7 +14,8 @@ from agent_orchestrator.api.client import ApiClient, ConnectionLost, follow_log
 from agent_orchestrator.cli import app_cmd, history_cmds, service_cmds
 from agent_orchestrator.cli.common import CliError, call_service, emit, indent, one_line, plain, table, to_json
 from agent_orchestrator.launcher import LaunchError
-from agent_orchestrator.models import Config
+from agent_orchestrator.paths import Paths
+from agent_orchestrator.security.prompt import SECURITY_AGENT_PROMPT
 
 PREEXISTING_TEXT = "существовало до задачи"
 UNKNOWN_TEXT = "не определено"
@@ -22,7 +23,7 @@ CHECKED_TEXT = "проверенный коммит, виновник не ус�
 
 
 def default_socket() -> str:
-    return os.environ.get("AO_SOCKET") or str(Config.with_defaults().socket_path)
+    return os.environ.get("AO_SOCKET") or str(Paths.from_env().socket)
 
 
 # --- rendering ---------------------------------------------------------------
@@ -112,6 +113,20 @@ def render_errors(errors: list[dict]) -> str:
     return "\n".join(out)
 
 
+SECURITY_AGENT_HINT = f'''
+
+Нет агента безопасности: без него задачи остановятся на шаге SECURITY. Добавьте в файл проекта и сохраните снова:
+
+[[agents]]
+name = "security"
+role = "security"
+model = "claude-opus-5-6"
+allowed_tools = ["Read", "Grep", "Glob"]
+prompt = """
+{SECURITY_AGENT_PROMPT}"""
+'''
+
+
 # --- project file ------------------------------------------------------------
 
 
@@ -158,8 +173,11 @@ async def _dispatch(client: ApiClient, args: argparse.Namespace) -> int:
             emit(args, r, render_projects(r["projects"]))
         else:
             r = await save_project(client, Path(args.file))
-            emit(args, r, f"Проект {r['project']['name']} (#{r['project']['id']}) сохранён, "
-                          f"агентов: {len(r['agents'])}")
+            text = f"Проект {r['project']['name']} (#{r['project']['id']}) сохранён, агентов: {len(r['agents'])}"
+            agents = (await client.call(p.AGENT_LIST, project_id=r["project"]["id"]))["agents"]
+            if not any(a["role"] == "security" and a["active"] for a in agents):
+                text += SECURITY_AGENT_HINT
+            emit(args, r, text)
     elif cmd == "agent":
         r = await client.call(p.AGENT_LIST, project_id=await _project_id(client, args.project))
         emit(args, r, render_agents(r["agents"]))

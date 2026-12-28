@@ -21,7 +21,8 @@ class ScriptedSandbox(BwrapSandbox):
                 state = Path(os.environ["FAKE_CLAUDE_STATE_DIR"])
                 state.mkdir(parents=True, exist_ok=True)
                 scenario = pick_sequence(state)
-            env = {"FAKE_CLAUDE_SCENARIO": scenario, "FAKE_CLAUDE_SLEEP": os.environ.get("FAKE_CLAUDE_SLEEP", "30")}
+            env = {"FAKE_CLAUDE_SCENARIO": scenario, "FAKE_CLAUDE_SLEEP": os.environ.get("FAKE_CLAUDE_SLEEP", "30"),
+                   "FAKE_CLAUDE_CONTENT": os.environ.get("FAKE_CLAUDE_CONTENT", "")}
             spec = dataclasses.replace(
                 spec, env={**spec.env, **env}, ro_paths=[*spec.ro_paths, FAKES / "samples"]
             )

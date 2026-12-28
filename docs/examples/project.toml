@@ -36,3 +36,14 @@ role = "reviewer"
 model = "claude-opus-4-5"
 prompt = "Review the diff against the acceptance criteria and report findings."
 allowed_tools = ["Read", "Grep", "Glob"]
+
+# Mandatory: without it a task stops at SECURITY. What to look for is fixed in the service; this prompt adds to it.
+[[agents]]
+name = "security"
+role = "security"
+model = "claude-opus-4-5"
+prompt = """
+Ты проверяешь безопасность изменений этого проекта.
+Для каждого замечания укажи файл и строку, что именно может сделать атакующий и к чему он получит доступ.
+"""
+allowed_tools = ["Read", "Grep", "Glob"]
