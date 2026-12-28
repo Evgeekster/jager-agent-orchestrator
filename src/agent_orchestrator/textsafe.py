@@ -1,17 +1,31 @@
-"""The one rule for showing text that agents wrote, in a terminal or in a window."""
+"""Making untrusted text honest: what a reader could not see, or would see in another order, is spelled out.
+
+Shared by the command line and the app. No dependencies on either.
+"""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 
+# Characters that render as nothing or as a blank, beyond what the Unicode categories below already say:
+# default-ignorable code points (some of them unassigned), blank letters and symbols, and the object placeholder.
+_BLANK = (
+    (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xFFFC, 0xFFFC), (0x13441, 0x13442),
+    (0x1D159, 0x1D159), (0xE0000, 0xE0FFF),
+)
+
 
 def _hidden(char: str) -> bool:
-    """Controls, reordering marks, and characters that look like nothing or like a space."""
+    """Controls, reordering marks, noncharacters, and whatever looks like nothing or like an ordinary space."""
     code = ord(char)
-    return char not in "\t\n" and (
-        unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp") or char in "\u115f\u1160\u2800\u3164\uffa0"
-        or char in "\u180b\u180c\u180d\u180f" or 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+    if char in "\t\n ":
+        return False
+    return (
+        unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp", "Zs")
+        or 0xFDD0 <= code <= 0xFDEF or code & 0xFFFE == 0xFFFE
+        or any(first <= code <= last for first, last in _BLANK)
     )
 
 
@@ -29,7 +43,8 @@ _EMOJI_GLUE = re.compile("[\ufe0f\u200d]")
 
 
 def _is_symbol(char: str) -> bool:
-    return char in "\u203c\u2049\u3030" or (unicodedata.category(char) in ("So", "Sm") and not _hidden(char))
+    """A picture. The operators of code are symbols to Unicode as well, but nobody joins or colours them."""
+    return not char.isascii() and (char in "\u203c\u2049\u3030" or (unicodedata.category(char) in ("So", "Sm") and not _hidden(char)))
 
 
 def _inside_emoji(text: str, i: int) -> bool:
@@ -45,10 +60,19 @@ def _inside_emoji(text: str, i: int) -> bool:
 
 
 def plain(text: str) -> str:
-    """Agent-made text that can neither drive the terminal nor hide or reorder a part of itself."""
+    """Agent-made text that can neither drive a terminal or a text widget nor hide or reorder a part of itself."""
     out, start = [], 0
     for m in _EMOJI_GLUE.finditer(text):
         if _inside_emoji(text, m.start()):
             out += [text[start:m.start()].translate(_VISIBLE), m[0]]
             start = m.end()
     return "".join([*out, text[start:].translate(_VISIBLE)])
+
+
+def hidden_part(text: str) -> str:
+    """'' if `text` shows everything it holds, else the text with the hidden characters spelled out.
+
+    For settings: no exceptions, a selector or a joiner inside an emoji is hidden there too.
+    """
+    shown = text.translate(_VISIBLE)
+    return shown if shown != text else ""

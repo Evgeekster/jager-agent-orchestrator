@@ -274,6 +274,36 @@ class FakeService(ServiceFacade):
         self.bus.publish(p.ATTEMPT_CHANGED, self.attempts[aid])
         return aid
 
+    def make_realistic(self) -> None:
+        """Longer, lifelike texts for screenshots; opt-in, because tests rely on the plain seed."""
+        for tid, title in (
+            (1, "Удаление VM вместе с дисками и записями DNS"), (2, "Health-проверка для балансировщика"),
+            (3, "Веб-терминал к виртуальной машине"), (4, "Загрузка образов в S3 с докачкой после обрыва"),
+            (5, "Письма о готовности образа"), (6, "Тестовые данные для каталога образов"),
+            (7, "Квоты на число VM для проекта"), (8, "Снимки дисков по расписанию"), (9, "Поиск VM по меткам"),
+            (10, "Журнал действий пользователя"), (11, "Перенос VM между узлами"), (12, "Корзина: промокоды"),
+            (13, "Возврат заказа из личного кабинета"),
+        ):
+            self.tasks[tid] = self.tasks[tid].model_copy(update={
+                "title": title, "description": f"{title}.\n\nСейчас это делается вручную через консоль хоста. Нужен метод "
+                "API и команда в клиенте; старое поведение не меняется.",
+                "acceptance_criteria": ["Чужую VM удалить нельзя: ответ 404", "Повторный запрос возвращает 204",
+                                        "Есть тесты на оба случая"]})
+        running = self.running_attempt()
+        for stream, text in (
+            (LogStream.stdout, "Читаю замечание: доступ к чужой VM, api/vms.py:89"),
+            (LogStream.stdout, "Read api/vms.py"), (LogStream.stdout, "Grep \"owner_id\" в api/, найдено 7 мест"),
+            (LogStream.stdout, "В get_vm владелец проверяется, в delete_vm нет. Вынесу проверку в общую функцию."),
+            (LogStream.stdout, "Edit api/vms.py"), (LogStream.stdout, "Edit tests/test_vms.py"),
+            (LogStream.stdout, "Bash uv run pytest tests/test_vms.py -q"),
+            (LogStream.stderr, "FAILED tests/test_vms.py::test_delete_foreign_vm - assert 403 == 404"),
+            (LogStream.stdout, "Критерий требует 404: по коду ответа нельзя узнать, что VM существует. Исправляю."),
+            (LogStream.stdout, "Edit api/errors.py"), (LogStream.stdout, "Bash uv run pytest tests/test_vms.py -q"),
+            (LogStream.stdout, "14 passed in 1.82s"),
+        ):
+            self._log(running.id, text, stream, ts=utcnow())
+        self.attempts[running.id] = running.model_copy(update={"started_at": utcnow() - timedelta(minutes=12)})
+
     # ---- lookups ----
 
     def _get(self, rows: dict, key: int, what: str):
