@@ -59,17 +59,6 @@ def test_implementations_define_every_facade_method(impl, name):
     assert [(k, v.default) for k, v in got.items()] == [(k, v.default) for k, v in want.items()]
 
 
-async def assert_not_implemented(*calls):
-    for call in calls:
-        with pytest.raises(p.ApiError) as e:
-            await call
-        assert e.value.code == p.INTERNAL
-
-
-async def test_service_control_is_not_implemented_yet(svc):  # stream 2 deletes this test
-    await assert_not_implemented(svc.service_status(), svc.stop_service(False))
-
-
 # ---- round trips ----
 
 async def finding(fake, kind, step=None):

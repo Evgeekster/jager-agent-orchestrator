@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_orchestrator.launcher import LaunchError, ensure_running
+from agent_orchestrator.launcher import LaunchError
 from agent_orchestrator.paths import Paths
 
 
@@ -43,8 +43,6 @@ def test_from_env_reads_the_process_environment(monkeypatch, tmp_path):
     assert Paths.from_env().state_dir == tmp_path / "agent-orchestrator"
 
 
-async def test_launcher_contract(tmp_path):
+def test_launch_error_carries_the_log_tail():
     err = LaunchError("не запустился", log_tail="last line")
     assert isinstance(err, RuntimeError) and str(err) == "не запустился" and err.log_tail == "last line"
-    with pytest.raises(NotImplementedError):
-        await ensure_running(Paths.from_env({"HOME": str(tmp_path)}))

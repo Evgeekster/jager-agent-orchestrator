@@ -22,19 +22,11 @@ NO_CULPRIT = {
     "preexisting": "существовало до задачи",
     "unknown": "виновник не установлен",
 }
+# With Bash a dev agent can write any line into the stream these actions are read from.
+CLAIM = "по отчёту самого агента, это не доказательство"
 BASH_NOTE = ("Здесь видны только действия, назвавшие файл его обычным путём: правки через Bash, по ссылке или через /proc "
              "сюда не попадают.")
 PAYLOAD_PREVIEW = 2000
-
-
-def _block(text: str, prefix: str = "    ") -> str:
-    """Multi-line agent text. Everything in it is indented, so lines of the service itself start further left."""
-    return indent(plain(text), prefix)  # plain first: `indent` would break lines at some of the hidden characters
-
-
-def _show(args: argparse.Namespace, result: Any, text: str) -> None:
-    """The only way out of this module: nothing is printed without `plain`."""
-    emit(args, result, plain(text))
 
 
 def _line(value: Any) -> str:
@@ -59,7 +51,7 @@ def _attempt(a: dict) -> str:
 
 
 def _section(title: str, body: str | None) -> list[str]:
-    return ["", f"{title}:", _block(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
+    return ["", f"{title}:", indent(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
 
 
 # --- rendering ---------------------------------------------------------------
@@ -109,7 +101,7 @@ def render_events(events: list[dict], preview: int | None = None) -> str:
         head = [f"[{e['seq']}]", _time(e["ts"]), EVENT_TEXT[e["kind"]], *(_line(e[k]) for k in ("tool", "file") if e[k])]
         payload = e["payload"]
         shortened = preview is not None and len(payload) > preview
-        out += [" ".join(head), _block(payload[:preview] if shortened else payload)]
+        out += [" ".join(head), indent(payload[:preview] if shortened else payload)]
         if shortened:
             out.append("[показано начало, целиком: --events]")
         elif e["truncated"]:
@@ -124,9 +116,11 @@ def _file_actions(ctx: dict, more: bool) -> list[str]:
     if not e["file"]:
         return ["", *incomplete, f"Замечание не называет файл. {everything}"]
     out = ["", *incomplete]
+    if e["origin_file"]:
+        out.append(f"В этом коммите файл назывался {_line(e['origin_file'])}.")
     if commit:
         changed, complete = [f["path"] for f in commit["files"]], not commit["files_omitted"]
-        name = resolve_file(e["file"], changed, e["task_id"], complete=complete)
+        name = resolve_file(e["origin_file"] or e["file"], changed, e["task_id"], complete=complete)
         note = None
         if complete and name not in changed:
             note = ("Имя файла в замечании не совпало с файлами попытки: файл могли переименовать."
@@ -138,7 +132,7 @@ def _file_actions(ctx: dict, more: bool) -> list[str]:
             if not shown:
                 return [*out, everything]
     if shown:
-        out += ["Действия с этим файлом:", indent(render_events(shown, PAYLOAD_PREVIEW), "  ")]
+        out += [f"Действия с этим файлом ({CLAIM}):", indent(render_events(shown, PAYLOAD_PREVIEW), "  ")]
         if more:
             out.append(f"Показаны первые {len(shown)}.")
     elif more:
@@ -190,7 +184,7 @@ def render_error(ctx: dict, events: list[dict] | None, more: bool = False) -> st
         if not ctx["events_recorded"]:
             out += _section("Действия агента", None)
         elif events is not None:
-            out += ["", "Все действия попытки:", indent(render_events(events), "  ")]
+            out += ["", f"Все действия попытки ({CLAIM}):", indent(render_events(events), "  ")]
         else:
             out += _file_actions(ctx, more)
     if commit:
@@ -229,13 +223,13 @@ async def _history(client: ApiClient, args: argparse.Namespace) -> int:
     text = render_history(r["items"])
     if r["next_cursor"]:
         text += f"\n\nДальше: {_next_page(args, r['next_cursor'])}"
-    _show(args, r, text)
+    emit(args, r, text)
     return 0
 
 
 async def _commit_show(client: ApiClient, args: argparse.Namespace) -> int:
     r = await client.call(p.COMMIT_GET, sha=args.sha.lower())
-    _show(args, r, render_commit(r))
+    emit(args, r, render_commit(r))
     return 0
 
 
@@ -258,10 +252,10 @@ async def _errors_show(client: ApiClient, args: argparse.Namespace) -> int:
         r["events"] = events
     elif r["introduced_by"] and r["error"]["file"] and not args.json:
         seen = r["file_events"][-1]["seq"] + 1 if r["file_events"] else 0
-        rest = await client.call(p.ATTEMPT_EVENTS, attempt_id=r["introduced_by"]["id"], file=r["error"]["file"],
+        rest = await client.call(p.ATTEMPT_EVENTS, attempt_id=r["introduced_by"]["id"], file=r["error"]["origin_file"] or r["error"]["file"],
                                  from_seq=seen, limit=1)
         more = bool(rest["events"])
-    _show(args, r, render_error(r, events, more))
+    emit(args, r, render_error(r, events, more))
     return 0
 
 

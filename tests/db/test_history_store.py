@@ -100,7 +100,7 @@ def test_event_at_the_limit_is_not_marked(db, dev):
 
 def test_attempt_cap_ends_with_one_mark_and_survives_reopen(tmp_path):
     def reopen():
-        return Database(tmp_path / "cap.db", event_cap_bytes=10_000)
+        return Database(tmp_path / "cap.db", event_cap_bytes=10_000, redact=str)
 
     db = reopen()
     db.migrate()
@@ -133,7 +133,7 @@ def test_a_flood_of_empty_events_is_capped_too(db, dev):
 @pytest.mark.parametrize("column", ["payload", "file", "tool", "tool_use_id"])
 def test_every_stored_column_counts_towards_the_cap(tmp_path, column):
     def reopen():
-        return Database(tmp_path / "c.db", event_cap_bytes=20_000)
+        return Database(tmp_path / "c.db", event_cap_bytes=20_000, redact=str)
 
     db = reopen()
     db.migrate()
@@ -372,7 +372,7 @@ def test_database_file_is_private(tmp_path):
         path = tmp_path / f"{existing}.db"
         if existing:
             path.touch(0o644)
-        db = Database(path)
+        db = Database(path, redact=str)
         db.migrate()
         modes = {f.name: stat.S_IMODE(f.stat().st_mode) for f in tmp_path.glob(f"{existing}.db*")}
         assert len(modes) == 3 and set(modes.values()) == {0o600}
@@ -416,3 +416,8 @@ def test_purge_handles_more_attempts_than_sql_parameters(db, project):
         assert db.read_log(1, 0, 10) == []
     finally:
         db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+
+
+def test_a_database_without_a_redactor_cannot_be_made(tmp_path):
+    with pytest.raises(TypeError, match="redact"):
+        Database(tmp_path / "x.db")

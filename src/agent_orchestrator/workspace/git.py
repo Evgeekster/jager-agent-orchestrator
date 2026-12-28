@@ -10,7 +10,7 @@ import shutil
 import signal
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,25 +26,37 @@ esac
 
 
 GITHUB_HTTPS = "https://github.com/"
-_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
-_USER = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-_PATH = r"[^\s@][^\s]*"
-_REMOTE_FORMS = (
-    re.compile(rf"https://{_HOST}(?::\d+)?/{_PATH}"),  # no userinfo: credentials never live in the URL
-    re.compile(rf"ssh://(?:{_USER}@)?{_HOST}(?::\d+)?/\S+"),
-    re.compile(rf"{_USER}@{_HOST}:[^\s-]\S*"),  # scp-like git@host:path
-    re.compile(r"/\S*"),  # absolute filesystem path
-)
+_GITHUB_REMOTE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_SSH_GITHUB = re.compile(r"(?:ssh://(?:[^@/\s]+@)?github\.com(?::\d+)?/|(?:[^@/\s]+@)?github\.com:)(\S+)")
+_LOCAL_PATH = re.compile(r"/\S*")
+
+# No configuration but the repository's own, which the service writes and the agent cannot.
+CLEAN_ENV = {
+    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
+}
+HARDENED = ("-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
+_HOST_ENV = ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "http_proxy", "https_proxy", "no_proxy",
+             "all_proxy", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
+
+
+def host_env() -> dict[str, str]:
+    """For the service's own git outside the sandbox (mirror, fetch, push). Without the author's HOME there is no
+    ~/.netrc, credential helper or `insteadOf` that could swap https for his ssh keys."""
+    env = {k: os.environ[k] for k in _HOST_ENV if k in os.environ}
+    return {**env, "HOME": "/nonexistent", "LANG": "C.UTF-8", "GIT_ALLOW_PROTOCOL": "https:file", **CLEAN_ENV}
 
 
 def remote_url_problem(url: str) -> str | None:
-    """Why `url` is not an acceptable project remote, or None. Accepted: https://host/..., ssh://...,
-    user@host:path, or an absolute path; never anything git could read as an option."""
+    """Why `url` is not an acceptable project remote, or None. Accepted: https://github.com/owner/repo and an
+    absolute path; never anything git could read as an option."""
     if not url or url.startswith("-") or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
         return "remote_url пуст, начинается с '-' или содержит пробелы/управляющие символы"
-    if not any(form.fullmatch(url) for form in _REMOTE_FORMS):
-        return "remote_url должен быть https://хост/путь (без логина/пароля), ssh://..., git@хост:путь или абсолютным путём"
-    return None
+    if _GITHUB_REMOTE.fullmatch(url) or _LOCAL_PATH.fullmatch(url):
+        return None
+    if (ssh := _SSH_GITHUB.fullmatch(url)) and _GITHUB_REMOTE.fullmatch(f"{GITHUB_HTTPS}{ssh[1]}"):
+        return f"SSH-адрес отправлял бы ветки вашими личными ключами; укажите remote_url {GITHUB_HTTPS}{ssh[1]}"
+    return "remote_url должен быть https://github.com/владелец/репозиторий (без логина и пароля) или абсолютным путём"
 
 
 class GitError(RuntimeError):
@@ -89,7 +101,7 @@ def credentials(url: str, token: str | None) -> Iterator[dict[str, str]]:
 
 
 async def _stop(proc: asyncio.subprocess.Process) -> None:
-    """SIGTERM first (sudo relays it to the command under run_as; it cannot relay SIGKILL), then SIGKILL."""
+    """SIGTERM, a short grace, SIGKILL."""
     for sig, grace in ((signal.SIGTERM, STOP_GRACE_S), (signal.SIGKILL, None)):
         if proc.returncode is not None:
             return
@@ -99,18 +111,31 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(proc.wait(), timeout=grace)
 
 
+def result_of(
+    argv: Sequence[str], code: int, out: bytes | None, err: bytes | None, *, secrets: Sequence[str] = (),
+    check: bool = True, redact: Callable[[str], str] = lambda text: text,
+) -> GitResult:
+    """Decode what a finished git process said; with `check` a non-zero exit code raises GitError."""
+    result = GitResult(code, (out or b"").decode(errors="replace"), (err or b"").decode(errors="replace"))
+    if check and result.code != 0:
+        detail = redact(scrub(result.err.strip() or result.out.strip(), secrets))[-ERROR_MAX:]
+        raise GitError(redact(scrub(f"{' '.join(argv[:6])} failed with exit code {result.code}: {detail}", secrets)))
+    return result
+
+
 async def run(
     argv: Sequence[str],
     *,
     env: dict[str, str] | None = None,
-    full_env: dict[str, str] | None = None,
     secrets: Sequence[str] = (),
     check: bool = True,
+    redact: Callable[[str], str] = lambda text: text,
 ) -> GitResult:
+    """Run a service-side command outside the sandbox: never on a clone."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            env=full_env if full_env is not None else ({**os.environ, **env} if env else None),
+            env={**host_env(), **(env or {})},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -122,8 +147,4 @@ async def run(
             raise
     except OSError as e:
         raise GitError(scrub(f"cannot run {argv[0]}: {e}", secrets)) from None
-    result = GitResult(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
-    if check and result.code != 0:
-        detail = scrub(result.err.strip() or result.out.strip(), secrets)[-ERROR_MAX:]
-        raise GitError(scrub(f"{' '.join(argv[:6])} failed with exit code {result.code}: {detail}", secrets))
-    return result
+    return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check, redact=redact)

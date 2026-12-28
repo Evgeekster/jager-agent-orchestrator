@@ -4,8 +4,19 @@ from pathlib import Path
 import pytest
 
 from agent_orchestrator.models import Config
+from tests.fakes.direct_sandbox import DirectSandbox
 
 FAKE_CLAUDE = Path(__file__).parent / "fakes" / "fake_claude.py"
+
+
+@pytest.fixture(autouse=True)
+def _private_dirs(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """No test may reach the author's configuration, state, service or tokens."""
+    root = tmp_path_factory.mktemp("xdg")
+    for name in ("CONFIG_HOME", "STATE_HOME", "DATA_HOME", "RUNTIME_DIR"):
+        monkeypatch.setenv(f"XDG_{name}", str(root / name.lower()))
+    for name in ("AO_SOCKET", "AO_GITHUB_TOKEN", "AO_TELEGRAM_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -15,9 +26,14 @@ def config(tmp_path: Path) -> Config:
         socket_path=tmp_path / "api.sock",
         clone_root=tmp_path / "clones",
         mirror_root=tmp_path / "mirrors",
-        run_as=[],
         claude_bin=str(FAKE_CLAUDE.resolve()),
     )
+
+
+@pytest.fixture
+def sandbox() -> DirectSandbox:
+    """No isolation: for tests of everything but the sandbox itself."""
+    return DirectSandbox()
 
 
 def _git(cwd: Path, *args: str) -> None:

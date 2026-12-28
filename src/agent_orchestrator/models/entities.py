@@ -236,6 +236,7 @@ class Attribution(BaseModel):
     commit_subject: str | None = None
     attempt_id: int | None = None
     snippet: str | None = None
+    origin_file: str | None = None  # the blamed commit's name of the file, when it was renamed since
 
     _cut_snippet = field_validator("snippet")(_truncate(SNIPPET_MAX))
 
@@ -294,6 +295,7 @@ class ErrorReport(BaseModel):
     task_id: int
     task_title: str
     category: str | None = None
+    origin_file: str | None = None  # the file's name in introduced_commit, when it was renamed since
 
 
 class AttemptDetail(Attempt):

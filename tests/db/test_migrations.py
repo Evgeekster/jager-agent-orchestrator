@@ -50,7 +50,7 @@ def v2_path(tmp_path):
 
 
 def migrated(path):
-    db = Database(path)
+    db = Database(path, redact=str)
     db.migrate()
     return db
 
@@ -115,7 +115,7 @@ def test_failed_migration_leaves_schema_2_and_can_be_repeated(v2_path):
     c = sqlite3.connect(v2_path)
     c.execute("UPDATE projects SET enabled_steps='not json' WHERE id=2")
     c.commit()
-    db = Database(v2_path)
+    db = Database(v2_path, redact=str)
     with pytest.raises(ValueError):
         db.migrate()
     assert "tainted" not in {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
@@ -134,7 +134,7 @@ def test_unsupported_schema_is_refused_untouched(v2_path, version):
     c.execute("UPDATE meta SET value=?", (version,))
     c.commit()
     before = dump(c)
-    db = Database(v2_path)
+    db = Database(v2_path, redact=str)
     with pytest.raises(SchemaError):
         db.migrate()
     db.close()

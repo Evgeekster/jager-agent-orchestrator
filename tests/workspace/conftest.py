@@ -30,8 +30,8 @@ def make_attempt(attempt_id: int = 11, number: int = 1, step: Step = Step.DEV) -
 
 
 @pytest.fixture
-def workspace(config) -> Workspace:
-    return Workspace(config)
+def workspace(config, sandbox) -> Workspace:
+    return Workspace(config, sandbox)
 
 
 @pytest.fixture

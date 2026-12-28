@@ -7,19 +7,7 @@ def test_load_toml(tmp_path, monkeypatch):
     f = tmp_path / "c.toml"
     f.write_text('db_path = "/a/s.db"\nsocket_path = "/a/s"\nclone_root = "/c"\nmirror_root = "/m"\n')
     c = Config.load(f)
-    assert c.db_path == Path("/a/s.db") and c.git_bin == "git" and c.run_as == []
-
-
-def test_production_defaults_and_tokens(monkeypatch):
-    c = Config.production_defaults()
-    assert c.run_as == ["sudo", "-n", "-u", "agent"]
-    assert c.socket_path == Path("/run/agent-orchestrator/api.sock")
-    monkeypatch.delenv("AO_GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("AO_TELEGRAM_TOKEN", raising=False)
-    assert c.github_token() is None and c.telegram_token() is None
-    monkeypatch.setenv("AO_GITHUB_TOKEN", "x")
-    monkeypatch.setenv("AO_TELEGRAM_TOKEN", "y")
-    assert c.github_token() == "x" and c.telegram_token() == "y"
+    assert c.db_path == Path("/a/s.db") and c.git_bin == "git"
 
 
 def test_fake_githost_option(tmp_path):
@@ -34,11 +22,40 @@ def test_fake_githost_option(tmp_path):
 
 
 def test_unknown_keys_are_rejected(tmp_path):
-    """A misspelt `run_as` must not silently run agents as the orchestrator."""
     import pytest
     from pydantic import ValidationError
 
     f = tmp_path / "c.toml"
-    f.write_text('db_path = "/a"\nsocket_path = "/s"\nclone_root = "/c"\nmirror_root = "/m"\nrun_ass = ["sudo"]\n')
-    with pytest.raises(ValidationError, match="run_ass"):
+    f.write_text('db_path = "/a"\nsocket_path = "/s"\nclone_root = "/c"\nmirror_root = "/m"\nclone_rot = "x"\n')
+    with pytest.raises(ValidationError, match="clone_rot"):
         Config.load(f)
+
+
+def test_run_as_gets_a_hint(tmp_path):
+    import pytest
+
+    f = tmp_path / "c.toml"
+    f.write_text('run_as = ["x"]\n')
+    with pytest.raises(ValueError, match="run_as больше не поддерживается"):
+        Config.load(f)
+
+
+def test_locations_default_to_the_xdg_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    for var in ("XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    f = tmp_path / "c.toml"
+    f.write_text('mirror_root = "/m"\n')
+    c, state = Config.load(f), tmp_path / ".local/state/agent-orchestrator"
+    assert (c.db_path, c.clone_root, c.mirror_root) == (state / "state.db", state / "clones", Path("/m"))
+    assert c.socket_path == tmp_path / "run/agent-orchestrator/api.sock"
+
+
+def test_tokens_come_from_the_environment(monkeypatch):
+    c = Config(db_path="/a", socket_path="/s", clone_root="/c", mirror_root="/m")
+    names = ("AO_GITHUB_TOKEN", "AO_TELEGRAM_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+    for value, want in (("", None), ("x", "x")):
+        for name in names:
+            monkeypatch.setenv(name, value)
+        assert (c.github_token(), c.telegram_token(), c.claude_token()) == (want,) * 3

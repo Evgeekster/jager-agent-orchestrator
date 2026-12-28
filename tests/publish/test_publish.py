@@ -155,3 +155,10 @@ def test_pr_body_lists_a_re_reported_finding_once():
     again = MINOR[0].model_copy(update={"scenario": "сказано другими словами"})
     body = build_body(task, [MINOR[0], MINOR[1], again, MINOR[1]])
     assert body.count("Неясное имя") == 1 and body.count("Опечатка") == 1
+
+
+async def test_github_error_text_is_redacted_before_it_is_cut():
+    body = "x" * 490 + "ghp_SECRET123"
+    with pytest.raises(GitHostError) as e:
+        await host_with(lambda r: httpx.Response(500, text=body)).find_open_pr("o/r", "b")
+    assert "ghp_" not in str(e.value)

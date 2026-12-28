@@ -41,6 +41,18 @@ FINDING_PREEXISTING = {
 }
 
 
+SECURITY = {
+    "security_high": [dict(FINDING_HIGH, category="injection")],
+    "security_secret": [dict(FINDING_HIGH, category="secret", severity="critical", title="Leaked key")],
+    "security_secret_low": [dict(FINDING_LOW, category="secret", title="Leaked key")],
+    "security_bad_category": [dict(FINDING_HIGH, category="style")],
+    "security_minor": [
+        dict(FINDING_LOW, category="configuration", severity="medium", title="Verbose errors", scenario="attacker reads"),
+        dict(FINDING_LOW, category="cryptography", title="Old hash", scenario="attacker waits"),
+    ],
+}
+
+
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -135,11 +147,63 @@ def run_ok(edit=False, structured=None):
         path = Path("fake_change.txt")
         previous = path.read_text() if path.exists() else ""
         path.write_text(previous + "change\n")
-        tool_call(t, "Write", {"file_path": "fake_change.txt"})
+        tool_call(t, "Write", {"file_path": os.path.abspath(path)})  # as the real one names files
     emit(assistant_text(t, "Done."))
     emit(_line(t.rate_limit))
     emit_result(t, "Done.")
     return 0
+
+
+def run_write():
+    """Write FAKE_CLAUDE_CONTENT into settings.py and say so, as the Write tool does."""
+    t = Templates()
+    emit_preamble(t)
+    content = os.environ.get("FAKE_CLAUDE_CONTENT", "")
+    Path("settings.py").write_text(content + "\n")
+    tool_call(t, "Write", {"file_path": os.path.abspath("settings.py"), "content": content})
+    sys.stderr.write(content + "\n")
+    emit_result(t, "wrote " + content)
+    return 0
+
+
+def run_say():
+    """FAKE_CLAUDE_PAD filler characters, then FAKE_CLAUDE_CONTENT: in the text, a tool call, stderr and the result."""
+    t = Templates()
+    emit_preamble(t)
+    said = "x" * int(os.environ.get("FAKE_CLAUDE_PAD", "0")) + os.environ.get("FAKE_CLAUDE_CONTENT", "")
+    Path("fake_change.txt").write_text("change\n")
+    emit(assistant_text(t, said))
+    tool_call(t, "Write", {"file_path": "fake_change.txt", "content": said})
+    sys.stderr.write(said + "\n")
+    emit_result(t, said)
+    return 0
+
+
+def run_rename():
+    """Give the file of the "edit" scenario another name, content untouched."""
+    t = Templates()
+    emit_preamble(t)
+    os.rename("fake_change.txt", "renamed.txt")
+    tool_call(t, "Bash", {"command": "mv fake_change.txt renamed.txt"})
+    emit_result(t, "Renamed.")
+    return 0
+
+
+def run_delete():
+    """Delete the file named by FAKE_CLAUDE_CONTENT."""
+    t = Templates()
+    emit_preamble(t)
+    os.unlink(os.environ["FAKE_CLAUDE_CONTENT"])
+    emit_result(t, "Deleted.")
+    return 0
+
+
+def run_tool_crash():
+    """Die right after an action."""
+    t = Templates()
+    emit_preamble(t)
+    tool_call(t, "Edit", {"file_path": "fake_change.txt", "new_string": "last words"})
+    return 1
 
 
 def run_slow():
@@ -226,6 +290,12 @@ def run(scenario, state_dir=None):
         return run_switch_branch()
     if scenario == "set_base":
         return run_set_base()
+    if scenario in ("say", "rename", "delete", "tool_crash"):
+        return globals()[f"run_{scenario}"]()
+    if scenario == "findings_renamed":
+        return run_ok(structured={"findings": [dict(FINDING_HIGH, file="renamed.txt", title="Still unhandled")]})
+    if scenario == "write":
+        return run_write()
     if scenario == "leave_child":
         return run_leave_child(state_dir)
     if scenario == "ok":
@@ -240,6 +310,8 @@ def run(scenario, state_dir=None):
         return run_ok(structured={"findings": [FINDING_PREEXISTING]})
     if scenario == "findings_none":
         return run_ok(structured={"findings": []})
+    if scenario in SECURITY:
+        return run_ok(structured={"findings": SECURITY[scenario]})
     if scenario == "bad_json":
         return run_ok(structured={"findings": "not-a-list", "unexpected": True})
     if scenario == "crash":

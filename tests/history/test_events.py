@@ -194,12 +194,12 @@ def test_resolve_file(path, known, complete, want):
     assert resolve_file(path, known, 7, complete=complete) == want
 
 
-def test_clone_directory_is_the_one_the_workspace_uses(config):
+def test_clone_directory_is_the_one_the_workspace_uses(config, sandbox):
     from agent_orchestrator.models import Project, Task
     from agent_orchestrator.workspace.workspace import Workspace
     task = Task(id=7, project_id=1, title="t", description="d", acceptance_criteria=["a"])
     project = Project(name="demo", repo="r", remote_url="u")
-    assert Workspace(config).clone_path(project, task).name == ev.clone_dir(7)
+    assert Workspace(config, sandbox).clone_path(project, task).name == ev.clone_dir(7)
 
 
 def test_odd_blocks_do_not_lose_the_good_ones():

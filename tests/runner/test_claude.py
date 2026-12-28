@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import signal
@@ -7,8 +8,11 @@ from pathlib import Path
 import pytest
 
 from agent_orchestrator.models import AgentSnapshot, LogStream, Role
+from agent_orchestrator.runner import claude
 from agent_orchestrator.runner.base import RunRequest
 from agent_orchestrator.runner.claude import ClaudeCodeRunner, render_line
+from agent_orchestrator.sandbox.base import Profile, SandboxError
+from tests.fakes.direct_sandbox import DirectSandbox
 
 SAMPLES = Path(__file__).parent.parent / "fakes" / "samples"
 
@@ -46,7 +50,7 @@ def flag_value(argv, flag):
 async def test_dev_argv(config, fake_claude_env, tmp_path):
     state = fake_claude_env("ok")
     snap = snapshot(allowed=["Read", "Edit", "Bash"], disallowed=["WebFetch"])
-    res = await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
     assert argv[0] == "-p" and "do the thing" not in argv  # prompt goes through stdin
     assert (state / "prompt.txt").read_text() == "do the thing"
@@ -54,7 +58,7 @@ async def test_dev_argv(config, fake_claude_env, tmp_path):
     assert "--verbose" in argv
     assert flag_value(argv, "--model") == "sonnet"
     assert flag_value(argv, "--setting-sources") == "user"
-    assert "--no-session-persistence" in argv
+    assert "--no-session-persistence" in argv and "--strict-mcp-config" in argv
     assert flag_value(argv, "--append-system-prompt") == "SYSTEM PROMPT"
     assert flag_value(argv, "--allowed-tools") == "Read,Edit,Bash"
     assert flag_value(argv, "--disallowed-tools") == "WebFetch"
@@ -67,7 +71,7 @@ async def test_read_only_never_gets_write_tools(config, fake_claude_env, tmp_pat
     state = fake_claude_env("ok")
     snap = snapshot(role, allowed=["Read", "Edit", "Write", "NotebookEdit", "Bash", "Bash(git diff:*)", "Grep",
                                    "WebFetch", "mcp__x__write"])
-    await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
     assert flag_value(argv, "--tools") == "Read,Grep,Glob"
     assert flag_value(argv, "--allowed-tools").split(",") == ["Read", "Grep"]
@@ -79,7 +83,7 @@ async def test_read_only_never_gets_write_tools(config, fake_claude_env, tmp_pat
 async def test_read_only_with_no_allowed_left_still_restricted(config, fake_claude_env, tmp_path):
     state = fake_claude_env("ok")
     snap = snapshot(Role.reviewer, allowed=["Bash"], disallowed=["Bash", "WebFetch"])
-    await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
     assert flag_value(argv, "--tools") == "Read,Grep,Glob"
     assert "--allowed-tools" not in argv
@@ -89,64 +93,35 @@ async def test_read_only_with_no_allowed_left_still_restricted(config, fake_clau
 
 async def test_dev_gets_no_tools_flag(config, fake_claude_env, tmp_path):
     state = fake_claude_env("ok")
-    await ClaudeCodeRunner(config).run(request(tmp_path), Collector())
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector())
     assert "--tools" not in recorded_argv(state)
 
 
 async def test_json_schema_flag(config, fake_claude_env, tmp_path):
     state = fake_claude_env("findings_none")
     schema = {"type": "object"}
-    res = await ClaudeCodeRunner(config).run(request(tmp_path, json_schema=schema), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, json_schema=schema), Collector())
     assert json.loads(flag_value(recorded_argv(state), "--json-schema")) == schema
     assert res.structured == {"findings": []}
-
-
-def make_wrapper(tmp_path, log, fail_kill=False):
-    """run_as stand-in: logs "<pid> <argv>" then execs the rest (or fails when asked to run `kill`)."""
-    wrapper = tmp_path / "wrap.sh"
-    fail = 'if [ "$1" = /bin/kill ]; then echo "kill refused" >&2; exit 3; fi\n' if fail_kill else ""
-    wrapper.write_text(f'#!/bin/sh\necho "$$ $*" >> {log}\n{fail}exec "$@"\n')
-    wrapper.chmod(0o755)
-    return wrapper
-
-
-async def test_run_as_prefix_and_env_argv(config, fake_claude_env, tmp_path):
-    state = fake_claude_env("ok")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
-    res = await ClaudeCodeRunner(cfg).run(request(tmp_path, extra_env={"AO_X": "1"}), Collector())
-    assert res.exit_code == 0
-    words = log.read_text().split()
-    assert words[1:5] == ["/usr/bin/env", "AO_X=1", config.claude_bin, "-p"]
-    assert "do the thing" not in log.read_text()
-    assert (state / "prompt.txt").read_text() == "do the thing"
-
-
-async def test_run_as_without_extra_env_has_no_env_wrapper(config, fake_claude_env, tmp_path):
-    fake_claude_env("ok")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
-    await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
-    assert log.read_text().split()[1:3] == [config.claude_bin, "-p"]
 
 
 async def test_large_prompt_via_stdin(config, fake_claude_env, tmp_path):
     state = fake_claude_env("ok")
     big = "x" * 300_000 + "\nend"
     req = request(tmp_path).model_copy(update={"prompt": big})
-    res = await ClaudeCodeRunner(config).run(req, Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(req, Collector())
     assert res.error is None
     assert (state / "prompt.txt").read_text() == big
 
 
 async def test_missing_binary_is_error_not_exception(config, tmp_path):
     cfg = config.model_copy(update={"claude_bin": str(tmp_path / "no-such-claude")})
-    res = await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
+    res = await ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path), Collector())
     assert res.exit_code is None and res.error and "no-such-claude" in res.error
 
 
 async def test_missing_cwd_is_error_not_exception(config, tmp_path):
-    res = await ClaudeCodeRunner(config).run(request(tmp_path / "gone"), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path / "gone"), Collector())
     assert res.exit_code is None and res.error
 
 
@@ -154,7 +129,7 @@ async def test_lines_streamed_in_order_before_process_ends(config, fake_claude_e
     fake_claude_env("slow", FAKE_CLAUDE_SLEEP="3")
     col = Collector()
     start = time.monotonic()
-    res = await ClaudeCodeRunner(config).run(request(tmp_path), col)
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), col)
     end = time.monotonic()
     texts = [t for _, t in col.lines]
     working = [t for t in texts if t.startswith("working ")]
@@ -171,7 +146,7 @@ async def test_cost_and_result_from_sample(config, fake_claude_env, tmp_path):
     fake_claude_env("ok")
     expected = [json.loads(x) for x in (SAMPLES / "stream_ok.jsonl").read_text().splitlines()][-1]
     assert expected["type"] == "result"
-    res = await ClaudeCodeRunner(config).run(request(tmp_path), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector())
     assert res.cost_usd == pytest.approx(0.01)  # the fake overrides the captured cost
     assert res.result_text == "Done."
     assert res.structured is None
@@ -225,7 +200,7 @@ async def test_timeout_kills_process_group(config, fake_claude_env, tmp_path):
     fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30")
     snap = snapshot(timeout_s=1)
     start = time.monotonic()
-    res = await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, snap), Collector())
     assert time.monotonic() - start < 10
     assert res.timed_out is True
     assert res.error and "timed out" in res.error
@@ -234,35 +209,11 @@ async def test_timeout_kills_process_group(config, fake_claude_env, tmp_path):
 async def test_sigterm_ignored_escalates_to_sigkill_after_grace(config, fake_claude_env, tmp_path):
     fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
     start = time.monotonic()
-    res = await ClaudeCodeRunner(config, kill_grace_s=1.0).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox(), kill_grace_s=1.0).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
     elapsed = time.monotonic() - start
     assert res.timed_out and res.exit_code == -signal.SIGKILL
     assert 1.8 < elapsed < 10  # timeout 1s + grace 1s before the KILL
     assert res.error == "timed out after 1s"
-
-
-async def test_run_as_escalation_runs_scoped_kill_command(config, fake_claude_env, tmp_path):
-    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
-    col = Collector()
-    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
-    assert res.timed_out and res.error == "timed out after 1s"
-    main_line, kill_line = log.read_text().splitlines()
-    pgid = main_line.split()[0]
-    assert kill_line.split()[1:] == ["/bin/kill", "-KILL", "--", f"-{pgid}"]
-
-
-async def test_failed_kill_command_is_reported(config, fake_claude_env, tmp_path):
-    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log, fail_kill=True))]})
-    col = Collector()
-    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
-    assert res.timed_out
-    assert "kill refused" in res.error
-    assert any(s is LogStream.system and "kill refused" in t for s, t in col.lines)
-    assert res.exit_code == -signal.SIGKILL  # the orchestrator-side SIGKILL still ran
 
 
 async def test_timeout_kills_grandchildren(config, tmp_path):
@@ -271,7 +222,7 @@ async def test_timeout_kills_grandchildren(config, tmp_path):
     script.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nwait\n")
     script.chmod(0o755)
     cfg = config.model_copy(update={"claude_bin": str(script)})
-    res = await ClaudeCodeRunner(cfg).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
+    res = await ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
     assert res.timed_out
     pid = int(pidfile.read_text())
     for _ in range(50):
@@ -288,27 +239,11 @@ async def test_timeout_kills_grandchildren(config, tmp_path):
 async def test_crash_reports_error_with_stderr(config, fake_claude_env, tmp_path):
     fake_claude_env("crash")
     col = Collector()
-    res = await ClaudeCodeRunner(config).run(request(tmp_path), col)
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), col)
     assert res.exit_code == 1
     assert res.timed_out is False
     assert "simulated failure" in res.error
     assert (LogStream.stderr, "fake claude crashed: simulated failure") in col.lines
-
-
-async def test_tokens_absent_from_child_env(config, tmp_path, monkeypatch):
-    monkeypatch.setenv("AO_GITHUB_TOKEN", "ghp_secret")
-    monkeypatch.setenv("AO_TELEGRAM_TOKEN", "tg_secret")
-    monkeypatch.setenv("KEEP_ME", "yes")
-    script = tmp_path / "claude_env"
-    script.write_text('#!/bin/sh\nenv\n')
-    script.chmod(0o755)
-    cfg = config.model_copy(update={"claude_bin": str(script)})
-    col = Collector()
-    await ClaudeCodeRunner(cfg).run(request(tmp_path, extra_env={"EXTRA": "1"}), col)
-    env_text = "\n".join(t for _, t in col.lines)
-    assert "AO_GITHUB_TOKEN" not in env_text and "AO_TELEGRAM_TOKEN" not in env_text
-    assert "ghp_secret" not in env_text and "tg_secret" not in env_text
-    assert "KEEP_ME=yes" in env_text and "EXTRA=1" in env_text
 
 
 async def test_exit_zero_without_result_line_is_error(config, tmp_path):
@@ -316,7 +251,7 @@ async def test_exit_zero_without_result_line_is_error(config, tmp_path):
     script.write_text("#!/bin/sh\necho hi\n")
     script.chmod(0o755)
     cfg = config.model_copy(update={"claude_bin": str(script)})
-    res = await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
+    res = await ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path), Collector())
     assert res.exit_code == 0 and res.error
 
 
@@ -327,7 +262,7 @@ from tests.fakes.procs import assert_gone  # noqa: E402
 
 async def test_leftover_child_is_killed_after_a_normal_exit(config, fake_claude_env, tmp_path):
     state = fake_claude_env("leave_child")
-    res = await ClaudeCodeRunner(config).run(request(tmp_path), Collector())
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector())
     assert res.exit_code == 0 and res.error is None
     assert_gone(int((state / "child.pid").read_text()))
 
@@ -335,34 +270,238 @@ async def test_leftover_child_is_killed_after_a_normal_exit(config, fake_claude_
 async def test_leftover_child_is_killed_when_the_leader_dies_on_sigterm(config, fake_claude_env, tmp_path):
     state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
     col = Collector()
-    res = await ClaudeCodeRunner(config, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
+    res = await ClaudeCodeRunner(config, DirectSandbox(), kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
     assert res.timed_out and res.error == "timed out after 1s"
     assert_gone(int((state / "child.pid").read_text()))
 
 
-async def test_run_as_kill_runs_even_when_the_leader_exited(config, fake_claude_env, tmp_path):
-    state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
-    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
-    assert res.timed_out and res.error == "timed out after 1s"
-    main_line, kill_line = log.read_text().splitlines()
-    assert kill_line.split()[1:] == ["/bin/kill", "-KILL", "--", f"-{main_line.split()[0]}"]
-    assert_gone(int((state / "child.pid").read_text()))
 
 
 async def test_failing_log_callback_does_not_skip_the_kill(config, fake_claude_env, tmp_path):
     state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
-    log = tmp_path / "wrap.log"
-    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log, fail_kill=True))]})
-    calls = 0
 
-    async def flaky(stream, text):
-        nonlocal calls
-        calls += 1
-        if stream is LogStream.system:
-            raise RuntimeError("log store down")
+    async def broken(stream, text):
+        raise RuntimeError("log store down")
 
-    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), flaky)
-    assert res.timed_out and calls
+    with pytest.raises(RuntimeError, match="log store down"):
+        await ClaudeCodeRunner(config, DirectSandbox(), kill_grace_s=0.5).run(request(tmp_path), broken)
     assert_gone(int((state / "child.pid").read_text()))
+
+
+# ---- the sandbox ----
+
+@pytest.mark.parametrize("role,profile", [(Role.dev, Profile.dev), (Role.reviewer, Profile.review), (Role.security, Profile.review)])
+async def test_sandbox_spec(config, fake_claude_env, tmp_path, monkeypatch, role, profile):
+    fake_claude_env("ok")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-token-value")
+    sandbox = DirectSandbox()
+    link = tmp_path / "claude-link"
+    link.symlink_to(config.claude_bin)
+    cfg = config.model_copy(update={"claude_bin": str(link)})
+    tool = tmp_path / "uv"
+    await ClaudeCodeRunner(cfg, sandbox).run(request(tmp_path, snapshot(role), ro_paths=[tool]), Collector())
+    [spec] = sandbox.specs
+    assert spec.profile is profile and spec.clone == tmp_path
+    assert spec.argv[0] == config.claude_bin and spec.ro_paths == [Path(config.claude_bin), tool]
+    assert spec.env == {"CLAUDE_CONFIG_DIR": "/home/sandbox/.claude", "DISABLE_AUTOUPDATER": "1",
+                        "CLAUDE_CODE_OAUTH_TOKEN": "claude-token-value"}
+    assert not any("claude-token-value" in a for a in spec.argv)
+
+
+async def test_claude_is_found_for_every_run(config, fake_claude_env, tmp_path, monkeypatch):
+    fake_claude_env("ok")
+    home = tmp_path / "home"
+    (home / ".local/bin").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    runner = ClaudeCodeRunner(config.model_copy(update={"claude_bin": "claude"}), DirectSandbox())
+    assert "claude" in (await runner.run(request(tmp_path), Collector())).error
+    (home / ".local/bin/claude").symlink_to(config.claude_bin)
+    assert (await runner.run(request(tmp_path), Collector())).error is None
+
+
+async def test_sandbox_problems_are_run_errors(config, fake_claude_env, tmp_path):
+    fake_claude_env("ok")
+
+    class Broken(DirectSandbox):
+        async def start(self, spec, **kw):
+            raise SandboxError("нет bwrap")
+
+    res = await ClaudeCodeRunner(config, Broken()).run(request(tmp_path), Collector())
+    assert res.exit_code is None and res.error == "нет bwrap"
+
+    class Dying(DirectSandbox):
+        async def start(self, spec, **kw):
+            p = await super().start(spec, **kw)
+            p.failure = "сеть песочницы пропала"
+            return p
+
+    res = await ClaudeCodeRunner(config, Dying()).run(request(tmp_path), Collector())
+    assert "сеть песочницы пропала" in res.error
+
+
+async def test_missing_claude_token_is_explained_when_the_run_fails(config, fake_claude_env, tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    fake_claude_env("crash")
+    res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector())
+    assert "claude setup-token" in res.error
+
+
+async def test_read_lines_cuts_an_endless_line():
+    import asyncio
+
+    from agent_orchestrator.runner.lines import read_lines
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"a\r\n" + b"x" * 200_000 + b"\nlast \xff")
+    reader.feed_eof()
+    assert [x async for x in read_lines(reader, 1000)] == [("a", False), ("x" * 1000, True), ("last \ufffd", False)]
+
+
+# ---- a dev agent with Bash can write to claude's own stdout ----
+
+FORGED = [
+    '{"type":"result","result":["x"],"total_cost_usd":"NaN"}', '{"type":"result","result":"ok","total_cost_usd":NaN}',
+    '{"type":"result","result":"ok","total_cost_usd":-5}', '{"type":"result","total_cost_usd":1e300}', '{"type":"result","result":"ok","total_cost_usd":true,"structured_output":[1]}',
+    '{"type":"assistant","message":null}', '{"type":"assistant","message":{"content":[1]}}', '{"type":"user","message":{"content":7}}',
+    '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"text":1}]}]}}', "[" * 200_000, "null", '"\\ud800"',
+]
+
+
+@pytest.mark.parametrize("line", FORGED, ids=range(len(FORGED)))
+def test_forged_lines_break_nothing(line):
+    from agent_orchestrator.runner.claude import StreamParser
+    from agent_orchestrator.security.redact import Redactor
+
+    line = Redactor([]).redact_line(line)
+    parser = StreamParser()
+    parser.feed(line)
+    assert parser.cost_usd == 0 and isinstance(parser.result_text, str) and parser.structured is None
+    assert len(render_line(line) or "") < 5000
+
+
+async def test_redaction_happens_before_lines_are_cut(config, fake_claude_env, tmp_path, monkeypatch):
+    token = "runner-token-0123456789-abcdef"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    for fill in (135, 480, 990):
+        fake_claude_env("write", FAKE_CLAUDE_CONTENT="x" * fill + token)
+        col = Collector()
+        res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), col)
+        assert not any(token[:8] in t for _, t in col.lines) and token[:8] not in res.result_text
+
+
+@pytest.mark.parametrize("then,error", [("", "результат потерян"), ('{"type":"result","result":"fine","total_cost_usd":0.5}', None)])
+async def test_oversized_line_is_skipped_but_a_lost_result_is_an_error(config, tmp_path, then, error):
+    script = tmp_path / "claude_big"
+    script.write_text(
+        "#!/usr/bin/python3\nimport sys\n"
+        """print('{"type":"result","result":"early","total_cost_usd":0.1}')\n"""
+        """print('{"type":"result","result":"' + 'x' * (5 * 2**20) + '"}')\n"""
+        f"print({then!r}, end='')\n")
+    script.chmod(0o755)
+    col = Collector()
+    res = await ClaudeCodeRunner(config.model_copy(update={"claude_bin": str(script)}), DirectSandbox()).run(request(tmp_path), col)
+    assert any("пропущена" in x for _, x in col.lines)
+    if error:
+        assert error in res.error
+    else:
+        assert res.error is None and res.result_text == "fine" and res.cost_usd == 0.5
+
+
+def scripted(config, tmp_path, body):
+    script = tmp_path / "claude_py"
+    script.write_text("#!/usr/bin/python3\nimport json, signal, sys, time\ndef say(**d): print(json.dumps(d), flush=True)\n" + body)
+    script.chmod(0o755)
+    return config.model_copy(update={"claude_bin": str(script)})
+
+
+async def test_actions_are_reported_before_the_run_ends(config, fake_claude_env, tmp_path):
+    fake_claude_env("edit")
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert [(e.kind, e.tool, e.file) for e in events] == [
+        ("text", None, None), ("tool_use", "Read", "README.md"), ("tool_result", "Read", "README.md"),
+        ("tool_use", "Write", "fake_change.txt"), ("tool_result", "Write", "fake_change.txt"), ("text", None, None),
+    ]
+
+
+async def test_a_skipped_line_is_noted_among_the_actions(config, tmp_path):
+    cfg = scripted(config, tmp_path, "print('x' * (5 * 2**20))\nsay(type='result', result='ok')\n")
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert [(e.tool, "пропущена" in e.payload) for e in events] == [("orchestrator", True)]
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+async def test_what_the_agent_said_last_is_not_lost(config, tmp_path, how):
+    """The reader is far behind when the run is cut short."""
+    cfg = scripted(config, tmp_path, """
+def text(s): say(type="assistant", message={"content": [{"type": "text", "text": s}]})
+for i in range(300): text(f"act {i}")
+signal.signal(signal.SIGTERM, lambda *a: (text("last words"), sys.exit(1)))
+text("ready")
+time.sleep(60)
+""")
+    said, started = [], asyncio.Event()
+
+    async def on_event(e):
+        started.set()
+        await asyncio.sleep(0.005)
+        said.append(e.payload)
+
+    run = asyncio.create_task(ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path, snapshot(timeout_s=1)), Collector(), on_event))
+    if how == "cancel":
+        await started.wait()
+        await asyncio.sleep(0.5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert (await run).timed_out
+    assert said == [f"act {i}" for i in range(300)] + ["ready", "last words"]
+
+
+async def test_actions_are_redacted_before_they_are_parsed(config, fake_claude_env, tmp_path, monkeypatch):
+    token = "runner-token-0123456789-abcdef"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    fake_claude_env("write", FAKE_CLAUDE_CONTENT=token)
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert any("***" in e.payload for e in events) and not any(token[:8] in e.payload for e in events)
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+async def test_an_end_that_could_not_be_read_is_noted(config, tmp_path, monkeypatch, how):
+    monkeypatch.setattr(claude, "DRAIN_S", 0.2)
+    cfg = scripted(config, tmp_path, """
+for i in range(300): say(type="assistant", message={"content": [{"type": "text", "text": f"act {i}"}]})
+time.sleep(60)
+""")
+    events, started = [], asyncio.Event()
+
+    async def on_event(e):
+        events.append(e)
+        started.set()
+        await asyncio.sleep(0.05)
+
+    run = asyncio.create_task(ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path, snapshot(timeout_s=1)), Collector(), on_event))
+    if how == "cancel":
+        await started.wait()
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert (await run).timed_out
+    assert len(events) < 300 and events[-1].tool == "orchestrator" and "не прочитан" in events[-1].payload

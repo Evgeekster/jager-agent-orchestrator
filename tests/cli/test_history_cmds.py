@@ -5,11 +5,13 @@ import shlex
 
 import pytest
 
+from agent_orchestrator.api.protocol import ErrorList
 from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.cli.history_cmds import render_events
 from agent_orchestrator.cli.main import main
 from agent_orchestrator.history.events import SERVICE
 from agent_orchestrator.models import AttributionKind, EventKind, HistoryKind, Severity, Step
+from agent_orchestrator.textsafe import plain
 from tests.fakes.fake_service import FakeService
 
 
@@ -246,3 +248,50 @@ async def test_agent_text_cannot_drive_the_terminal(ao, fake):
     assert not any(r.startswith("#99") for r in rows)
     assert len([i for i in (await fake.list_history(limit=200)).items if i.kind == HistoryKind.finding]) == len(
         [r for r in rows if " замечание " in r])
+
+
+@pytest.mark.parametrize("flags", [(), ("--events",)])
+async def test_actions_are_the_agents_own_report(ao, fake, flags):
+    e = await finding(fake, AttributionKind.blame)
+    assert "по отчёту самого агента, это не доказательство" in await ao("errors", "show", e.finding_id, *flags)
+
+
+async def test_old_name_of_a_renamed_file(ao, fake):
+    by = fake.two_round_attempts[1]
+    fid = fake._find(by, Severity.high, "t", AttributionKind.blame, by=by, file="renamed.py", line=1)
+    real, asked = fake.error_context, []
+
+    async def context(finding_id):
+        ctx = await real(finding_id)
+        ctx.error.origin_file = "api/vms.py"
+        return ctx
+
+    events = fake.read_events
+
+    async def read_events(attempt_id, *a, **kw):
+        asked.append(kw.get("file") or (a[2] if len(a) > 2 else None))
+        return await events(attempt_id, *a, **kw)
+
+    fake.error_context, fake.read_events = context, read_events
+    out = await ao("errors", "show", fid)
+    assert "В этом коммите файл назывался api/vms.py." in out and "не совпало" not in out
+    assert asked == ["api/vms.py"]
+
+
+async def test_errors_left_out_of_the_reply_are_counted(ao, fake, monkeypatch):
+    task = fake.two_round_task
+    detail, errors = fake.get_task, fake.task_errors
+
+    async def cut_detail(task_id):
+        d = await detail(task_id)
+        return d.model_copy(update={"open_findings": [], "open_findings_omitted": 7})
+
+    async def cut_errors(task_id):
+        kept = ErrorList((await errors(task_id))[:1])
+        kept.omitted = 12
+        return kept
+
+    monkeypatch.setattr(fake, "get_task", cut_detail)
+    monkeypatch.setattr(fake, "task_errors", cut_errors)
+    assert "Open findings: 7 " in await ao("task", "show", task)
+    assert "не показано: 12" in await ao("task", "errors", task)

@@ -12,13 +12,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from agent_orchestrator import package_version
 from agent_orchestrator.api import protocol as p
-from agent_orchestrator.engine.events import EventBus, SubscriberOverflow
+from agent_orchestrator.engine.events import EventBus, SubscriberOverflow, Subscription
 from agent_orchestrator.models import Agent, Check, HistoryKind, Project, TaskState
 
 log = logging.getLogger(__name__)
 
-SOCKET_MODE = 0o660
+SOCKET_MODE = 0o600
+FLUSH_TIMEOUT_S = 1.0  # a client that does not read cannot delay the shutdown longer
 OVERFLOW_POLL_S = 0.05  # how often a connection stuck in a blocked write checks for overflow
 
 
@@ -94,11 +96,11 @@ class _StopService(BaseModel):
     force: bool = False
 
 
-SUBSCRIBABLE = (p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG)
+SUBSCRIBABLE = (p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG, p.SERVICE_STOPPING)
 
 
 class _Subscribe(BaseModel):
-    events: list[Literal["task_changed", "attempt_changed", "log"]] | None = None  # None: all of them
+    events: list[Literal["task_changed", "attempt_changed", "log", "service_stopping"]] | None = None  # None: all of them
 
 
 def _dump(obj: Any) -> Any:
@@ -115,15 +117,17 @@ class ApiServer:
         socket_path: Path,
         facade: p.ServiceFacade,
         bus: EventBus,
-        service_version: str = "0.1.0",
+        service_version: str | None = None,
     ) -> None:
         self.socket_path = Path(socket_path)
         self.facade = facade
         self.bus = bus
-        self.service_version = service_version
+        self.service_version = package_version() if service_version is None else service_version  # as of our start
         self._server: asyncio.AbstractServer | None = None
         self._writers: set[asyncio.StreamWriter] = set()
+        self._subs: dict[asyncio.StreamWriter, Subscription] = {}
         self._closing = False
+        self._stopping = False
         self._handlers: dict[str, tuple[type[BaseModel], Callable[[Any], Awaitable[Any]]]] = {
             p.PROJECT_LIST: (_NoParams, self._project_list),
             p.PROJECT_SAVE: (_SaveProject, self._project_save),
@@ -150,9 +154,9 @@ class ApiServer:
         }
 
     async def start(self) -> None:
-        self._closing = False
+        self._closing = self._stopping = False
         await self._remove_stale_socket()
-        old_umask = os.umask(0o117)  # the socket is never even briefly wider than 0o660
+        old_umask = os.umask(0o177)  # the socket is never even briefly wider than 0o600
         try:
             self._server = await asyncio.start_unix_server(
                 self._handle_connection, path=str(self.socket_path), limit=p.MAX_REQUEST_BYTES
@@ -160,6 +164,16 @@ class ApiServer:
         finally:
             os.umask(old_umask)
         os.chmod(self.socket_path, SOCKET_MODE)
+
+    async def announce_stop(self) -> None:
+        """Tell every subscriber that the service goes down on purpose, and give the words time to leave."""
+        self._stopping = True  # whoever subscribes from now on hears it at once
+        self.bus.publish(p.SERVICE_STOPPING, {})
+        deadline = asyncio.get_running_loop().time() + FLUSH_TIMEOUT_S
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+            if all(sub.empty and w.transport.get_write_buffer_size() == 0 for w, sub in list(self._subs.items())):
+                return
 
     async def stop(self) -> None:
         self._closing = True  # a connection accepted but not handled yet is not in _writers: its handler must quit
@@ -218,9 +232,11 @@ class ApiServer:
                     wanted.clear()
                     wanted.update(response.result["subscribed"])
                 if wants_events and pump is None:
-                    sub = self.bus.subscribe()
+                    sub = self._subs[writer] = self.bus.subscribe()
                     pump = asyncio.create_task(self._pump(sub, writer, wanted))
                 writer.write(self._encode_reply(response))
+                if wants_events and self._stopping and p.SERVICE_STOPPING in wanted:
+                    writer.write(p.encode(p.Event(event=p.SERVICE_STOPPING)))
                 await writer.drain()
         except (ConnectionError, asyncio.CancelledError):
             pass
@@ -231,6 +247,7 @@ class ApiServer:
                 pump.cancel()
             if sub is not None:
                 self.bus.unsubscribe(sub)
+                self._subs.pop(writer, None)
             self._writers.discard(writer)
             writer.transport.abort()
 

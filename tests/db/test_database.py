@@ -297,7 +297,7 @@ def test_log_cap_survives_reopen(tmp_path, task, db):
     db.append_log(a.id, LogStream.stdout, "я" * 2_000_000)
     db.append_log(a.id, LogStream.stdout, "я" * 2_000_000)
     db.close()
-    d2 = Database(tmp_path / "state.db")
+    d2 = Database(tmp_path / "state.db", redact=str)
     d2.migrate()
     assert d2.append_log(a.id, LogStream.stdout, "я" * 2_000_000) is None
     assert d2.append_log(a.id, LogStream.stdout, "y") is None

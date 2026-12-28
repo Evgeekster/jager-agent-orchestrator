@@ -140,7 +140,9 @@ def bounded_finding(f: FindingIn) -> FindingIn:
         "title": cut(f.title, TITLE_MAX_BYTES), "scenario": cut(f.scenario, TEXT_MAX_BYTES),
         "file": cut(f.file, PATH_MAX_BYTES), "category": cut(f.category, CATEGORY_MAX_BYTES),
         "line": f.line if f.line is not None and 1 <= f.line <= LINE_MAX else None,
-        "attribution": a and a.model_copy(update={"commit_subject": cut(a.commit_subject, TITLE_MAX_BYTES)}),
+        "attribution": a and a.model_copy(update={
+            "commit_subject": cut(a.commit_subject, TITLE_MAX_BYTES), "origin_file": cut(a.origin_file, PATH_MAX_BYTES),
+        }),
     })
 
 
@@ -426,7 +428,7 @@ class HistoryStore:
         ) is not None
         room = min(EVENT_PAGE_MAX_BYTES, max_bytes - wire_size(ctx))
         if error.file and room > 0:
-            events = self.read_events(by, 0, max_events, file=error.file, max_bytes=room)
+            events = self.read_events(by, 0, max_events, file=error.origin_file or error.file, max_bytes=room)
             # read_events gives one event even if it is too large; here the rest comes from attempt.events
             ctx.file_events = events if sum(map(wire_size, events)) <= room else []
         return ctx
