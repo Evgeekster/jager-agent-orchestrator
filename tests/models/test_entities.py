@@ -55,3 +55,25 @@ def test_snapshot_from_agent():
     s = AgentSnapshot.from_agent(a)
     assert s.name == "dev" and s.cli == "claude" and s.timeout_s == 1800
     assert not hasattr(s, "id")
+
+
+def test_datetimes_must_be_aware_and_become_utc():
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from agent_orchestrator.models import Attempt, LogLine, OutboxMessage
+
+    naive = datetime(2026, 1, 1)
+    with pytest.raises(ValidationError):
+        Task(project_id=1, title="t", description="d", acceptance_criteria=["a"], created_at=naive)
+    with pytest.raises(ValidationError):
+        Attempt(task_id=1, step=Step.DEV, number=1, started_at=naive)
+    with pytest.raises(ValidationError):
+        Attempt(task_id=1, step=Step.DEV, number=1, finished_at=naive)
+    with pytest.raises(ValidationError):
+        LogLine(attempt_id=1, seq=1, stream="stdout", text="x", ts=naive)
+    with pytest.raises(ValidationError):
+        OutboxMessage(event="e", text="t", sent_at=naive)
+    plus3 = datetime(2026, 1, 1, 3, tzinfo=timezone(timedelta(hours=3)))
+    m = OutboxMessage(event="e", text="t", created_at=plus3)
+    assert m.created_at == datetime(2026, 1, 1, tzinfo=UTC)
+    assert m.created_at.utcoffset() == timedelta(0)

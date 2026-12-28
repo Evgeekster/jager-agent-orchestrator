@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, field_validator
 
 
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+# Rejects naive datetimes; normalizes aware ones to UTC.
+UtcDatetime = Annotated[AwareDatetime, AfterValidator(lambda d: d.astimezone(UTC))]
 
 
 class TaskState(StrEnum):
@@ -170,8 +175,8 @@ class Task(BaseModel):
     cost_usd: float = 0.0
     blocked_reason: str | None = None
     blocked_step: Step | None = None
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
+    created_at: UtcDatetime = Field(default_factory=utcnow)
+    updated_at: UtcDatetime = Field(default_factory=utcnow)
 
 
 class Attempt(BaseModel):
@@ -184,15 +189,15 @@ class Attempt(BaseModel):
     outcome: Outcome | None = None
     summary: str | None = None
     cost_usd: float = 0.0
-    started_at: datetime = Field(default_factory=utcnow)
-    finished_at: datetime | None = None
+    started_at: UtcDatetime = Field(default_factory=utcnow)
+    finished_at: UtcDatetime | None = None
     agent_snapshot: AgentSnapshot | None = None
 
 
 class LogLine(BaseModel):
     attempt_id: int
     seq: int
-    ts: datetime = Field(default_factory=utcnow)
+    ts: UtcDatetime = Field(default_factory=utcnow)
     stream: LogStream
     text: str
 
@@ -217,8 +222,8 @@ class OutboxMessage(BaseModel):
     task_id: int | None = None
     event: str
     text: str
-    created_at: datetime = Field(default_factory=utcnow)
-    sent_at: datetime | None = None
+    created_at: UtcDatetime = Field(default_factory=utcnow)
+    sent_at: UtcDatetime | None = None
 
 
 class StepResult(BaseModel):

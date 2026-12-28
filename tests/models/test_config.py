@@ -14,9 +14,9 @@ def test_production_defaults_and_tokens(monkeypatch):
     c = Config.production_defaults()
     assert c.run_as == ["sudo", "-n", "-u", "agent"]
     assert c.socket_path == Path("/run/agent-orchestrator/api.sock")
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("AO_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("AO_TELEGRAM_TOKEN", raising=False)
     assert c.github_token() is None and c.telegram_token() is None
-    monkeypatch.setenv("GITHUB_TOKEN", "x")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "y")
+    monkeypatch.setenv("AO_GITHUB_TOKEN", "x")
+    monkeypatch.setenv("AO_TELEGRAM_TOKEN", "y")
     assert c.github_token() == "x" and c.telegram_token() == "y"

@@ -38,7 +38,7 @@ class Config(BaseModel):
         )
 
     def github_token(self) -> str | None:
-        return os.environ.get("GITHUB_TOKEN")
+        return os.environ.get("AO_GITHUB_TOKEN")
 
     def telegram_token(self) -> str | None:
-        return os.environ.get("TELEGRAM_BOT_TOKEN")
+        return os.environ.get("AO_TELEGRAM_TOKEN")
