@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from agent_orchestrator.models import STEP_ORDER, Agent, Attempt, AttemptStatus, Outcome, Project, Role, Step, Task, TaskState
+from agent_orchestrator.models import STEP_ORDER, Agent, Attempt, AttemptStatus, Outcome, Project, Role, Step, Task, TaskState, utcnow
 
 NEVER = "не выполнялся"
 FAILED = "не пройден"
@@ -36,6 +36,11 @@ def doubts(task: Task, attempts: Iterable[Attempt]) -> dict[Step, str]:
             elif sha != task.head_commit:
                 found[step] = OTHER_COMMIT
     return found
+
+
+def waits_for_network(task: Task, running: bool = False) -> bool:
+    """The service tries again by itself at `waiting_until`; once that time has come the task is in the queue again."""
+    return not running and task.waiting_until is not None and task.waiting_until > utcnow()
 
 
 def steps_of(project: Project | None) -> list[Step]:
@@ -98,6 +103,8 @@ def pipeline(task: Task, project: Project | None, running: bool, online: bool = 
             out.append((step, "‖", "warn", "на паузе"))
         elif running:
             out.append((step, "●", "info", "идёт"))
+        elif waits_for_network(task):
+            out.append((step, "…", "warn", "ждёт сеть"))
         elif not online:
             out.append((step, "?", "neutral", "нет связи"))
         else:

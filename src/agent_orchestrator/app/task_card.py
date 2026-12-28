@@ -19,7 +19,7 @@ from . import text as t
 from . import theme
 from .bridge import Failure
 from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, severity_chip, tabs
-from .steps import doubts, doubts_text, missing_text, pipeline
+from .steps import doubts, doubts_text, missing_text, pipeline, waits_for_network
 from .store import Store
 from .widgets import (
     GAP, Chip, Combo, Elided, LiveLog, Notice, Part, Row, RowList, Sections, ServiceRow, Stateful, caption, chip_size, label, paint_chip,
@@ -58,6 +58,8 @@ def task_chip(task: Task, running: bool) -> tuple[str, str]:
         return t.STATE[task.state], "ok"
     if task.paused:
         return "на паузе", "warn"
+    if waits_for_network(task, running):
+        return "ждёт сеть", "warn"
     if task.state == TaskState.QUEUED:
         return t.STATE[task.state], "neutral"
     return (f"● {task.state.value}", "info") if running else (task.state.value, "neutral")
@@ -259,6 +261,7 @@ class TaskCard(QWidget):
         self.info = Elided()
         self.steps = PipelineBar()
         self.reason = Notice("danger", "✕")
+        self.waiting = Notice("warn", "…")
         self.no_agent = Notice("security", "!")
         self.create_agent = self.no_agent.add_button("Создать агента", self._new_agent)
         self.problem = Notice("warn", "!")
@@ -291,7 +294,7 @@ class TaskCard(QWidget):
         head = panel(panel((self.title, 1), self.chip, across=True, spacing=GAP), self.info, self.steps, buttons,
                      margins=(12, 10, 12, 8), spacing=7)
         self.body = Stateful(panel(
-            head, self.reason, self.unproven, self.bad_link, self.no_agent, self.problem, (self.pages, 1)))
+            head, self.reason, self.waiting, self.unproven, self.bad_link, self.no_agent, self.problem, (self.pages, 1)))
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.body)
@@ -444,6 +447,7 @@ class TaskCard(QWidget):
         unproven = doubts_text(doubts(task, attempts or []), project) if waiting else ""
         self.unproven.show_text(f"{unproven}. Проверьте изменения сами, прежде чем сливать PR." if unproven else "")
         self.reason.show_text(blocked_text(task, attempts if attempts and not stale else []) if task.state == TaskState.BLOCKED else "")
+        self.waiting.show_text(waiting_text(task) if waits_for_network(task, running) else "")
         lacks = store.missing_roles(task.project_id, task)
         self.create_agent.setText(f"Создать агента {lacks[0][1].value}" if lacks else "Создать агента")
         self.no_agent.show_text(missing_text(lacks))
@@ -516,6 +520,12 @@ class TaskCard(QWidget):
 
         self._store.bridge.request(
             self, method, {"task_id": target}, lambda r: Task.model_validate(r["task"]), ok, failed)
+
+
+def waiting_text(task: Task) -> str:
+    assert task.waiting_until is not None
+    return (f"Ждёт сеть: {t.one_line(task.waiting_reason or 'причина не записана', 1000)}\n"
+            f"Следующая попытка в {t.when(task.waiting_until)}, служба начнёт её сама.")
 
 
 def last_error(task: Task, attempts: list[Attempt]) -> str:

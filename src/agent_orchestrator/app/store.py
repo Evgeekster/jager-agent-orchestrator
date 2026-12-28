@@ -7,16 +7,16 @@ from datetime import datetime
 from importlib import metadata
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import (
-    Agent, Attempt, AttemptStatus, Project, Role, ServiceStatus, Step, Task, TaskState,
+    Agent, Attempt, AttemptStatus, Project, Role, ServiceStatus, Step, Task, TaskState, utcnow,
 )
 
 from .bridge import Bridge, Failure
 from .session import Link, LinkState
-from .steps import doubts, missing_roles
+from .steps import doubts, missing_roles, waits_for_network
 
 
 def app_version() -> str:
@@ -59,6 +59,11 @@ class Store(QObject):
         self.status_error = ""
         self.loaded = False  # the task list was received at least once
         self.load_error = ""
+        self._waits: set[int] = set()  # tasks shown as waiting for the network
+        self._wait_over = QTimer(self)
+        self._wait_over.setSingleShot(True)
+        self._wait_over.timeout.connect(self._end_waits)
+        self.tasks_changed.connect(self._watch_waits)
         bridge.link_changed.connect(self._on_link)
         bridge.event.connect(self._on_event)
         if self.online:
@@ -93,6 +98,25 @@ class Store(QObject):
     def needs_human(self) -> list[Task]:
         return [t for t in self.tasks.values()
                 if t.state in (TaskState.BLOCKED, TaskState.HUMAN) and not self.is_archived(t)]
+
+    def without_network(self) -> list[Task]:
+        return [t for t in self.tasks.values() if waits_for_network(t, self.busy_with(t.id)) and not self.is_archived(t)]
+
+    def _watch_waits(self) -> None:
+        """The service says nothing when the time of the next attempt comes while it is busy with another task."""
+        waits = {t.id: t.waiting_until for t in self.tasks.values() if t.id is not None and waits_for_network(t)}
+        self._waits = set(waits)
+        if waits:
+            left = (min(at for at in waits.values() if at is not None) - utcnow()).total_seconds()
+            self._wait_over.start(min(max(int(left * 1000), 0) + 50, 3_600_000))
+        else:
+            self._wait_over.stop()
+
+    def _end_waits(self) -> None:
+        over = [i for i in self._waits if (task := self.tasks.get(i)) is None or not waits_for_network(task)]
+        self.tasks_changed.emit()
+        for task_id in over:
+            self.task_changed.emit(task_id)
 
     def doubts(self, task: Task) -> dict[Step, str]:
         """For a HUMAN task: steps not proven to have passed on its commit; empty while that is not known."""

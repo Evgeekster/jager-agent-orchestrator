@@ -688,3 +688,61 @@ def test_an_empty_log_of_a_recent_attempt_is_not_called_deleted(ui):
         ui.wait(lambda: card.log.state.text() == "закончен")
         said = card.log.log.view.placeholderText()
         assert said.startswith(want) and ("удалён" in said) == ("удалён" in want)
+
+
+# ---- no network ----
+
+def wait_for_network(ui, task_id, seconds=600, reason="нет связи с api.anthropic.com"):
+    """As the engine tells it: the time of the last change stays the same."""
+    from datetime import timedelta
+
+    fake, until = ui.host.fake, utcnow() + timedelta(seconds=seconds) if seconds else None
+    task = fake.tasks[task_id].model_copy(update={"waiting_reason": reason if seconds else None, "waiting_until": until})
+    ui.host.do(fake.tasks.__setitem__, task_id, task)
+    ui.host.do(fake.bus.publish, p.TASK_CHANGED, task)
+    return f"{until.astimezone():%H:%M}" if until else ""
+
+
+def group_of(ui, task_id):
+    name = ""
+    for row in ui.window.tasks.rows():
+        name = row.title if row.header else name
+        if row.key == task_id:
+            return name.split(" · ")[0], row
+    raise AssertionError(task_id)
+
+
+def test_a_task_without_network_says_so_everywhere_until_it_is_over(ui):
+    w, card = ui.window, ui.card(8)
+    assert group_of(ui, 8)[0] == "Ждут своей очереди" and not card.waiting.text()
+    at = wait_for_network(ui, 8, reason="нет <b>связи</b>\u202e\nПодделка")
+    ui.wait(lambda: card.waiting.isVisible())
+    name, row = group_of(ui, 8)
+    assert name == "Ждут сеть" and f"повтор в {at}" in row.sub and row.chip == "ждёт сеть"
+    assert "нет <b>связи</b><U+202E> Подделка" in card.waiting.text() and at in card.waiting.text()
+    assert "ждёт сеть" in card.steps.accessibleName()
+    assert "Ждут вас: 3" in w.now.waiting.text() and "ждут сеть: 1" in w.now.waiting.text()
+    wait_for_network(ui, 8, 0)
+    ui.wait(lambda: not card.waiting.text())
+    assert group_of(ui, 8)[0] == "Ждут своей очереди" and "сеть" not in w.now.waiting.text()
+
+
+def test_nothing_waits_for_you_but_a_task_waits_for_the_network(ui, monkeypatch):
+    monkeypatch.setattr(ui.store, "needs_human", list)
+    at = wait_for_network(ui, 8)
+    ui.wait(lambda: "ждут сеть" in ui.window.now.waiting.text())
+    text = ui.window.now.waiting.text()
+    assert text.startswith("Вас ничего не ждёт") and "ждут сеть: 1" in text and at in text
+
+
+def test_a_wait_known_from_the_list_ends_with_its_time_though_nobody_tells(ui):
+    wait_for_network(ui, 8, 1.5)
+    ui.store.reload_tasks()
+    ui.wait(lambda: group_of(ui, 8)[0] == "Ждут сеть")
+    ui.wait(lambda: group_of(ui, 8)[0] == "Ждут своей очереди" and "сеть" not in ui.window.now.waiting.text())
+
+
+def test_a_running_attempt_does_not_wait_for_the_network(ui):
+    wait_for_network(ui, 1)
+    ui.pump(0.2)
+    assert group_of(ui, 1)[0] == "Выполняется" and not ui.card(1).waiting.text()

@@ -16,7 +16,7 @@ from .editors import AgentEditor, Editor, NewTask, ProjectEditor
 from .history_page import HistoryPage
 from .service_page import REQUIRED, ServicePage, tokens_text
 from .session import Link
-from .steps import doubts_text
+from .steps import doubts_text, waits_for_network
 from .store import Store, app_version
 from .task_card import Confirm, TaskCard, confirm, task_chip
 from .widgets import GAP, Combo, Elided, Notice, Row, RowList, Rule, Stateful, caption, label, panel
@@ -36,9 +36,12 @@ def task_groups(tasks: list[Task], running_id: int | None, online: bool = True,
 
     rest = [x for x in tasks if x.state not in (TaskState.BLOCKED, TaskState.HUMAN)]
     ready = [x for x in rest if not x.paused and x.id != running_id]
+    offline = [x for x in ready if waits_for_network(x)]
+    ready = [x for x in ready if x not in offline]
     return [(name, group) for name, group in (
         ("Нужен человек", by_state(TaskState.BLOCKED) + by_state(TaskState.HUMAN)[::-1]),
         ("Выполняется" if online else "Выполнялась последней", [x for x in rest if x.id == running_id]),
+        ("Ждут сеть", offline),
         ("Ждут своей очереди", [x for x in ready if x.state != TaskState.QUEUED]
          + [x for x in ready if x.state == TaskState.QUEUED]),
         ("На паузе", [x for x in rest if x.paused and x.id != running_id]),
@@ -53,6 +56,8 @@ def task_row(task: Task, running: bool, project: str, unproven: str = "") -> Row
         sub = t.one_line(task.blocked_reason or "причина не записана")
     elif task.state == TaskState.HUMAN:
         sub = f"{unproven} · проверьте сами" if unproven else "проверьте и слейте PR"
+    elif task.waiting_until is not None and waits_for_network(task, running):
+        sub = f"повтор в {t.when(task.waiting_until)}"
     elif task.state == TaskState.QUEUED:
         sub = "ещё не начата"
     else:
@@ -111,7 +116,10 @@ class NowBar(QWidget):
             self.now.setText("Сейчас агенты ничего не выполняют")
         self.open_now.setVisible(running is not None and store.current)
         waiting = len(store.needs_human())
-        self.waiting.setText(f"! Ждут вас: {waiting}" if waiting else "Вас ничего не ждёт" if store.loaded else "")
+        text = f"! Ждут вас: {waiting}" if waiting else "Вас ничего не ждёт" if store.loaded else ""
+        if offline := store.without_network():
+            text += f" · ждут сеть: {len(offline)}, повтор в {t.when(min(x.waiting_until for x in offline if x.waiting_until))}"
+        self.waiting.setText(text)
         self.open_waiting.setVisible(bool(waiting))
 
 
