@@ -262,7 +262,10 @@ for way, options in WAYS.items():
                 s.close()
 import time; time.sleep(3)
 for s, host, way, source in KEEP:
-    try: s.send(b"x"); print("OPEN", host, way, source)
+    try:
+        s.send(b"x")
+        # 0.0.0.0 is the sandbox itself: when the random source port is the target port, a socket connects to itself
+        if s.getpeername() != s.getsockname(): print("OPEN", host, way, source)
     except OSError: pass
 """
 
