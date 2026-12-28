@@ -1,0 +1,37 @@
+# Example for `ao project save docs/examples/project.toml`.
+# The project is matched by name: an existing project/agent with the same name is updated.
+
+[project]
+name = "my-service"                       # lowercase letters, digits, dashes
+repo = "my-org/my-service"
+remote_url = "git@github.com:my-org/my-service.git"
+base_branch = "main"
+enabled_steps = ["TESTS", "DEV", "CHECKS", "REVIEW", "QA", "PUBLISH"]
+protected_paths = [".github/", "Makefile"]
+max_returns = 3
+# notify_channel = "-1001234567890"
+
+# Checks run in the listed order after DEV.
+[[checks]]
+name = "tests"
+command = "make test"
+timeout_s = 600
+
+[[checks]]
+name = "lint"
+command = "make lint"
+
+[[agents]]
+name = "dev"
+role = "dev"                              # planner | tester | dev | reviewer | security | qa
+model = "claude-sonnet-4-5"
+prompt = "Implement the task. Keep changes minimal and commit nothing outside the task scope."
+allowed_tools = ["Read", "Edit", "Write", "Bash", "Grep", "Glob"]
+timeout_s = 1800
+
+[[agents]]
+name = "reviewer"
+role = "reviewer"
+model = "claude-opus-4-5"
+prompt = "Review the diff against the acceptance criteria and report findings."
+allowed_tools = ["Read", "Grep", "Glob"]

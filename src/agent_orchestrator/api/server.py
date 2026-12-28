@@ -1,0 +1,280 @@
+"""Unix-socket JSON-lines API server: dispatches requests to the service facade, streams bus events."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import stat
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field, ValidationError
+
+from agent_orchestrator.api import protocol as p
+from agent_orchestrator.engine.events import EventBus, SubscriberOverflow
+from agent_orchestrator.models import Agent, Check, Project, TaskState
+
+log = logging.getLogger(__name__)
+
+MAX_LINE_BYTES = 1024 * 1024
+SOCKET_MODE = 0o660
+OVERFLOW_POLL_S = 0.05  # how often a connection stuck in a blocked write checks for overflow
+
+
+class _NoParams(BaseModel):
+    pass
+
+
+class _ProjectId(BaseModel):
+    project_id: int
+
+
+class _TaskId(BaseModel):
+    task_id: int
+
+
+class _SaveProject(BaseModel):
+    project: Project
+    checks: list[Check] = Field(default_factory=list)
+
+
+class _SaveAgent(BaseModel):
+    agent: Agent
+
+
+class _ListTasks(BaseModel):
+    project_id: int | None = None
+    state: TaskState | None = None
+
+
+class _AddTask(BaseModel):
+    project_id: int
+    title: str
+    description: str
+    acceptance_criteria: list[str]
+
+
+class _ReadLog(BaseModel):
+    attempt_id: int
+    from_seq: int = Field(default=0, ge=0)
+    limit: int = Field(default=p.LOG_READ_DEFAULT_LIMIT, ge=1, le=p.LOG_READ_MAX_LIMIT)
+
+
+def _dump(obj: Any) -> Any:
+    if isinstance(obj, BaseModel):
+        return obj.model_dump(mode="json")
+    if isinstance(obj, list):
+        return [_dump(o) for o in obj]
+    return obj
+
+
+class ApiServer:
+    def __init__(
+        self,
+        socket_path: Path,
+        facade: p.ServiceFacade,
+        bus: EventBus,
+        client_queue_max: int = 1000,
+        service_version: str = "0.1.0",
+    ) -> None:
+        self.socket_path = Path(socket_path)
+        self.facade = facade
+        self.bus = bus
+        self.client_queue_max = client_queue_max
+        self.service_version = service_version
+        self._server: asyncio.AbstractServer | None = None
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._handlers: dict[str, tuple[type[BaseModel], Callable[[Any], Awaitable[Any]]]] = {
+            p.PROJECT_LIST: (_NoParams, self._project_list),
+            p.PROJECT_SAVE: (_SaveProject, self._project_save),
+            p.PROJECT_ARCHIVE: (_ProjectId, self._project_archive),
+            p.AGENT_LIST: (_ProjectId, self._agent_list),
+            p.AGENT_SAVE: (_SaveAgent, self._agent_save),
+            p.TASK_LIST: (_ListTasks, self._task_list),
+            p.TASK_GET: (_TaskId, self._task_get),
+            p.TASK_ADD: (_AddTask, self._task_add),
+            p.TASK_STOP: (_TaskId, self._task_stop),
+            p.TASK_RESUME: (_TaskId, self._task_resume),
+            p.TASK_RETRY: (_TaskId, self._task_retry),
+            p.TASK_ERRORS: (_TaskId, self._task_errors),
+            p.LOG_READ: (_ReadLog, self._log_read),
+        }
+
+    async def start(self) -> None:
+        self._remove_stale_socket()
+        self._server = await asyncio.start_unix_server(
+            self._handle_connection, path=str(self.socket_path), limit=MAX_LINE_BYTES
+        )
+        os.chmod(self.socket_path, SOCKET_MODE)
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+        for w in list(self._writers):
+            w.transport.abort()
+        if self._server is not None:
+            await self._server.wait_closed()
+            self._server = None
+        self.socket_path.unlink(missing_ok=True)
+
+    def _remove_stale_socket(self) -> None:
+        try:
+            mode = self.socket_path.lstat().st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(mode):
+            raise RuntimeError(f"{self.socket_path} exists and is not a socket")
+        self.socket_path.unlink()
+
+    # --- connection handling -------------------------------------------------
+
+    async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writers.add(writer)
+        sub = None
+        pump: asyncio.Task[None] | None = None
+        try:
+            writer.write(p.encode(p.hello_event(self.service_version)))
+            while True:
+                try:
+                    line = await reader.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    writer.write(p.encode(p.Response(
+                        id=None, error=p.ErrorBody(code=p.BAD_REQUEST, message="line too long"))))
+                    await writer.drain()
+                    break  # cannot resync after an oversized line
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                request, response = await self._dispatch(line)
+                wants_events = request is not None and request.method == p.SUBSCRIBE and response.error is None
+                if wants_events and pump is None:
+                    sub = self.bus.subscribe()
+                    pump = asyncio.create_task(self._pump(sub, writer))
+                writer.write(p.encode(response))
+                await writer.drain()
+        except (ConnectionError, asyncio.CancelledError):
+            pass
+        except Exception:
+            log.exception("connection handler failed")
+        finally:
+            if pump is not None:
+                pump.cancel()
+            if sub is not None:
+                self.bus.unsubscribe(sub)
+            self._writers.discard(writer)
+            writer.transport.abort()
+
+    async def _pump(self, sub: Any, writer: asyncio.StreamWriter) -> None:
+        """Forward bus events; drop the connection as soon as the subscription overflows."""
+
+        async def forward() -> None:
+            while True:
+                try:
+                    name, data = await sub.get()
+                except SubscriberOverflow:
+                    log.warning("api client too slow, disconnecting")
+                    return
+                payload = data.model_dump(mode="json") if isinstance(data, BaseModel) else dict(data)
+                writer.write(p.encode(p.Event(event=name, data=payload)))
+                await writer.drain()
+
+        async def watch() -> None:  # a blocked drain() would otherwise never notice the overflow
+            while not sub.overflowed:
+                await asyncio.sleep(OVERFLOW_POLL_S)
+            log.warning("api client too slow, disconnecting")
+
+        tasks = [asyncio.create_task(forward()), asyncio.create_task(watch())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        writer.transport.abort()
+
+    async def _dispatch(self, line: bytes) -> tuple[p.Request | None, p.Response]:
+        try:
+            msg = p.decode(line)
+        except p.ProtocolError as exc:
+            return None, p.Response(id=None, error=p.ErrorBody(code=p.BAD_REQUEST, message=str(exc)[:500]))
+        if not isinstance(msg, p.Request):
+            return None, p.Response(id=None, error=p.ErrorBody(code=p.BAD_REQUEST, message="expected a request"))
+        return msg, await self._respond(msg)
+
+    async def _respond(self, msg: p.Request) -> p.Response:
+        try:
+            if msg.method == p.SUBSCRIBE:
+                return p.Response(id=msg.id, result={})
+            entry = self._handlers.get(msg.method)
+            if entry is None:
+                raise p.ApiError(p.UNKNOWN_METHOD, f"unknown method {msg.method!r}")
+            model, handler = entry
+            try:
+                params = model.model_validate(msg.params)
+            except ValidationError as exc:
+                raise p.ApiError(p.VALIDATION_ERROR, _validation_message(exc)) from exc
+            return p.Response(id=msg.id, result=_dump(await handler(params)))
+        except p.ApiError as exc:
+            return p.Response(id=msg.id, error=p.ErrorBody(code=exc.code, message=exc.message))
+        except ValidationError as exc:  # raised by the facade while building a model
+            return p.Response(
+                id=msg.id, error=p.ErrorBody(code=p.VALIDATION_ERROR, message=_validation_message(exc)))
+        except Exception:
+            log.exception("internal error in %s", msg.method)
+            return p.Response(id=msg.id, error=p.ErrorBody(code=p.INTERNAL, message="internal error"))
+
+    # --- method handlers -----------------------------------------------------
+
+    async def _project_list(self, _: _NoParams) -> Any:
+        return {"projects": await self.facade.list_projects()}
+
+    async def _project_save(self, a: _SaveProject) -> Any:
+        return {"project": await self.facade.save_project(a.project, a.checks)}
+
+    async def _project_archive(self, a: _ProjectId) -> Any:
+        await self.facade.archive_project(a.project_id)
+        return {}
+
+    async def _agent_list(self, a: _ProjectId) -> Any:
+        return {"agents": await self.facade.list_agents(a.project_id)}
+
+    async def _agent_save(self, a: _SaveAgent) -> Any:
+        return {"agent": await self.facade.save_agent(a.agent)}
+
+    async def _task_list(self, a: _ListTasks) -> Any:
+        return {"tasks": await self.facade.list_tasks(a.project_id, a.state)}
+
+    async def _task_get(self, a: _TaskId) -> Any:
+        return await self.facade.get_task(a.task_id)
+
+    async def _task_add(self, a: _AddTask) -> Any:
+        task = await self.facade.add_task(a.project_id, a.title, a.description, a.acceptance_criteria)
+        return {"task": task}
+
+    async def _task_stop(self, a: _TaskId) -> Any:
+        return {"task": await self.facade.stop_task(a.task_id)}
+
+    async def _task_resume(self, a: _TaskId) -> Any:
+        return {"task": await self.facade.resume_task(a.task_id)}
+
+    async def _task_retry(self, a: _TaskId) -> Any:
+        return {"task": await self.facade.retry_task(a.task_id)}
+
+    async def _task_errors(self, a: _TaskId) -> Any:
+        return {"errors": await self.facade.task_errors(a.task_id)}
+
+    async def _log_read(self, a: _ReadLog) -> Any:
+        return await self.facade.read_log(a.attempt_id, a.from_seq, a.limit)
+
+
+def _validation_message(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors()[:5]:
+        loc = ".".join(str(x) for x in err["loc"]) or "params"
+        parts.append(f"{loc}: {err['msg']}")
+    return "; ".join(parts)
