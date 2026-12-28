@@ -16,6 +16,8 @@ from pathlib import Path
 
 ERROR_MAX = 2000
 STOP_GRACE_S = 2.0
+TIMEOUT_S = 600.0  # no git command of ours takes that long unless something is wrong
+NETWORK_TIMEOUT_S = 3600.0  # an interrupted fetch starts from the beginning, and a repository may be large
 TOKEN_ENV = "AO_GIT_TOKEN"
 ASKPASS_SCRIPT = """#!/bin/sh
 case "$1" in
@@ -73,6 +75,16 @@ _UNREACHABLE = re.compile(
     r"unable to access '[^']*': (?:Could not resolve|Couldn't connect|Failed to connect|Connection (?:timed out|refused)|"
     r"Operation timed out|Network is unreachable|No route to host|Recv failure|SSL connection timeout)"
 )
+
+
+_NO_ACCESS = re.compile(
+    r"could not read (?:Username|Password)|Authentication failed|Repository not found|"
+    r"The requested URL returned error: 40[134]|Write access to repository not granted"
+)
+
+
+def too_slow(argv: Sequence[str], timeout_s: float) -> GitError:
+    return GitError(f"{shown(argv)}: остановлена, не закончила за {timeout_s:g} с")
 
 
 def shown(argv: Sequence[str]) -> str:
@@ -151,6 +163,7 @@ async def run(
     secrets: Sequence[str] = (),
     check: bool = True,
     redact: Callable[[str], str] = lambda text: text,
+    timeout_s: float = TIMEOUT_S,
 ) -> GitResult:
     """Run a service-side command outside the sandbox: never on a clone."""
     try:
@@ -162,7 +175,11 @@ async def run(
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out, err = await proc.communicate()
+            async with asyncio.timeout(timeout_s):
+                out, err = await proc.communicate()
+        except TimeoutError:
+            await _stop(proc)
+            raise GitError(redact(scrub(str(too_slow(argv, timeout_s)), secrets))) from None
         except BaseException:  # cancelled: never leave the child (and its transport) running or unreaped
             await _stop(proc)
             raise
@@ -171,6 +188,12 @@ async def run(
     try:
         return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check, redact=redact)
     except GitError as e:
-        if _UNREACHABLE.search((err or b"").decode(errors="replace")):
+        said = (err or b"").decode(errors="replace")
+        if _UNREACHABLE.search(said):
             raise GitOffline(f"нет связи с удалённым репозиторием: {e}") from None
+        if _NO_ACCESS.search(said):
+            raise GitError(
+                "нет доступа к удалённому репозиторию: проверьте remote_url проекта и то, что токен AO_GITHUB_TOKEN "
+                f"не истёк и открывает этот репозиторий на чтение и запись ({e})"
+            ) from None
         raise

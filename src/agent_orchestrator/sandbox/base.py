@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -42,6 +43,14 @@ class SandboxProcess(Protocol):
     async def close(self) -> None:
         """Release everything, on every exit path. Idempotent; nothing survives it."""
         ...
+
+
+# What unshare says when it has been told to kill everything inside: true of every timeout and of no use to anybody.
+_NOISE = re.compile(r"unshare: sigprocmask unblock failed(?:: Invalid argument)?\n?")
+
+
+def without_noise(text: str) -> str:
+    return _NOISE.sub("", text)
 
 
 def sandbox_failure(process: SandboxProcess) -> str | None:

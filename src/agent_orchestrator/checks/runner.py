@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import fnmatch
 import re
+import time
 from collections import deque
 from pathlib import Path
 
@@ -22,10 +23,11 @@ from agent_orchestrator.models import (
 from agent_orchestrator.models.entities import DETAIL_MAX
 from agent_orchestrator.runner.base import LineCallback
 from agent_orchestrator.runner.lines import CUT_MARK, read_lines
-from agent_orchestrator.sandbox.base import Profile, SandboxError, SandboxSpec, sandbox_failure
+from agent_orchestrator.sandbox.base import Profile, SandboxError, SandboxSpec, sandbox_failure, without_noise
 from agent_orchestrator.workspace.workspace import Workspace
 from agent_orchestrator.workspace.worktree import is_plain_path
 
+BUDGET_S = 1800.0  # for all checks of a project together
 KILL_WAIT_S = 5.0
 MAX_LINE = 256 * 1024
 TAIL_LINES = 200
@@ -70,7 +72,7 @@ def is_protected(path: str, patterns: list[str]) -> bool:
 
 
 async def _run_check(
-    workspace: Workspace, clone: Path, project: Project, check: Check, on_line: LineCallback | None
+    workspace: Workspace, clone: Path, project: Project, check: Check, on_line: LineCallback | None, timeout_s: float
 ) -> tuple[int, bool, str]:
     """-> (exit code, timed out, output tail). Raises SandboxError: then the check says nothing about the code."""
     tail: deque[str] = deque(maxlen=TAIL_LINES)
@@ -96,11 +98,13 @@ async def _run_check(
 
     async def pump() -> None:
         async for line, cut in read_lines(proc.stdout, MAX_LINE):  # type: ignore[arg-type]
-            await emit(LogStream.stdout, line + CUT_MARK if cut else line)
+            clean = without_noise(line)
+            if clean or not line:
+                await emit(LogStream.stdout, clean + CUT_MARK if cut else clean)
 
     work = asyncio.gather(pump(), proc.wait())
     try:
-        done, _ = await asyncio.wait({work}, timeout=check.timeout_s)
+        done, _ = await asyncio.wait({work}, timeout=timeout_s)
         timed_out = not done
         await process.close()  # whatever the check left running; the end of its output follows
         if timed_out:
@@ -113,25 +117,36 @@ async def _run_check(
     if (failure := sandbox_failure(process)) is not None:
         raise SandboxError(failure)
     if timed_out:
-        await emit(LogStream.system, f"проверка {check.name}: таймаут {check.timeout_s}с, процессы убиты")
+        await emit(LogStream.system, f"проверка {check.name}: таймаут {timeout_s:.0f}с, процессы убиты")
     return proc.returncode, timed_out, "\n".join(tail)[-DETAIL_MAX:]  # type: ignore[return-value]
 
 
 async def run_checks(
     workspace: Workspace, project: Project, task: Task, checks: list[Check], on_line: LineCallback | None = None,
-    head: str | None = None,
+    head: str | None = None, budget_s: float = BUDGET_S,
 ) -> StepResult:
     """`head`: the commit under check. The protected-path gate then looks at the commit, not at the working
     tree, which a check command could have put back in order."""
     clone = workspace.clone_path(project, task)
     findings: list[FindingIn] = []
-    for check in checks:  # all of them run, so one report lists every failure
+    end = time.monotonic() + budget_s
+    for i, check in enumerate(checks):  # all of them run, so one report lists every failure
+        left = end - time.monotonic()
         try:
-            code, timed_out, output = await _run_check(workspace, clone, project, check, on_line)
+            code, timed_out, output = await _run_check(
+                workspace, clone, project, check, on_line, max(0.0, min(left, check.timeout_s)))
         except SandboxError as e:
             return StepResult(outcome=Outcome.crash, error=f"проверка {check.name}: {e}")
         if code == 0 and not timed_out:
             continue
+        if timed_out and left < check.timeout_s:
+            skipped = ", ".join(c.name for c in checks[i + 1:])
+            findings.append(FindingIn(
+                severity=Severity.high, title=f"проверки не уложились в общее время: {check.name}",
+                scenario=f"на все проверки вместе отведено {budget_s:g} с, проверка {check.name} остановлена на {left:.0f} с работы"
+                + (f"; не запускались: {skipped}" if skipped else ""), detail=output or None,
+            ))
+            break
         if timed_out:
             scenario = f"превышен таймаут {check.timeout_s}с"
         else:
@@ -141,6 +156,7 @@ async def run_checks(
             severity=Severity.high, title=check.name, scenario=scenario, detail=output or None,
             file=loc[0] if loc else None, line=loc[1] if loc else None,
         ))
+    await workspace.drop_special(clone)  # git may read .gitattributes even to compare two commits
     changed = await workspace.changed_files(project, task, head)
     protected = [path for path in changed if is_protected(path, project.protected_paths)]
     for path in protected[:PROTECTED_MAX]:

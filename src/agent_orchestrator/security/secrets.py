@@ -32,16 +32,29 @@ _URL_LOGIN = re.compile(r"""(?<=://)([^\s/:@"'<>]{0,64}):([^\s/@"'<>]{3,128})@([
 _ANY = re.compile("|".join([ANY_KEY.pattern, KEY_HEADER, "://"]))
 
 # Values written in documentation and templates. Chance hits in a real key are about 1 in 10 000.
-_DOCUMENTED = {"110201543:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"}  # core.telegram.org/bots
+_DOCUMENTED = {
+    "110201543:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",  # core.telegram.org/bots
+    "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "I44QH8DHBEXAMPLE", "ASIA" + "IOSFODNN7EXAMPLE",  # docs.aws.amazon.com
+}
+_PREFIX = re.compile(
+    r"gh[pousr]_|github_pat_|glpat-|npm_|sk-ant-(?:(?:api|oat|sid|admin)\d\d-)?|sk-(?:proj|svcacct|admin)-|[sr]k_live_|"
+    r"AKIA|ASIA|AIza|xox[abeoprs]-|[0-9]{8,10}:"
+)
 _PLACEHOLDER = re.compile(
     r"example|your|change.?me|placeholder|dummy|redacted|insert|replace|x{4,}|\*{2,}|0{8,}", re.IGNORECASE
 )
-_TEMPLATE = re.compile(r"[${}]|%[sd(]|\.\.\.")
+# All that may stand beside such a word: anything else could be the real value.
+_FILLER = re.compile(
+    _PLACEHOLDER.pattern + r"|access|account|anthropic|api|app|aws|bot|code|fake|github|gitlab|goes|google|here|key|live|my|"
+    r"npm|oauth|openai|pass(?:word)?|personal|project|real|sample|secret|slack|stripe|telegram|test|the|this|token|user|"
+    r"value|with|(.)\1{3,}|[^A-Za-z0-9]+", re.IGNORECASE
+)
+_TEMPLATE = re.compile(r"\$?\{\{?[^{}]*\}\}?|\$[A-Za-z_]\w*|\$\([^()]*\)|%[sd]|%\([^()]*\)[sd]|\.\.\.")
+_EXAMPLE_HOST = re.compile(r"(?:[a-z0-9-]+\.)*(?:example(?:\.(?:com|net|org))?|localhost)|127\.0\.0\.1")  # RFC 2606
 _USUAL_PASSWORDS = {
     "password", "pass", "passwd", "pwd", "secret", "s3cret", "token", "test", "testing", "admin", "root", "user",
     "guest", "postgres", "mysql", "mongo", "redis", "rabbitmq", "123", "1234", "12345", "123456",
 }
-_LOCAL_HOSTS = ("localhost", "127.0.0.1", "[")
 
 # A private key counts only with material after its header: code and documentation name the header alone.
 _ESCAPED_BREAK = re.compile(r"\\[nrt]")
@@ -67,14 +80,21 @@ def mixed(text: str) -> bool:
 
 
 def is_placeholder(value: str) -> bool:
-    return value in _DOCUMENTED or bool(_PLACEHOLDER.search(value)) or len(set(value[-16:])) <= 4
+    """All of it, apart from the prefix of its kind: a real value with such a word beside it is real."""
+    body = _PREFIX.sub("", value, count=1) if _PREFIX.match(value) else value
+    return value in _DOCUMENTED or len(set(body)) <= 4 or _PLACEHOLDER.search(body) is not None and not _FILLER.sub("", body)
+
+
+def _harmless_password(password: str) -> bool:
+    rest = _TEMPLATE.sub("", password)
+    return not rest or rest.lower() in _USUAL_PASSWORDS or is_placeholder(rest)
 
 
 def _harmless_login(m: re.Match[str]) -> bool:
     user, password, host = m[1], m[2], m[3].lower()
     return (
-        password == user or password.lower() in _USUAL_PASSWORDS or bool(_TEMPLATE.search(password))
-        or is_placeholder(password) or host.startswith(_LOCAL_HOSTS) or "example." in host
+        password == user or _harmless_password(password) or _EXAMPLE_HOST.fullmatch(host) is not None
+        or m.string.startswith("[::1]", m.start(3))
     )
 
 

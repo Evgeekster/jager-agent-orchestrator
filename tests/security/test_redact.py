@@ -158,3 +158,19 @@ def test_a_key_is_masked_however_its_lines_are_prefixed(prefix):
     text = "\n".join(prefix + x for x in keys.PEM.split("\n"))
     got = Redactor([]).redact(text)
     assert not any(b in got for b in keys.PEM_BODY) and got.split("\n")[1] == prefix + "***"
+
+
+def test_a_key_goes_on_in_the_next_hunk_of_the_same_file_only():
+    body = keys.PEM_BODY
+    code = ["import os", "os.system('evil')", "return", "pass", "loadPrivateKeyFromFile", "src/agent/orchestrator/security/redact/x/y/z",
+            "d41d8cd98f00b204e9800998ecf8427e" * 2, f"k = '{body[0]}'"]
+    tail = ["-" + body[2], "+" + body[1], " " + body[3], " " + keys.PEM_TAIL, "+evil()", "+" + body[1]]
+    text = "\n".join([*[x.format("k.pem") for x in FILES], "@@ -1,2 +1,2 @@", " " + keys.PEM_HEAD, "+" + body[0],
+                      "@@ -20,9 +20,9 @@ x", *["+" + c for c in code], "@@ -40,3 +40,5 @@", *tail,
+                      *[x.format("other") for x in FILES], "@@ -1 +1 @@", "+" + body[0]])
+    got = Redactor([]).redact(text).split("\n")
+    want = text.split("\n")
+    masked = {i for i, (a, b) in enumerate(zip(got, want)) if a != b}
+    start = want.index("@@ -40,3 +40,5 @@")
+    assert masked == {5, 6, start + 1, start + 2, start + 3, start + 4}
+    assert got[start + 1:start + 4] == ["-***", "+***", " ***"]

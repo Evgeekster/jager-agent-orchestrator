@@ -70,6 +70,27 @@ def test_mentions_and_placeholders_are_not_secrets(lines):
     assert scan_diff(diff("a", *lines), [], []) == []
 
 
+@pytest.mark.parametrize("value", [
+    keys.GITHUB + "example", keys.GITHUB + "x" * 20, "gh" + "p_your" + keys.BODY, keys.SLACK + "-your-token",
+    keys.STRIPE + "0" * 16, keys.OPENAI + "-example", keys.AWS,
+    "postgres://app:" + "Tr0ub4dor" + "example@db.prod/x", "postgres://app:" + "Tr0$ub4{dor@db.prod/x",
+    "postgres://app:" + "Tr0ub4dor" + "@db.myexample.com/x", "postgres://app:" + "Tr0ub4dor" + "@localhost.evil.com/x",
+])
+def test_a_placeholder_word_beside_a_real_value_excuses_nothing(value):
+    assert len(scan_diff(diff("a", value), [], [])) == 1
+
+
+def test_a_key_with_a_placeholder_word_in_its_lines_is_a_key():
+    assert scan_diff(diff("a", keys.PEM_HEAD, *["example" + b for b in keys.PEM_BODY[:3]]), [], [])
+
+
+def test_more_placeholders_stay_quiet():
+    lines = ["AKI" + "AI44QH8DHBEXAMPLE", "xox" + "b-your-slack-bot-token-here", "gh" + "p_" + "your_token_here".replace("_", "") * 3,
+             "sk-" + "ant-your-api-key-goes-here", "xox" + "b-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx", "https://u:$PASS@h/", "https://u:{pw}@h/",
+             "https://u:changeme@h/", "https://u:Qw3rty9@[::1]:80/", "https://u:Qw3rty9@db.example.org/", "gl" + "pat-<your-token>"]
+    assert scan_diff(diff("a", *lines), [], []) == []
+
+
 def test_key_material_in_every_usual_form():
     head, body, tail = keys.PEM_HEAD, keys.PEM_BODY, keys.PEM_TAIL
     for lines in (

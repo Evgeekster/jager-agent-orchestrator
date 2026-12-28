@@ -14,7 +14,7 @@ from agent_orchestrator.models import AttemptEventIn, Config, LogStream, Role
 from agent_orchestrator.runner.base import EventCallback, LineCallback, RunRequest, RunResult
 from agent_orchestrator.runner.lines import CUT_MARK, read_lines
 from agent_orchestrator.security.redact import Redactor
-from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec, sandbox_failure
+from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec, sandbox_failure, without_noise
 from agent_orchestrator.sandbox.bwrap import HOME
 
 # Read-only roles (reviewer, security) get an allowlist of built-in tools, whatever their configuration says,
@@ -243,6 +243,8 @@ class ClaudeCodeRunner:
                     events = actions.feed(line)
                     text = render_line(line)
                 else:
+                    if raw and not (raw := without_noise(raw)):
+                        continue
                     text = hide(raw) + (CUT_MARK if cut else "")
                     stderr_tail.append(text)
                 if on_event is not None:

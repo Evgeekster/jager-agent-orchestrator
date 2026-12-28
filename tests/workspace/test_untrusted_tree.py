@@ -1,12 +1,14 @@
 """What an agent can leave in the working tree, handled by git inside the real sandbox."""
+import asyncio
 import os
+import socket
 import subprocess
 
 import pytest
 
 from agent_orchestrator.models import AttributionKind, CommitFile
 from agent_orchestrator.sandbox.runner import BwrapSandbox, missing_programs
-from agent_orchestrator.workspace import git
+from agent_orchestrator.workspace import git, worktree
 from agent_orchestrator.workspace.workspace import SecretsFound, TreeRefused, Workspace
 from tests.security import keys
 from tests.workspace.conftest import make_attempt, sh
@@ -181,11 +183,9 @@ async def test_a_nested_repository_with_an_odd_name_is_refused_in_words(workspac
 
 async def test_a_gitlink_never_becomes_part_of_a_commit(workspace, project, task, snapshot, clone, monkeypatch):
     """The walk refuses nested repositories first; this is what stands behind it."""
-    from agent_orchestrator.workspace import workspace as module
-
     sh(clone.path, "git", "init", "-q", "lib")
     sh(clone.path / "lib", "git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "x")
-    monkeypatch.setattr(module, "nested_repositories", lambda path: [])
+    monkeypatch.setattr(worktree, "_holds_repository", lambda dirs, files: False)
     with pytest.raises(TreeRefused, match="подмодул.*lib"):
         await commit(workspace, project, task, snapshot, clone)
 
@@ -254,7 +254,7 @@ async def test_a_large_change_needs_little_memory(workspace, project, task, snap
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     head = await commit(workspace, project, task, snapshot, clone)
     got = await workspace.rendered_diff(project, task, clone.base_commit, head, 100_000)
-    assert got.size > 30_000_000 and len(got.text) < 110_000 and got.largest[0][0] == "big.csv"
+    assert got.size > 30_000_000 and len(got.text) < 110_000 and max(got.sizes, key=got.sizes.get) == "big.csv"
     assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 150_000  # KB; the change is 92 MB
 
 
@@ -265,3 +265,108 @@ async def test_a_large_removed_text_leaves_room_for_what_was_added(workspace, pr
     second = await commit(workspace, project, task, snapshot, clone, 2, first)
     got = await workspace.rendered_diff(project, task, first, second, 10_000)
     assert "+os.system('evil')" in got.text and got.size < 10_000
+
+
+def special(path, kind):
+    path.unlink(missing_ok=True)
+    if kind == "fifo":
+        os.mkfifo(path)
+    else:
+        here = os.getcwd()
+        os.chdir(path.parent)  # the path of a socket may not be long
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(path.name)
+        finally:
+            os.chdir(here)
+
+
+@pytest.mark.parametrize("kind", ["fifo", "socket"])
+@pytest.mark.parametrize("name", [".gitignore", ".gitattributes", "sub/.gitattributes"])
+async def test_special_files_do_not_wedge_git(workspace, project, task, snapshot, clone, name, kind):
+    workspace.git_timeout_s = 5
+    (clone.path / "sub").mkdir()
+    (clone.path / "sub/a.txt").write_text("a\n")
+    special(clone.path / name, kind)
+    async with asyncio.timeout(20):
+        head = await commit(workspace, project, task, snapshot, clone)
+        assert await workspace.changed_files(project, task, head) == ["sub/a.txt"]
+        (clone.path / name).parent.mkdir(exist_ok=True)
+        special(clone.path / name, kind)
+        await workspace.reset_to(project, task, clone.base_commit)
+    assert os.listdir(clone.path / "sub") == [] if (clone.path / "sub").exists() else True
+
+
+async def test_a_project_file_turned_into_a_fifo_is_refused(workspace, project, task, snapshot, clone):
+    special(clone.path / "README.md", "fifo")
+    with pytest.raises(TreeRefused, match="README.md"):
+        await commit(workspace, project, task, snapshot, clone)
+
+
+async def test_a_check_that_leaves_a_fifo_does_not_wedge_the_step(workspace, project, task, snapshot, clone):
+    from agent_orchestrator.checks import run_checks
+    from agent_orchestrator.models import Check
+
+    workspace.git_timeout_s = 5
+    (clone.path / "a").write_text("a")
+    task.head_commit = await commit(workspace, project, task, snapshot, clone)
+    check = Check(project_id=1, position=0, name="c", command="mkfifo .gitattributes")
+    async with asyncio.timeout(20):
+        assert (await run_checks(workspace, project, task, [check], None, task.head_commit)).outcome == "ok"
+
+
+async def test_a_git_that_hangs_is_stopped(workspace, project, task, clone):
+    workspace.git_timeout_s = 0.5
+    os.mkfifo(clone.path / "f")
+    async with asyncio.timeout(10):
+        with pytest.raises(git.GitError, match="git hash-object f.*0.5 с"):
+            await workspace._clone_git(clone.path, "hash-object", "f")
+        with pytest.raises(git.GitError, match="0.5 с"):
+            await workspace._feed(clone.path, worktree_reader(), "hash-object", "f")
+        with pytest.raises(git.GitError, match="0.2 с"):
+            await git.run(["sleep", "30"], timeout_s=0.2)
+
+
+def worktree_reader():
+    from agent_orchestrator.diffs import DiffRenderer
+
+    return DiffRenderer(None)
+
+
+async def test_a_lock_left_by_a_killed_git_does_not_wedge_the_task(workspace, project, task, clone):
+    (clone.path / ".git/index.lock").touch()
+    await workspace.reset_to(project, task, clone.base_commit)
+
+
+async def test_no_access_is_told_in_words(monkeypatch):
+    for said in ("fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+                 "remote: Repository not found."):
+        with pytest.raises(git.GitError, match="проверьте remote_url") as e:
+            await git.run(["/bin/sh", "-c", 'echo "$1" >&2; exit 128', "sh", said])
+        assert not e.value.offline
+
+
+async def test_the_noise_of_a_killed_sandbox_is_left_out(workspace, project, task, clone):
+    from agent_orchestrator.checks import run_checks
+    from agent_orchestrator.models import Check
+
+    said = []
+
+    async def log(stream, text):
+        said.append(text)
+
+    check = Check(project_id=1, position=0, name="c", command="echo; echo a; sleep 30", timeout_s=1)
+    result = await run_checks(workspace, project, task, [check], log, clone.base_commit)
+    assert result.outcome == "fail" and said[:2] == ["", "a"] and "sigprocmask" not in "".join(said) + (result.findings[0].detail or "")
+
+
+async def test_a_file_that_could_not_be_read_may_hold_a_token(workspace, project, task, clone, monkeypatch):
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "README.md")
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "no-such-file")
+
+    async def slow(*args):
+        raise git.GitError("too slow")
+
+    monkeypatch.setattr(workspace, "_feed", slow)
+    assert await workspace.holds_own_token(project, task, clone.base_commit, "README.md")
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "no-such-file")

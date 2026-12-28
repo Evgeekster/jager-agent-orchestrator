@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from functools import partial
 
 from agent_orchestrator.api.protocol import ATTEMPT_CHANGED, LOG, TASK_CHANGED, ApiError
@@ -28,6 +29,7 @@ from agent_orchestrator.models import (
     decide,
     first_step,
     retry_blocked,
+    utcnow,
 )
 
 from agent_orchestrator.security.redact import Redactor
@@ -38,7 +40,8 @@ from .recorder import EventRecorder
 
 log = logging.getLogger(__name__)
 
-AGENTLESS_TIMEOUT_S = 1800
+AGENTLESS_TIMEOUT_S = 2700  # more than all checks together may take (checks.runner.BUDGET_S) and the git around them
+RECOVER_TIMEOUT_S = 60.0  # for each task: every step puts its clone in order anyway
 # The runner enforces the agent's own timeout and reports it (with the cost so far); the engine's
 # step timeout is only a backstop, so it must fire later.
 AGENT_TIMEOUT_MARGIN_S = 60.0
@@ -59,11 +62,24 @@ def role_for(step: Step) -> Role | None:
     return ROLE_FOR_STEP[step]
 
 
+def short_error(error: str) -> str:
+    error = " ".join(error.split())
+    return error[:REASON_ERROR_MAX] + ("…" if len(error) > REASON_ERROR_MAX else "")
+
+
 def _tell_why(transition: Transition, result: StepResult) -> None:
     if transition.new_state == TaskState.BLOCKED and result.outcome != Outcome.fail and result.error:
-        error = " ".join(result.error.split())
-        cut = error[:REASON_ERROR_MAX] + ("…" if len(error) > REASON_ERROR_MAX else "")
-        transition.blocked_reason = f"{transition.blocked_reason}: {cut}"
+        transition.blocked_reason = f"{transition.blocked_reason}: {short_error(result.error)}"
+
+
+@dataclass
+class _Waiting:
+    """For a network."""
+
+    not_before: float  # by the monotonic clock
+    tries: int
+    until: datetime
+    reason: str
 
 
 @dataclass
@@ -98,12 +114,20 @@ class Engine:
         self.redactor = redactor or Redactor([])
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
-        self._waiting: dict[int, tuple[float, int]] = {}  # task id -> (not before, tries without a network)
+        self._waiting: dict[int, _Waiting] = {}  # by task id
+        self.recover_timeout_s = RECOVER_TIMEOUT_S
 
     @property
     def running(self) -> tuple[int, int] | None:
         """(task id, attempt id) of the step being executed."""
         return (self._running.task_id, self._running.attempt_id) if self._running else None
+
+    def with_waiting(self, task: Task) -> Task:
+        """The task as clients see it."""
+        waiting = self._waiting.get(task.id)  # type: ignore[arg-type]
+        if waiting is None or waiting.not_before <= time.monotonic() or self.running and self.running[0] == task.id:
+            return task
+        return task.model_copy(update={"waiting_reason": waiting.reason, "waiting_until": waiting.until})
 
     # ---- loop ----
 
@@ -111,7 +135,7 @@ class Engine:
         while not stop_event.is_set():
             try:
                 now = time.monotonic()
-                task = self.db.next_runnable_task([i for i, (until, _) in self._waiting.items() if until > now])
+                task = self.db.next_runnable_task([i for i, w in self._waiting.items() if w.not_before > now])
                 if task is not None:
                     await self.run_one_step(task)
                     continue
@@ -212,6 +236,8 @@ class Engine:
         timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
         running = _Running(task.id, attempt.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
         self._running = running
+        if task.id in self._waiting:
+            self._publish_task(task)
         try:
             try:
                 result = await running.work
@@ -228,9 +254,13 @@ class Engine:
                 return task
             cancelled = await recorder.close()
             if result.offline and result.block_reason is None:
-                tries = self._waiting.get(task.id, (0.0, 0))[1]
+                tries = waiting.tries if (waiting := self._waiting.get(task.id)) else 0
                 delay = OFFLINE_DELAYS_S[min(tries, len(OFFLINE_DELAYS_S) - 1)]
-                self._waiting[task.id] = (time.monotonic() + delay, tries + 1)
+                reason = short_error(self.redactor.redact(result.error or "нет сети"))
+                self._waiting[task.id] = _Waiting(
+                    time.monotonic() + delay, tries + 1, utcnow() + timedelta(seconds=delay), reason)
+                if not tries:
+                    self.db.enqueue(task.id, "waiting", f"Задача #{task.id} ждёт сеть, попытки повторяются сами: {reason}")
                 result.error = f"{result.error}. Попытка не считается, следующая через {delay} с"
                 await on_line(LogStream.system, result.error)
             else:
@@ -242,6 +272,8 @@ class Engine:
         finally:
             self._running = None
             running.done.set()
+            if task.id in self._waiting:  # only now does it wait
+                self._publish_task(task)
 
     async def _execute(self, step: Step, ctx: StepContext, timeout: float) -> StepResult:
         executor = self.executors.get(step)
@@ -346,21 +378,28 @@ class Engine:
     async def recover(self) -> None:
         """At startup: attempts left `running` by a dead process become interrupted; the step re-runs."""
         for attempt in self.db.running_attempts():
-            if attempt.agent_snapshot is not None:
-                self.db.append_event(attempt.id, service_note("служба остановилась внезапно, последние действия могли не записаться"))
-            self.db.interrupt_attempt(attempt.id)
-            self._publish_attempt(self.db.get_attempt(attempt.id))
-            task = self._get(attempt.task_id)
-            if self.on_recover is not None:
-                res = self.on_recover(task)
-                if inspect.isawaitable(res):
+            try:
+                await self._recover(attempt)
+            except Exception:  # one task must not keep the service from starting
+                log.exception("could not recover attempt %s of task %s", attempt.id, attempt.task_id)
+
+    async def _recover(self, attempt: Attempt) -> None:
+        if attempt.agent_snapshot is not None:
+            self.db.append_event(attempt.id, service_note("служба остановилась внезапно, последние действия могли не записаться"))
+        self.db.interrupt_attempt(attempt.id)
+        self._publish_attempt(self.db.get_attempt(attempt.id))
+        task = self._get(attempt.task_id)
+        self._publish_task(task)
+        if self.on_recover is not None:
+            res = self.on_recover(task)
+            if inspect.isawaitable(res):
+                async with asyncio.timeout(self.recover_timeout_s):
                     await res
-            self._publish_task(task)
 
     # ---- events ----
 
     def _publish_task(self, task: Task) -> None:
-        self.bus.publish(TASK_CHANGED, task)
+        self.bus.publish(TASK_CHANGED, self.with_waiting(task))
 
     def _publish_attempt(self, attempt: Attempt | None) -> None:
         if attempt is not None:

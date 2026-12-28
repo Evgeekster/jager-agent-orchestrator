@@ -27,7 +27,7 @@ class Config(BaseModel):
     log_retention_days: int = 30
     client_queue_max: int = 1000
     poll_interval_s: float = 1.0
-    review_max_bytes: int = 300_000  # a larger diff is not given to a reviewer: the task stops with a reason
+    review_max_bytes: int = 300_000  # a larger diff is not given to a reviewer: the task goes back to DEV once, then stops
     # TEST-ONLY: githost = "fake-file" records PRs as JSON in fake_githost_path instead of calling GitHub.
     # Never set it in production; the default is the real GitHub host.
     githost: Literal["github", "fake-file"] = "github"
@@ -46,7 +46,8 @@ class Config(BaseModel):
             raise ValueError(
                 "run_as больше не поддерживается: агенты работают в песочнице от вашего пользователя, "
                 "удалите эту строку из конфига. Удалите и старые db_path, socket_path, clone_root, mirror_root: "
-                "они указывают на системные каталоги, новые выбираются сами"
+                "они указывают на системные каталоги, новые выбираются сами. Старая база останется на прежнем месте: "
+                "чтобы сохранить проекты и историю, скопируйте её до первого запуска, как описано в deploy/README.md"
             )
         return data
 

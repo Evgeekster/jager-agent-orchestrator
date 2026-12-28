@@ -110,12 +110,13 @@ async def test_minor_security_findings_are_only_counted_in_the_pr(svc, git_remot
     assert {f.status for f in svc.db.list_findings(task.id)} == {FindingStatus.reported}
 
 
-async def test_without_a_security_agent_the_task_stops_with_a_reason(svc, git_remote, fake_claude_env, githost):
+async def test_a_security_agent_switched_off_midway_stops_the_task_with_a_reason(svc, git_remote, fake_claude_env, githost):
     fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none,findings_none")
     project = await setup_project(svc, git_remote)
+    task = await step_until(svc, (await add(svc, project)).id, states=(TaskState.SECURITY,))
     agent = svc.db.active_agent(project.id, Role.security)
     await svc.save_agent(agent.model_copy(update={"active": False}))
-    task = await step_until(svc, (await add(svc, project)).id)
+    task = await step_until(svc, task.id)
     assert task.state == TaskState.BLOCKED and task.blocked_step == Step.SECURITY and task.crashes == 0
     assert "нет активного агента роли security" in task.blocked_reason and githost.calls == []
     assert len([a for a in svc.db.list_attempts(task.id) if a.step == Step.SECURITY]) == 1

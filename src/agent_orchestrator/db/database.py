@@ -51,7 +51,7 @@ _ATTEMPT_COLUMNS = ", ".join(Attempt.model_fields)
 
 _TASK_JSON = {"acceptance_criteria"}
 _TASK_BOOL = {"paused"}
-_TASK_UPDATABLE = set(Task.model_fields) - {"id"}
+_TASK_UPDATABLE = set(Task.model_fields) - {"id", "waiting_reason", "waiting_until"}
 
 
 def _now() -> str:

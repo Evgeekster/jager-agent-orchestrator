@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,10 +45,15 @@ def render_agents(agents: list[dict]) -> str:
     )
 
 
+def _waiting(t: dict) -> str:
+    until = t.get("waiting_until")
+    return f" (no network, next try {datetime.fromisoformat(until).astimezone():%H:%M:%S})" if until else ""
+
+
 def render_tasks(tasks: list[dict]) -> str:
     return table(
         ["ID", "PROJECT", "STATE", "RETURNS", "COST", "TITLE"],
-        [[t["id"], t["project_id"], t["state"] + (" (paused)" if t["paused"] else ""), t["returns"],
+        [[t["id"], t["project_id"], t["state"] + (" (paused)" if t["paused"] else "") + _waiting(t), t["returns"],
           f"${t['cost_usd']:.2f}", t["title"]] for t in tasks],
     )
 
@@ -63,6 +69,8 @@ def render_task_detail(d: dict) -> str:
         f"State: {t['state']}{' (paused)' if t['paused'] else ''}   Returns: {t['returns']}   "
         f"Crashes: {t['crashes']}   Cost: ${t['cost_usd']:.2f}",
     ]
+    if t.get("waiting_until"):
+        out.append(f"Waiting{_waiting(t)}: {one_line(t.get('waiting_reason') or '')}")
     for key, label in (("branch", "Branch"), ("head_commit", "Head"), ("pr_url", "PR"),
                        ("blocked_reason", "Blocked")):
         if t.get(key):

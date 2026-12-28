@@ -24,7 +24,7 @@ _AROUND = " \t\r\f\v\"'`,;+-\\"
 _BARE = re.compile(r"[A-Za-z0-9+/=]+")
 _RUN = re.compile(r"[A-Za-z0-9/][A-Za-z0-9+/=]{39,}")
 _ARMOR = re.compile(r"(?:Proc-Type|DEK-Info|Version|Comment): ")
-_BOUNDARY = ("diff --git ", "@@ ")  # a key does not go on in the next hunk
+_HUNK = re.compile(r"@@ [^@\n]{1,100} @@ ?")
 KEY_IDLE = 5  # lines without key material that end a key whose END is missing
 _ESCAPE = re.compile(r"\\u00([0-7][0-9a-fA-F])|\\(/)")
 M = TypeVar("M", bound=BaseModel)
@@ -46,14 +46,23 @@ def _derived(value: str) -> set[str]:
 class _KeyMask:
     """Masks private keys line by line, and only what looks like key material: everything else in and after a key
     stays, and so do line breaks and the signs of a diff. An agent chooses where BEGIN and END stand, so what is
-    between them must never disappear as a whole."""
+    between them must never disappear as a whole. A key that a hunk of a diff leaves open may go on in the next one of
+    the same file, after any amount of other text: from there on only whole lines of key material are masked."""
 
     def __init__(self) -> None:
         self._inside, self._idle, self._after_material = False, 0, False
+        self._resumed = False  # in a later hunk than the one with BEGIN
 
     def line(self, text: str, end_follows: bool) -> str:
-        if text.startswith(_BOUNDARY):
+        if text.startswith("diff --git "):
             self._inside = False
+        elif self._inside and text.startswith("@@ "):
+            self._resumed, self._after_material = True, False
+            if m := _HUNK.match(text):  # git repeats a line of the file there
+                return m[0] + self._rest(text[m.end():], False)
+        return self._rest(text, end_follows)
+
+    def _rest(self, text: str, end_follows: bool) -> str:
         marks = list(_MARK.finditer(text)) if "PRIVATE KEY" in text else []
         if not marks and not self._inside:
             return text
@@ -63,7 +72,7 @@ class _KeyMask:
             begins = m[1] == "BEGIN"
             out.append(self._material(before, not begins) if self._inside else before)
             out.append(MASK if begins or self._inside else m[0])
-            self._inside, self._idle, self._after_material = begins, KEY_IDLE, True
+            self._inside, self._idle, self._after_material, self._resumed = begins, KEY_IDLE, True, False
             done = m.end()
         rest = text[done:]
         out.append(self._material(rest, end_follows) if self._inside else rest)
@@ -83,21 +92,24 @@ class _KeyMask:
         parts = core.split()
         if parts and all(map(_BARE.fullmatch, parts)) and self._is_key(parts, last):
             masked = text[:start] + text[start:].replace(core, MASK, 1)
+        elif self._resumed:
+            masked = text
         else:
             masked = _RUN.sub(lambda m: MASK if mixed(m[0]) else m[0], text)
         self._after_material = masked != text
         if self._after_material:
             self._idle = KEY_IDLE
-        elif not _ARMOR.match(core):
+        elif not self._resumed and not _ARMOR.match(core):
             self._idle -= 1
             self._inside = self._idle > 0
         return masked
 
     def _is_key(self, parts: list[str], last: bool) -> bool:
-        if any(len(p) >= 40 or len(p) >= 16 and mixed(p) for p in parts):
+        if any(len(p) >= 40 and not self._resumed or len(p) >= 16 and mixed(p) for p in parts):
             return True
         tail = parts[0]  # what is left for the last line
-        return self._after_material and len(parts) == 1 and len(tail) % 4 == 0 and (last or "=" in tail or mixed(tail))
+        return self._after_material and len(parts) == 1 and len(tail) % 4 == 0 and (
+            last and not self._resumed or "=" in tail or mixed(tail))
 
 
 class Redactor:

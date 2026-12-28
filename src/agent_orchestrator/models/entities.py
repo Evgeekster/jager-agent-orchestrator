@@ -198,6 +198,9 @@ class Task(BaseModel):
     blocked_reason: str | None = None
     blocked_step: Step | None = None
     tainted: bool = False  # a secret is in the branch history; retry restarts from base
+    # Not stored: the service fills them in while the task waits for a network, None otherwise.
+    waiting_reason: str | None = None
+    waiting_until: UtcDatetime | None = None  # the next attempt
     created_at: UtcDatetime = Field(default_factory=utcnow)
     updated_at: UtcDatetime = Field(default_factory=utcnow)
 

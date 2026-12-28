@@ -297,12 +297,12 @@ class Service:
             raise _not_stored("агент", e) from None
 
     async def list_tasks(self, project_id: int | None = None, state: TaskState | None = None) -> list[Task]:
-        return self.db.list_tasks(project_id, state)
+        return [self.engine.with_waiting(t) for t in self.db.list_tasks(project_id, state)]
 
     async def get_task(self, task_id: int) -> TaskDetail:
         task = self._task(task_id)
         errors, omitted = self.db.bounded_errors(task_id, open_only=True)
-        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors,
+        return TaskDetail(task=self.engine.with_waiting(task), attempts=self.db.list_attempts(task_id), open_findings=errors,
                           open_findings_omitted=omitted)
 
     async def add_task(
