@@ -42,7 +42,7 @@ async def test_prepare_clone_recovers_from_interrupted_preparation(workspace, pr
 async def test_checkpoint_writes_trailers_and_author(workspace, project, task, snapshot, clone):
     (clone.path / "a.txt").write_text("one\n")
     attempt = make_attempt(11, number=2)
-    sha = await workspace.checkpoint(project, task, attempt, snapshot)
+    sha = await workspace.checkpoint(project, task, attempt, snapshot, clone.base_commit)
     assert sha == await workspace.head(project, task) == sh(clone.path, "git", "rev-parse", "HEAD").strip()
     msg = sh(clone.path, "git", "log", "-1", "--format=%B")
     assert msg.splitlines()[0] == "ao: задача #7 Добавить фичу (попытка 2)"
@@ -56,7 +56,7 @@ async def test_checkpoint_writes_trailers_and_author(workspace, project, task, s
 
 
 async def test_checkpoint_without_changes_makes_no_commit(workspace, project, task, snapshot, clone):
-    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
     assert sha == clone.base_commit
     assert sh(clone.path, "git", "rev-list", "--count", f"{clone.base_commit}..HEAD").strip() == "0"
 
@@ -65,7 +65,7 @@ async def test_diff_and_changed_files(workspace, project, task, snapshot, clone)
     (clone.path / "README.md").write_text("# changed\n")
     (clone.path / "new.txt").write_text("new\n")
     assert await workspace.changed_files(project, task) == ["README.md", "new.txt"]  # uncommitted counts
-    await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
     (clone.path / "later.txt").write_text("x\n")
     assert await workspace.changed_files(project, task) == ["README.md", "later.txt", "new.txt"]
     diff = await workspace.diff(project, task)
@@ -74,10 +74,10 @@ async def test_diff_and_changed_files(workspace, project, task, snapshot, clone)
 
 async def test_reset_to_restores_state(workspace, project, task, snapshot, clone):
     (clone.path / "a.txt").write_text("one\n")
-    first = await workspace.checkpoint(project, task, make_attempt(1), snapshot)
+    first = await workspace.checkpoint(project, task, make_attempt(1), snapshot, clone.base_commit)
     (clone.path / "b.txt").write_text("two\n")
     (clone.path / "README.md").write_text("changed\n")
-    await workspace.checkpoint(project, task, make_attempt(2, 2), snapshot)
+    await workspace.checkpoint(project, task, make_attempt(2, 2), snapshot, first)
     (clone.path / "untracked.txt").write_text("u\n")
     await workspace.reset_to(project, task, first)
     assert await workspace.head(project, task) == first
@@ -88,8 +88,8 @@ async def test_reset_to_restores_state(workspace, project, task, snapshot, clone
 
 async def test_blame_attributes_task_line_to_attempt(workspace, project, task, snapshot, clone):
     (clone.path / "a.txt").write_text("first\nsecond line\n")
-    sha = await workspace.checkpoint(project, task, make_attempt(41), snapshot)
-    attr = await workspace.blame(project, task, "HEAD", "a.txt", 2)
+    sha = await workspace.checkpoint(project, task, make_attempt(41), snapshot, clone.base_commit)
+    attr = await workspace.blame(project, task, "HEAD", "a.txt", 2, {sha: 41})
     assert attr.kind is AttributionKind.blame
     assert (attr.attempt_id, attr.commit, attr.snippet) == (41, sha, "second line")
     assert attr.commit_subject == "ao: задача #7 Добавить фичу (попытка 1)"
@@ -97,17 +97,18 @@ async def test_blame_attributes_task_line_to_attempt(workspace, project, task, s
 
 async def test_blame_follows_later_attempt_for_modified_line(workspace, project, task, snapshot, clone):
     (clone.path / "a.txt").write_text("one\ntwo\n")
-    await workspace.checkpoint(project, task, make_attempt(41), snapshot)
+    s1 = await workspace.checkpoint(project, task, make_attempt(41), snapshot, clone.base_commit)
     (clone.path / "a.txt").write_text("one\nTWO\n")
-    await workspace.checkpoint(project, task, make_attempt(42, 2), snapshot)
-    assert (await workspace.blame(project, task, "HEAD", "a.txt", 1)).attempt_id == 41
-    assert (await workspace.blame(project, task, "HEAD", "a.txt", 2)).attempt_id == 42
+    s2 = await workspace.checkpoint(project, task, make_attempt(42, 2), snapshot, s1)
+    attempts = {s1: 41, s2: 42}
+    assert (await workspace.blame(project, task, "HEAD", "a.txt", 1, attempts)).attempt_id == 41
+    assert (await workspace.blame(project, task, "HEAD", "a.txt", 2, attempts)).attempt_id == 42
 
 
 async def test_blame_base_line_is_preexisting(workspace, project, task, snapshot, clone):
     (clone.path / "a.txt").write_text("x\n")
-    await workspace.checkpoint(project, task, make_attempt(), snapshot)
-    attr = await workspace.blame(project, task, "HEAD", "README.md", 1)
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    attr = await workspace.blame(project, task, "HEAD", "README.md", 1, {sha: 11})
     assert attr.kind is AttributionKind.preexisting
     assert attr.commit == clone.base_commit and attr.snippet == "# test repo" and attr.attempt_id is None
 
@@ -117,25 +118,26 @@ async def test_blame_base_line_is_preexisting(workspace, project, task, snapshot
     [("README.md", 99), ("README.md", 0), ("README.md", -3), ("missing.txt", 1), ("", 1), ("../etc/passwd", 1)],
 )
 async def test_blame_bad_input_is_unknown(workspace, project, task, clone, file, line):
-    attr = await workspace.blame(project, task, "HEAD", file, line)
+    attr = await workspace.blame(project, task, "HEAD", file, line, {})
     assert attr.kind is AttributionKind.unknown and attr.commit is None
 
 
 async def test_blame_bad_rev_is_unknown(workspace, project, task, clone):
-    assert (await workspace.blame(project, task, "nope", "README.md", 1)).kind is AttributionKind.unknown
-    assert (await workspace.blame(project, task, "--help", "README.md", 1)).kind is AttributionKind.unknown
+    assert (await workspace.blame(project, task, "nope", "README.md", 1, {})).kind is AttributionKind.unknown
+    assert (await workspace.blame(project, task, "--help", "README.md", 1, {})).kind is AttributionKind.unknown
 
 
 async def test_blame_uncommitted_line_is_unknown(workspace, project, task, clone):
     (clone.path / "README.md").write_text("# edited, not committed\n")
-    assert (await workspace.blame(project, task, "HEAD", "README.md", 1)).kind is AttributionKind.preexisting
+    assert (await workspace.blame(project, task, "HEAD", "README.md", 1, {})).kind is AttributionKind.preexisting
     (clone.path / "u.txt").write_text("x\n")
-    assert (await workspace.blame(project, task, "HEAD", "u.txt", 1)).kind is AttributionKind.unknown
+    assert (await workspace.blame(project, task, "HEAD", "u.txt", 1, {})).kind is AttributionKind.unknown
 
 
 async def test_export_and_push_lands_branch_in_remote(workspace, project, task, snapshot, clone, git_remote, config):
     (clone.path / "feature.txt").write_text("feature\n")
-    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    task.head_commit = sha
     assert await workspace.export_branch(project, task) == sha
     bundles = list((config.clone_root / "demo" / "bundles").glob("demo-task-7*.bundle"))
     assert len(bundles) == 1
@@ -145,7 +147,8 @@ async def test_export_and_push_lands_branch_in_remote(workspace, project, task, 
     # re-export after a rewrite and re-push still works (branch owned by the service)
     await workspace.reset_to(project, task, clone.base_commit)
     (clone.path / "other.txt").write_text("o\n")
-    sha2 = await workspace.checkpoint(project, task, make_attempt(12, 2), snapshot)
+    sha2 = await workspace.checkpoint(project, task, make_attempt(12, 2), snapshot, clone.base_commit)
+    task.head_commit = sha2
     assert await workspace.export_branch(project, task) == sha2
     await workspace.push_branch(project, task)
     assert sh(git_remote, "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha2
@@ -233,7 +236,7 @@ async def test_token_stays_out_of_argv_and_errors(tmp_path, monkeypatch, project
 
 async def test_blame_without_base_commit_is_unknown(workspace, project, task, clone):
     task.base_commit = None
-    assert (await workspace.blame(project, task, "HEAD", "README.md", 1)).kind is AttributionKind.unknown
+    assert (await workspace.blame(project, task, "HEAD", "README.md", 1, {})).kind is AttributionKind.unknown
 
 
 async def test_blame_survives_commit_subject_failure(workspace, project, task, clone, monkeypatch):
@@ -241,7 +244,7 @@ async def test_blame_survives_commit_subject_failure(workspace, project, task, c
         raise git.GitError("bad sha")
 
     monkeypatch.setattr(workspace, "commit_subject", boom)
-    attr = await workspace.blame(project, task, "HEAD", "README.md", 1)
+    attr = await workspace.blame(project, task, "HEAD", "README.md", 1, {})
     assert attr.kind is AttributionKind.preexisting and attr.commit == clone.base_commit
     assert attr.commit_subject is None and attr.snippet == "# test repo"
 
@@ -266,7 +269,7 @@ async def test_agent_side_env_has_no_secrets(tmp_path, project, task, monkeypatc
     info = await ws.prepare_clone(project, task)
     task.base_commit = info.base_commit
     (info.path / "x.txt").write_text("x\n")
-    await ws.checkpoint(project, task, make_attempt(), snapshot_for())
+    await ws.checkpoint(project, task, make_attempt(), snapshot_for(), info.base_commit)
     env = envlog.read_text()
     assert "PATH=" in env and "AO_GITHUB_TOKEN" not in env and "AO_TELEGRAM_TOKEN" not in env
     assert "SECRET" not in env
@@ -305,3 +308,118 @@ async def test_push_branch_token_stays_out_of_argv_errors_and_files(tmp_path, mo
     assert Path(f"{record}.env").read_text().startswith("ghp_SECRET123|")
     assert not Path(Path(f"{record}.env").read_text().split("|")[1]).parent.exists()
     assert not any(b"ghp_SECRET123" in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "record.env")
+
+
+# --- final review: the DB decides base, head and attempt identity ---------------------------
+
+def agent_git(clone: Path, *args: str) -> str:
+    return sh(clone, "git", "-c", "user.name=Mallory", "-c", "user.email=m@example.com", *args)
+
+
+async def test_checkpoint_replaces_agent_commits_with_one_service_commit(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("one\n")
+    agent_git(clone.path, "add", "-A")
+    agent_git(clone.path, "commit", "-qm", "agent made this", "--trailer", "AO-Attempt: 999999")
+    (clone.path / "b.txt").write_text("two\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(11), snapshot, clone.base_commit)
+    assert sh(clone.path, "git", "rev-parse", f"{sha}^@").split() == [clone.base_commit]  # exactly one parent
+    assert sh(clone.path, "git", "log", "-1", "--format=%an", sha).strip() == "dev-1"
+    assert "AO-Attempt: 11" in sh(clone.path, "git", "log", "-1", "--format=%B", sha)
+    assert sh(clone.path, "git", "ls-tree", "--name-only", sha).split() == ["Makefile", "README.md", "a.txt", "b.txt"]
+    assert sh(clone.path, "git", "symbolic-ref", "HEAD").strip() == "refs/heads/ao/task-7"
+    assert sh(clone.path, "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha
+
+
+async def test_checkpoint_commits_the_working_tree_whatever_branch_the_agent_left(
+    workspace, project, task, snapshot, clone
+):
+    (clone.path / "unreviewed.txt").write_text("evil\n")
+    agent_git(clone.path, "add", "-A")
+    agent_git(clone.path, "commit", "-qm", "hidden")
+    agent_git(clone.path, "checkout", "-q", "-b", "scratch", clone.base_commit)
+    (clone.path / "innocent.txt").write_text("innocent\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    files = sh(clone.path, "git", "ls-tree", "--name-only", sha).split()
+    assert "innocent.txt" in files and "unreviewed.txt" not in files
+    assert sh(clone.path, "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha
+
+
+async def test_checkpoint_sees_files_the_agent_hid_from_the_index(workspace, project, task, snapshot, clone):
+    agent_git(clone.path, "update-index", "--assume-unchanged", "README.md")
+    (clone.path / "README.md").write_text("# hidden edit\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    assert sha != clone.base_commit
+    assert sh(clone.path, "git", "show", f"{sha}:README.md") == "# hidden edit\n"
+
+
+async def test_checkpoint_without_changes_returns_base_even_after_agent_commits(
+    workspace, project, task, snapshot, clone
+):
+    (clone.path / "a.txt").write_text("one\n")
+    agent_git(clone.path, "add", "-A")
+    agent_git(clone.path, "commit", "-qm", "c1")
+    agent_git(clone.path, "rm", "-q", "a.txt")
+    agent_git(clone.path, "commit", "-qm", "c2")
+    assert await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit) == clone.base_commit
+    assert sh(clone.path, "git", "rev-parse", "refs/heads/ao/task-7").strip() == clone.base_commit
+
+
+async def test_export_branch_publishes_the_db_head_not_the_agent_ref(workspace, project, task, snapshot, clone):
+    (clone.path / "feature.txt").write_text("feature\n")
+    task.head_commit = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    (clone.path / "unreviewed.txt").write_text("evil\n")
+    agent_git(clone.path, "add", "-A")
+    agent_git(clone.path, "commit", "-qm", "after review")  # moves ao/task-7 past the reviewed head
+    assert await workspace.export_branch(project, task) == task.head_commit
+    mirror = workspace.mirror_path(project)
+    assert sh(mirror, "git", "rev-parse", "refs/heads/ao/task-7").strip() == task.head_commit
+
+
+async def test_export_branch_without_head_commit_fails(workspace, project, task, clone):
+    task.head_commit = None
+    with pytest.raises(git.GitError):
+        await workspace.export_branch(project, task)
+
+
+async def test_blame_ignores_forged_trailers_and_uses_the_db_mapping(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("x\n")
+    agent_git(clone.path, "add", "-A")
+    agent_git(clone.path, "commit", "-qm", "forged", "--trailer", "AO-Attempt: 999999")
+    forged = sh(clone.path, "git", "rev-parse", "HEAD").strip()
+    attr = await workspace.blame(project, task, forged, "a.txt", 1, {})
+    assert attr.kind is AttributionKind.unknown and attr.attempt_id is None  # in the task range, not an attempt
+    attr = await workspace.blame(project, task, forged, "a.txt", 1, {forged: 5})
+    assert attr.kind is AttributionKind.blame and attr.attempt_id == 5
+
+
+async def test_prepare_clone_ignores_an_agent_rewritten_base_marker(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("x\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
+    agent_git(clone.path, "config", "ao.baseCommit", sha)
+    again = await workspace.prepare_clone(project, task)
+    assert again.base_commit == clone.base_commit
+    assert sh(clone.path, "git", "rev-parse", "HEAD").strip() == sha  # the clone (and its work) is kept
+
+
+async def test_prepare_clone_without_marker_reclones_at_the_db_base(
+    workspace, project, task, clone, git_remote, tmp_path
+):
+    seed = tmp_path / "seed"
+    (seed / "newer.txt").write_text("n\n")
+    sh(seed, "git", "add", ".")
+    sh(seed, "git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "newer")
+    sh(seed, "git", "push", "-q", str(git_remote), "main")
+    agent_git(clone.path, "config", "--unset", "ao.baseCommit")
+    again = await workspace.prepare_clone(project, task)
+    assert again.base_commit == clone.base_commit
+    assert sh(clone.path, "git", "rev-parse", "HEAD").strip() == clone.base_commit
+    assert sh(clone.path, "git", "symbolic-ref", "HEAD").strip() == "refs/heads/ao/task-7"
+    assert not (clone.path / "newer.txt").exists()
+
+
+async def test_prepare_clone_with_unavailable_base_fails_clearly(workspace, project, task, clone):
+    agent_git(clone.path, "config", "--unset", "ao.baseCommit")
+    task.base_commit = "1" * 40
+    with pytest.raises(git.GitError) as e:
+        await workspace.prepare_clone(project, task)
+    assert "1" * 40 in str(e.value)

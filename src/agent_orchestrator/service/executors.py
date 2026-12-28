@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
 
 from agent_orchestrator.checks import run_checks
 from agent_orchestrator.db import Database
@@ -49,7 +48,7 @@ class _Base:
         """Make sure the clone exists and the task knows its branch and base commit."""
         info = await self.workspace.prepare_clone(ctx.project, ctx.task)
         updates: dict = {}
-        if ctx.task.base_commit != info.base_commit:
+        if ctx.task.base_commit is None:  # set once; afterwards the DB value is the only truth
             updates["base_commit"] = info.base_commit
         if ctx.task.branch != info.branch:
             updates["branch"] = info.branch
@@ -60,6 +59,14 @@ class _Base:
         target = task.head_commit or task.base_commit
         await self.workspace.reset_to(ctx.project, task, target)  # type: ignore[arg-type]
         return await self.workspace.head(ctx.project, task)
+
+    def _attempt_commits(self, task: Task) -> dict[str, int]:
+        """sha -> id of the DEV attempt that created it (a DEV round that changed nothing does not count)."""
+        return {
+            a.commit_sha: a.id  # type: ignore[misc]
+            for a in self.db.list_attempts(task.id)  # type: ignore[arg-type]
+            if a.step == Step.DEV and a.commit_sha and a.commit_sha != a.base_sha and a.id is not None
+        }
 
 
 class DevExecutor(_Base):
@@ -82,7 +89,7 @@ class DevExecutor(_Base):
         res = await self.runner.run(request, ctx.log)
         if (error := _run_error(res)) is not None:
             return _crash(error, res.cost_usd)
-        commit = await self.workspace.checkpoint(ctx.project, task, ctx.attempt, snapshot)
+        commit = await self.workspace.checkpoint(ctx.project, task, ctx.attempt, snapshot, base)
         self.db.set_attempt_commits(ctx.attempt.id, base, commit)  # type: ignore[arg-type]
         fixed = [f.id for f in ctx.findings if f.severity.blocking and f.id is not None]
         self.db.set_findings_status(fixed, FindingStatus.fixed)
@@ -98,29 +105,22 @@ class ChecksExecutor(_Base):
         self.db.set_attempt_commits(ctx.attempt.id, head, None)  # type: ignore[arg-type]
         result = await run_checks(self.workspace, ctx.project, task, ctx.checks, ctx.log)
         if result.findings:
-            dev_attempt = self._dev_attempt_for(task, head)
+            attempts = self._attempt_commits(task)
             subject = await self.workspace.commit_subject(ctx.project, task, head)
             for f in result.findings:
-                f.attribution = await self._attribute(ctx, task, f, head, subject, dev_attempt)
+                f.attribution = await self._attribute(ctx, task, f, head, subject, attempts)
         return result
 
-    def _dev_attempt_for(self, task: Task, sha: str) -> int | None:
-        """The DEV attempt that created commit `sha` (a DEV round that changed nothing does not count)."""
-        for a in self.db.list_attempts(task.id):  # type: ignore[arg-type]
-            if a.step == Step.DEV and a.commit_sha == sha and a.base_sha != sha:
-                return a.id
-        return None
-
     async def _attribute(
-        self, ctx: StepContext, task: Task, f: FindingIn, head: str, subject: str, dev_attempt: int | None
+        self, ctx: StepContext, task: Task, f: FindingIn, head: str, subject: str, attempts: dict[str, int]
     ) -> Attribution:
         if head == task.base_commit:  # no agent commit under check: nobody to blame
             return Attribution(kind=AttributionKind.unknown)
         fallback = Attribution(
-            kind=AttributionKind.checked_commit, commit=head, commit_subject=subject, attempt_id=dev_attempt
+            kind=AttributionKind.checked_commit, commit=head, commit_subject=subject, attempt_id=attempts.get(head)
         )
         if f.file and f.line:
-            blamed = await self.workspace.blame(ctx.project, task, head, f.file, f.line)
+            blamed = await self.workspace.blame(ctx.project, task, head, f.file, f.line, attempts)
             if blamed.kind == AttributionKind.blame:
                 return blamed
             if blamed.snippet:  # keep the line text even when the line predates the commit
@@ -154,16 +154,19 @@ class ReviewExecutor(_Base):
             findings = parse_findings(res)
         except ReviewParseError as e:
             return _crash(f"ревьюер вернул непонятный ответ: {e}", res.cost_usd)
+        attempts = self._attempt_commits(task)
         for f in findings:  # before any later DEV round changes the clone
-            f.attribution = await self._attribute(ctx, task, f, reviewed)
+            f.attribution = await self._attribute(ctx, task, f, reviewed, attempts)
         outcome = review_outcome(findings)
         summary = f"замечаний: {len(findings)}" if findings else "замечаний нет"
         return StepResult(outcome=outcome, summary=summary, findings=findings, cost_usd=res.cost_usd)
 
-    async def _attribute(self, ctx: StepContext, task: Task, f: FindingIn, reviewed: str) -> Attribution:
+    async def _attribute(
+        self, ctx: StepContext, task: Task, f: FindingIn, reviewed: str, attempts: dict[str, int]
+    ) -> Attribution:
         if not f.file or not f.line:
             return Attribution(kind=AttributionKind.unknown)
-        return await self.workspace.blame(ctx.project, task, reviewed, f.file, f.line)
+        return await self.workspace.blame(ctx.project, task, reviewed, f.file, f.line, attempts)
 
 
 def _as_in(f: Finding) -> FindingIn:
@@ -180,9 +183,8 @@ class PublishExecutor(_Base):
         if githost is None:
             return _crash(NO_GITHUB_TOKEN)
         task = ctx.task
-        if Path(self.workspace.clone_path(ctx.project, task)).exists():
-            head = await self.workspace.head(ctx.project, task)
-            self.db.set_attempt_commits(ctx.attempt.id, head, None)  # type: ignore[arg-type]
+        if task.head_commit:  # what is published is the reviewed head from the DB, not the clone's HEAD
+            self.db.set_attempt_commits(ctx.attempt.id, task.head_commit, None)  # type: ignore[arg-type]
         minor = [f for f in ctx.findings if not f.severity.blocking]
         result = await publish(self.workspace, githost, ctx.project, task, [_as_in(f) for f in minor])
         if result.outcome == Outcome.ok:

@@ -37,7 +37,10 @@ async def drive(engine, db, task_id, limit=50):
 
 
 async def test_happy_path_to_human(db, task, make_engine):
-    engine, ex, _ = make_engine({Step.PUBLISH: Scripted(StepResult(outcome=Outcome.ok, pr_url="http://pr/1", head_commit="abc"))})
+    engine, ex, _ = make_engine({
+        Step.DEV: Scripted(StepResult(outcome=Outcome.ok, head_commit="abc")),
+        Step.PUBLISH: Scripted(StepResult(outcome=Outcome.ok, pr_url="http://pr/1", head_commit="abc")),
+    })
     t = await engine.run_one_step(task)
     assert t.state == TaskState.DEV
     assert db.list_attempts(task.id) == []  # QUEUED -> first step is a pure state change
@@ -293,3 +296,20 @@ async def test_finish_step_failure_interrupts_attempt_and_does_not_accumulate(db
         assert _running(db, task.id) == []
     assert [a.status for a in db.list_attempts(task.id)] == [AttemptStatus.interrupted] * 3
     assert db.get_task(task.id).state == TaskState.DEV
+
+
+# ---- final review ----
+
+async def test_only_dev_moves_the_head_and_a_different_head_elsewhere_is_a_crash(db, task, make_engine):
+    engine, ex, _ = make_engine({
+        Step.DEV: Scripted(StepResult(outcome=Outcome.ok, head_commit="reviewed")),
+        Step.PUBLISH: Scripted(StepResult(outcome=Outcome.ok, pr_url="http://pr/1", head_commit="other")),
+    })
+    t = await engine.run_one_step(task)
+    while t.state != TaskState.PUBLISH:
+        t = await engine.run_one_step(t)
+    t = await engine.run_one_step(t)
+    att = db.list_attempts(task.id)[-1]
+    assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "other" in att.summary
+    assert t.state == TaskState.PUBLISH and t.head_commit == "reviewed" and t.pr_url is None
+

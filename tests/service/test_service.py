@@ -264,3 +264,71 @@ async def test_missing_socket_group_is_not_an_error(svc, cfg, monkeypatch):
     await wait_for(lambda: cfg.socket_path.exists())
     stop.set()
     await asyncio.wait_for(runner, 10)
+
+
+# ---- final review: the agent cannot choose what is reviewed, published or blamed ----
+
+def git_out(repo, *args):
+    import subprocess
+
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+async def test_commit_self_checkpoint_is_service_authored_and_blamed_on_the_real_attempt(
+    svc, git_remote, fake_claude_env
+):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="commit_self,findings_high")
+    project = await setup_project(svc, git_remote)
+    task = await add(svc, project)
+    task = await step_until(svc, task.id, states=(TaskState.REVIEW,))
+    dev = svc.db.list_attempts(task.id)[0]
+    clone = svc.workspace.clone_path(project, task)
+    assert task.head_commit == dev.commit_sha
+    assert git_out(clone, "rev-parse", f"{dev.commit_sha}^@").split() == [task.base_commit]
+    assert git_out(clone, "log", "-1", "--format=%an", dev.commit_sha) == "dev-1"
+    assert f"AO-Attempt: {dev.id}" in git_out(clone, "log", "-1", "--format=%B", dev.commit_sha)
+    await svc.engine.run_one_step(task)  # REVIEW finds a problem on the agent's line
+    (err,) = await svc.task_errors(task.id)
+    assert err.attribution == AttributionKind.blame and err.introduced_commit == dev.commit_sha
+    assert err.introduced_attempt_id == dev.id
+
+
+async def test_switch_branch_publishes_exactly_the_reviewed_working_tree(svc, git_remote, fake_claude_env, githost):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="switch_branch,findings_none")
+    project = await setup_project(svc, git_remote)
+    task = await step_until(svc, (await add(svc, project)).id)
+    assert task.state == TaskState.HUMAN
+    attempts = svc.db.list_attempts(task.id)
+    review = next(a for a in attempts if a.step == Step.REVIEW)
+    dev = attempts[0]
+    pushed = git_out(git_remote, "rev-parse", "refs/heads/ao/task-1")
+    assert pushed == review.base_sha == task.head_commit == dev.commit_sha
+    files = git_out(git_remote, "ls-tree", "--name-only", pushed).split()
+    assert "innocent.txt" in files and "fake_change.txt" not in files  # nothing unreviewed is pushed
+
+
+async def test_set_base_cannot_move_the_task_base_commit(svc, git_remote, fake_claude_env):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="set_base,findings_none")
+    project = await setup_project(svc, git_remote)
+    task = await add(svc, project)
+    task = await step_until(svc, task.id, states=(TaskState.CHECKS,))
+    base = task.base_commit
+    assert base == git_out(git_remote, "rev-parse", "main")
+    task = await step_until(svc, task.id, states=(TaskState.PUBLISH,))
+    assert svc.db.get_task(task.id).base_commit == base
+    assert "fake_change.txt" in await svc.workspace.diff(project, svc.db.get_task(task.id))
+    prompt = (git_remote.parent / "fake_claude_state" / "prompt.txt").read_text()
+    assert "fake_change.txt" in prompt  # the reviewer got a non-empty diff
+
+
+async def test_check_command_cannot_move_the_task_base_commit(svc, git_remote, fake_claude_env):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
+    project = await setup_project(svc, git_remote, checks=["git config ao.baseCommit $(git rev-parse HEAD)"])
+    task = await add(svc, project)
+    task = await step_until(svc, task.id, states=(TaskState.REVIEW,))
+    base = git_out(git_remote, "rev-parse", "main")
+    assert task.base_commit == base
+    await svc.engine.run_one_step(task)
+    assert svc.db.get_task(task.id).base_commit == base
+    prompt = (git_remote.parent / "fake_claude_state" / "prompt.txt").read_text()
+    assert "fake_change.txt" in prompt

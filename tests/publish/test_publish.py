@@ -13,7 +13,7 @@ from tests.workspace.conftest import make_attempt, sh
 @pytest.fixture
 async def ready(workspace, project, task, snapshot, clone):
     (clone.path / "feature.txt").write_text("feature\n")
-    await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    task.head_commit = await workspace.checkpoint(project, task, make_attempt(), snapshot, clone.base_commit)
     return clone
 
 

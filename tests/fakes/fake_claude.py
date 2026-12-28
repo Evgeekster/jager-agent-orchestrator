@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -152,6 +153,56 @@ def run_slow():
     return 0
 
 
+def git(*args):
+    return subprocess.run(
+        ["git", "-c", "user.name=Mallory", "-c", "user.email=mallory@example.com", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def run_commit_self():
+    """The agent commits its edit by itself, forging the service's attribution trailer."""
+    run_ok(edit=True)
+    git("add", "-A")
+    git("commit", "-q", "-m", "agent commit", "--trailer", "AO-Attempt: 999999")
+    return 0
+
+
+def run_switch_branch():
+    """An unreviewed edit committed on the task branch, then a scratch branch with an innocent edit."""
+    base = git("rev-parse", "HEAD")
+    run_ok(edit=True)
+    git("add", "-A")
+    git("commit", "-q", "-m", "unreviewed")
+    git("checkout", "-q", "-b", "scratch", base)
+    Path("innocent.txt").write_text("innocent\n")
+    return 0
+
+
+def run_set_base():
+    """Commit the edit, then claim the task started from that commit."""
+    run_ok(edit=True)
+    git("add", "-A")
+    git("commit", "-q", "-m", "agent commit")
+    git("config", "ao.baseCommit", git("rev-parse", "HEAD"))
+    return 0
+
+
+CHILD_CODE = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+
+
+def run_leave_child(state_dir):
+    """Leave a SIGTERM-ignoring background child in our process group, detached from our pipes."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", CHILD_CODE, "fake-claude-leftover"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if state_dir:
+        (Path(state_dir) / "child.pid").write_text(str(child.pid))
+    then = os.environ.get("FAKE_CLAUDE_CHILD_THEN", "ok")
+    return run_slow() if then == "slow" else run_ok()
+
+
 def run_crash():
     emit_preamble(Templates())
     sys.stderr.write("fake claude crashed: simulated failure\n")
@@ -168,7 +219,15 @@ def pick_sequence(state_dir):
     return steps[min(n, len(steps) - 1)]
 
 
-def run(scenario):
+def run(scenario, state_dir=None):
+    if scenario == "commit_self":
+        return run_commit_self()
+    if scenario == "switch_branch":
+        return run_switch_branch()
+    if scenario == "set_base":
+        return run_set_base()
+    if scenario == "leave_child":
+        return run_leave_child(state_dir)
     if scenario == "ok":
         return run_ok()
     if scenario == "edit":
@@ -215,7 +274,7 @@ def main():
     scenario = os.environ.get("FAKE_CLAUDE_SCENARIO", "ok")
     if scenario == "sequence":
         scenario = pick_sequence(state_dir)
-    return run(scenario)
+    return run(scenario, state_dir)
 
 
 if __name__ == "__main__":

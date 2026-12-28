@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -89,13 +90,20 @@ class Workspace:
 
     # --- clone -------------------------------------------------------------------------
     async def prepare_clone(self, project: Project, task: Task) -> CloneInfo:
+        """The task's clone, created if needed. Once the task has a base commit the DB value is the only
+        truth: the clone's `ao.baseCommit` key (agent-writable) is just a "clone complete" marker, and a
+        missing marker re-clones at the DB base, never at a newer one."""
         path, branch = self.clone_path(project, task), branch_name(task)
-        existing = await self._agent_git(path, "config", "--get", BASE_COMMIT_KEY, check=False)
-        if existing.code == 0 and existing.out.strip():
-            return CloneInfo(path=path, branch=branch, base_commit=existing.out.strip())
+        base = task.base_commit
+        if base:
+            marker = await self._agent_git(path, "config", "--get", BASE_COMMIT_KEY, check=False)
+            if marker.code == 0 and marker.out.strip():
+                return CloneInfo(path=path, branch=branch, base_commit=base)
         await self._agent(RM_BIN, "-rf", "--", str(path))  # leftovers of an interrupted preparation
 
         mirror = await self.sync_mirror(project)
+        if base and (await self._service_git(mirror, "cat-file", "-e", f"{base}^{{commit}}", check=False)).code != 0:
+            raise git.GitError(f"базовый коммит {base} задачи {task.id} недоступен в зеркале")
         bundle = self._base_bundle(project, task)
         bundle.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(bundle.parent, 0o755)
@@ -105,23 +113,41 @@ class Workspace:
         await self._agent(MKDIR_BIN, "-p", "--", str(path.parent))
         await self._agent(
             self.config.git_bin, "-c", "core.hooksPath=/dev/null", "clone", "-q", "--no-tags",
-            "--branch", project.base_branch, str(bundle), str(path),
+            "--branch", project.base_branch, "--", str(bundle), str(path),
         )
         await self._agent_git(path, "config", "core.hooksPath", "/dev/null")
-        base = (await self._agent_git(path, "rev-parse", "HEAD")).out.strip()
+        if not base:
+            base = (await self._agent_git(path, "rev-parse", "HEAD")).out.strip()
+        elif (await self._agent_git(path, "cat-file", "-e", f"{base}^{{commit}}", check=False)).code != 0:
+            raise git.GitError(f"базовый коммит {base} задачи {task.id} не входит в ветку {project.base_branch}")
         await self._agent_git(path, "remote", "remove", "origin")  # the agent has no remote to talk to
-        await self._agent_git(path, "checkout", "-q", "-b", branch)
+        await self._agent_git(path, "checkout", "-q", "-b", branch, base)
         await self._agent_git(path, "config", BASE_COMMIT_KEY, base)  # last: marks the clone as complete
         return CloneInfo(path=path, branch=branch, base_commit=base)
 
     async def head(self, project: Project, task: Task) -> str:
         return (await self._agent_git(self.clone_path(project, task), "rev-parse", "HEAD")).out.strip()
 
-    async def checkpoint(self, project: Project, task: Task, attempt: Attempt, snapshot: AgentSnapshot) -> str:
+    async def _on_task_branch(self, clone: Path, task: Task, sha: str) -> None:
+        """Point the task branch at `sha` and HEAD at the task branch, whatever the agent did to either."""
+        ref = f"refs/heads/{branch_name(task)}"
+        await self._agent_git(clone, "update-ref", "--no-deref", ref, sha)
+        await self._agent_git(clone, "symbolic-ref", "HEAD", ref)
+
+    async def checkpoint(
+        self, project: Project, task: Task, attempt: Attempt, snapshot: AgentSnapshot, base: str
+    ) -> str:
+        """One service-authored commit on the task branch whose parent is `base` (the head the attempt
+        started from) and whose tree is exactly the working tree. Whatever the agent committed, branched
+        or staged itself does not count; returns `base` when the tree did not change."""
         clone = self.clone_path(project, task)
+        await self._on_task_branch(clone, task, base)
+        for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):  # never a second parent
+            await self._agent_git(clone, "update-ref", "-d", state, check=False)
+        await self._agent_git(clone, "read-tree", base)  # fresh index: no hidden assume-unchanged entries
         await self._agent_git(clone, "add", "-A")
-        if not (await self._agent_git(clone, "status", "--porcelain")).out.strip():
-            return await self.head(project, task)
+        if (await self._agent_git(clone, "diff", "--cached", "--quiet", base, check=False)).code == 0:
+            return base
         title = " ".join(task.title.split())
         email = re.sub(r"[^A-Za-z0-9._-]+", "-", snapshot.name) + "@agent-orchestrator.local"
         trailers = {
@@ -130,14 +156,19 @@ class Workspace:
         }
         await self._agent_git(
             clone, "-c", f"user.name={snapshot.name}", "-c", f"user.email={email}",
-            "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-verify",
             "-m", f"ao: задача #{task.id} {title} (попытка {attempt.number})",
             *[a for k, v in trailers.items() for a in ("--trailer", f"{k}: {v}")],
         )
-        return await self.head(project, task)
+        sha = (await self._agent_git(clone, "rev-parse", "HEAD")).out.strip()
+        parents = (await self._agent_git(clone, "rev-parse", f"{sha}^@")).out.split()
+        if parents != [base]:
+            raise git.GitError(f"коммит попытки {attempt.id} должен иметь единственного родителя {base}")
+        return sha
 
     async def reset_to(self, project: Project, task: Task, sha: str) -> None:
         clone = self.clone_path(project, task)
+        await self._on_task_branch(clone, task, sha)
         await self._agent_git(clone, "reset", "-q", "--hard", sha)
         await self._agent_git(clone, "clean", "-q", "-fdx")
 
@@ -162,7 +193,11 @@ class Workspace:
     async def commit_subject(self, project: Project, task: Task, sha: str) -> str:
         return (await self._agent_git(self.clone_path(project, task), "log", "-1", "--format=%s", sha)).out.strip()
 
-    async def blame(self, project: Project, task: Task, rev: str, file: str, line: int) -> Attribution:
+    async def blame(
+        self, project: Project, task: Task, rev: str, file: str, line: int, attempts: Mapping[str, int]
+    ) -> Attribution:
+        """Who introduced `file:line` at `rev`. `attempts` maps this task's attempt commits (from the DB)
+        to attempt ids; commit trailers are informational only and never decide attribution."""
         unknown = Attribution(kind=AttributionKind.unknown)
         if not task.base_commit or line < 1 or not file or rev.startswith("-"):
             return unknown
@@ -178,33 +213,36 @@ class Workspace:
             subject = await self.commit_subject(project, task, sha)
         except git.GitError:
             subject = None
+        if sha in attempts:
+            return Attribution(
+                kind=AttributionKind.blame, commit=sha, commit_subject=subject, attempt_id=attempts[sha],
+                snippet=snippet,
+            )
         ancestor = await self._agent_git(clone, "merge-base", "--is-ancestor", sha, task.base_commit, check=False)
         if ancestor.code == 0:
             return Attribution(kind=AttributionKind.preexisting, commit=sha, commit_subject=subject, snippet=snippet)
-        if ancestor.code != 1:
-            return unknown
-        trailer = (await self._agent_git(
-            clone, "log", "-1", "--format=%(trailers:key=AO-Attempt,valueonly)", sha, check=False,
-        )).out.strip()
-        attempt_id = int(trailer) if trailer.isdigit() else None
-        return Attribution(
-            kind=AttributionKind.blame, commit=sha, commit_subject=subject, attempt_id=attempt_id, snippet=snippet,
-        )
+        return unknown
 
     # --- crossing the boundary ---------------------------------------------------------
     async def export_branch(self, project: Project, task: Task) -> str:
-        """Bundle the task branch in the clone (as agent), fetch it into the mirror, return its sha."""
+        """Bundle the task's DB head (as agent), fetch it into the mirror, check the mirror got exactly it."""
+        if not task.head_commit:
+            raise git.GitError(f"у задачи {task.id} нет проверенного коммита для публикации")
         clone, branch = self.clone_path(project, task), branch_name(task)
+        ref = f"refs/heads/{branch}"
         bundle = self._task_bundle(project, task)
+        await self._agent_git(clone, "update-ref", "--no-deref", ref, task.head_commit)
         await self._agent(MKDIR_BIN, "-p", "--", str(bundle.parent))
         await self._agent(CHMOD_BIN, "755", "--", str(bundle.parent))
-        await self._agent_git(clone, "bundle", "create", "-q", str(bundle), f"refs/heads/{branch}")
+        await self._agent_git(clone, "bundle", "create", "-q", str(bundle), ref)
         await self._agent(CHMOD_BIN, "644", "--", str(bundle))
-        ref = f"refs/heads/{branch}"
         mirror = self.mirror_path(project)
         async with self._lock(project):
-            await self._service_git(mirror, "fetch", "-q", "--no-tags", str(bundle), f"+{ref}:{ref}")
-            return (await self._service_git(mirror, "rev-parse", ref)).out.strip()
+            await self._service_git(mirror, "fetch", "-q", "--no-tags", "--", str(bundle), f"+{ref}:{ref}")
+            got = (await self._service_git(mirror, "rev-parse", "--verify", f"{ref}^{{commit}}")).out.strip()
+        if got != task.head_commit:
+            raise git.GitError(f"в зеркало попал {got} вместо проверенного {task.head_commit}")
+        return got
 
     async def push_branch(self, project: Project, task: Task) -> None:
         ref = f"refs/heads/{branch_name(task)}"

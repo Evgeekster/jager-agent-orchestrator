@@ -119,7 +119,9 @@ async def test_every_run_as_program_is_in_the_sudoers_list(config, git_remote, f
     snap = AgentSnapshot(name="dev-1", role=Role.dev, cli="claude", model="m", prompt="p",
                          allowed_tools=[], disallowed_tools=[], timeout_s=1)
     (info.path / "f.txt").write_text("x\n")
-    await ws.checkpoint(project, task, Attempt(id=1, task_id=7, step=Step.DEV, number=1), snap)
+    task.head_commit = await ws.checkpoint(
+        project, task, Attempt(id=1, task_id=7, step=Step.DEV, number=1), snap, info.base_commit
+    )
     await ws.export_branch(project, task)
     await run_checks(ws, project, task, [Check(project_id=1, position=0, name="slow", command="sleep 300", timeout_s=1)])
     await ClaudeCodeRunner(cfg, kill_grace_s=0.3).run(

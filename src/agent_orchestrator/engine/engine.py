@@ -203,11 +203,16 @@ class Engine:
 
     def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
         step = Step(task.state.value)
+        if result.head_commit and step != Step.DEV and result.head_commit != task.head_commit:
+            result = StepResult(
+                outcome=Outcome.crash, cost_usd=result.cost_usd,
+                error=f"шаг {step.value} вернул коммит {result.head_commit} вместо {task.head_commit}",
+            )
         transition = decide(
             task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings
         )
         updates = {}
-        if result.head_commit:
+        if result.head_commit and step == Step.DEV:  # only DEV moves the head
             updates["head_commit"] = result.head_commit
         if result.pr_url:
             updates["pr_url"] = result.pr_url
