@@ -109,3 +109,33 @@ async def test_timeout_is_a_failure_and_kills_own_group(workspace, project, task
     else:
         os.kill(pid, 9)  # clean up our own sleep before failing
         pytest.fail("grandchild survived the timeout")
+
+
+async def test_checks_and_timeout_kill_use_run_as_prefix(workspace, project, task, clone, config, tmp_path):
+    log = tmp_path / "wrap.log"
+    wrapper = tmp_path / "wrap.sh"
+    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$1" = kill ] && exit 0\nexec "$@"\n')
+    wrapper.chmod(0o755)
+    config.run_as = [str(wrapper)]
+    pidfile = tmp_path / "pid"
+    res = await run_checks(
+        workspace, project, task,
+        [chk("ok", "echo hi"), chk("slow", f"sleep 300 & echo $! > {pidfile}; wait", timeout_s=1)],
+    )
+    pid = int(pidfile.read_text())
+    lines = log.read_text().splitlines()
+    assert "/bin/sh -c echo hi" in lines
+    assert any(ln.startswith("/bin/sh -c sleep 300") for ln in lines)
+    kills = [ln.split() for ln in lines if ln.startswith("kill ")]
+    assert len(kills) == 1 and kills[0][:3] == ["kill", "-KILL", "--"] and kills[0][3].startswith("-")
+    assert res.outcome is Outcome.fail and "таймаут" in res.findings[0].scenario
+    # the wrapper stub does not kill; our own killpg afterwards (own session only) must have
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("grandchild survived")

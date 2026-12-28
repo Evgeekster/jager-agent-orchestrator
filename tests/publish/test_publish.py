@@ -119,3 +119,29 @@ async def test_github_errors_never_contain_token():
     with pytest.raises(GitHostError) as e2:
         await host_with(boom).find_open_pr("o/r", "b")
     assert "ghp_SECRET123" not in str(e2.value) and "ConnectError" in str(e2.value)
+
+
+@pytest.mark.parametrize("body", [{"unexpected": 1}, [{"number": 1}], "not a list"])
+async def test_github_malformed_2xx_is_host_error(body):
+    h = host_with(lambda r: httpx.Response(200, json=body))
+    with pytest.raises(GitHostError):
+        await h.find_open_pr("o/r", "b")
+    with pytest.raises(GitHostError):
+        await h.create_pr("o/r", "b", "main", "T", "B")
+
+
+async def test_github_non_json_2xx_is_host_error():
+    with pytest.raises(GitHostError):
+        await host_with(lambda r: httpx.Response(200, text="<html>")).find_open_pr("o/r", "b")
+
+
+async def test_github_empty_token_does_not_mangle_messages():
+    with pytest.raises(GitHostError) as e:
+        await host_with(lambda r: httpx.Response(500, json={"message": "oops"}), token="").find_open_pr("o/r", "b")
+    assert str(e.value).endswith("oops")
+
+
+async def test_publish_malformed_host_response_is_crash(workspace, project, task, ready):
+    host = host_with(lambda r: httpx.Response(200, json={"bad": 1}))
+    res = await publish(workspace, host, project, task, [])
+    assert res.outcome is Outcome.crash and res.error

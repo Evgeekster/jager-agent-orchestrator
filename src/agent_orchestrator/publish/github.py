@@ -33,20 +33,29 @@ class GitHubHost:
                 message = str(resp.json().get("message", ""))
             except (ValueError, AttributeError):
                 message = resp.text[:200]
-            message = message.replace(self._token, "***")
+            if self._token:
+                message = message.replace(self._token, "***")
             raise GitHostError(f"GitHub {method} {path} returned {resp.status_code}: {message}")
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError:
+            raise GitHostError(f"GitHub {method} {path} returned a non-JSON body") from None
 
     @staticmethod
-    def _pr(data: dict) -> PullRequest:
-        return PullRequest(
-            number=data["number"], url=data["html_url"], branch=data["head"]["ref"], state=data["state"]
-        )
+    def _pr(data: object) -> PullRequest:
+        try:
+            return PullRequest(
+                number=data["number"], url=data["html_url"], branch=data["head"]["ref"], state=data["state"]
+            )
+        except (KeyError, TypeError, ValueError):  # ValidationError is a ValueError
+            raise GitHostError("GitHub returned an unexpected pull request shape") from None
 
     async def find_open_pr(self, repo: str, branch: str) -> PullRequest | None:
         owner = repo.split("/", 1)[0]
         data = await self._request("GET", f"/repos/{repo}/pulls", params={"head": f"{owner}:{branch}", "state": "open"})
-        prs = [self._pr(d) for d in data if d["head"]["ref"] == branch]
+        if not isinstance(data, list):
+            raise GitHostError("GitHub returned an unexpected pull request list")
+        prs = [pr for pr in map(self._pr, data) if pr.branch == branch]
         return prs[0] if prs else None
 
     async def create_pr(self, repo: str, branch: str, base: str, title: str, body: str) -> PullRequest:

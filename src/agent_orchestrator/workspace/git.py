@@ -63,13 +63,14 @@ async def run(
     argv: Sequence[str],
     *,
     env: dict[str, str] | None = None,
+    full_env: dict[str, str] | None = None,
     secrets: Sequence[str] = (),
     check: bool = True,
 ) -> GitResult:
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
-            env={**os.environ, **env} if env else None,
+            env=full_env if full_env is not None else ({**os.environ, **env} if env else None),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

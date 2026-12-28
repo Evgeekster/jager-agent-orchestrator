@@ -19,6 +19,8 @@ from agent_orchestrator.models import (
     Task,
 )
 
+from agent_orchestrator.runner.claude import build_env
+
 from . import git
 
 BASE_COMMIT_KEY = "ao.baseCommit"
@@ -63,7 +65,8 @@ class Workspace:
         return await git.run([self.config.git_bin, "-C", str(repo), *args], env=env, secrets=secrets, check=check)
 
     async def _agent(self, *argv: str, check: bool = True) -> git.GitResult:
-        return await git.run([*self.config.run_as, *argv], check=check)
+        # sanitized env: service secrets must not reach agent-controlled git config/hooks
+        return await git.run([*self.config.run_as, *argv], full_env=build_env({}), check=check)
 
     async def _agent_git(self, clone: Path, *args: str, check: bool = True) -> git.GitResult:
         return await self._agent(self.config.git_bin, "-C", str(clone), *args, check=check)
@@ -161,7 +164,7 @@ class Workspace:
 
     async def blame(self, project: Project, task: Task, rev: str, file: str, line: int) -> Attribution:
         unknown = Attribution(kind=AttributionKind.unknown)
-        if line < 1 or not file or rev.startswith("-"):
+        if not task.base_commit or line < 1 or not file or rev.startswith("-"):
             return unknown
         clone = self.clone_path(project, task)
         res = await self._agent_git(clone, "blame", "--porcelain", "-L", f"{line},{line}", rev, "--", file, check=False)
@@ -171,8 +174,11 @@ class Workspace:
             return unknown
         sha = header[0]
         snippet = next((ln[1:] for ln in lines[1:] if ln.startswith("\t")), None)
-        subject = await self.commit_subject(project, task, sha)
-        ancestor = await self._agent_git(clone, "merge-base", "--is-ancestor", sha, self._base(task), check=False)
+        try:
+            subject = await self.commit_subject(project, task, sha)
+        except git.GitError:
+            subject = None
+        ancestor = await self._agent_git(clone, "merge-base", "--is-ancestor", sha, task.base_commit, check=False)
         if ancestor.code == 0:
             return Attribution(kind=AttributionKind.preexisting, commit=sha, commit_subject=subject, snippet=snippet)
         if ancestor.code != 1:
