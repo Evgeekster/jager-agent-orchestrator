@@ -32,6 +32,9 @@ from .executors import StepContext, StepExecutor
 log = logging.getLogger(__name__)
 
 AGENTLESS_TIMEOUT_S = 1800
+# The runner enforces the agent's own timeout and reports it (with the cost so far); the engine's
+# step timeout is only a backstop, so it must fire later.
+AGENT_TIMEOUT_MARGIN_S = 60.0
 ROLE_FOR_STEP: dict[Step, Role | None] = {
     Step.DEV: Role.dev,
     Step.REVIEW: Role.reviewer,
@@ -63,6 +66,7 @@ class Engine:
         *,
         poll_interval: float = 1.0,
         agentless_timeout_s: float = AGENTLESS_TIMEOUT_S,
+        agent_timeout_margin_s: float = AGENT_TIMEOUT_MARGIN_S,
         on_recover: Callable[[Task], Awaitable[None] | None] | None = None,
     ) -> None:
         self.db = db
@@ -70,6 +74,7 @@ class Engine:
         self.bus = bus
         self.poll_interval = poll_interval
         self.agentless_timeout_s = agentless_timeout_s
+        self.agent_timeout_margin_s = agent_timeout_margin_s
         self.on_recover = on_recover
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
@@ -167,7 +172,7 @@ class Engine:
             findings=self.db.list_findings(task.id, FindingStatus.open),
             log=on_line,
         )
-        timeout = float(agent.timeout_s) if agent else self.agentless_timeout_s
+        timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
         running = _Running(task.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
         self._running = running
         try:

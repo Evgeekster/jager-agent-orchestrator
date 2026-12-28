@@ -9,6 +9,7 @@ from agent_orchestrator.models import (
     Finding,
     FindingIn,
     Outcome,
+    Role,
     Severity,
     Step,
     StepResult,
@@ -101,7 +102,7 @@ async def test_timeout_is_crash(db, task, make_engine):
 async def test_agent_timeout_uses_agent_setting(db, project, task, make_engine):
     agent = db.active_agent(project.id, __import__("agent_orchestrator.models", fromlist=["Role"]).Role.dev)
     db.save_agent(agent.model_copy(update={"timeout_s": 0}))
-    engine, _, _ = make_engine({Step.DEV: Blocking()})
+    engine, _, _ = make_engine({Step.DEV: Blocking()}, agent_timeout_margin_s=0)
     t = await engine.run_one_step(task)
     t = await engine.run_one_step(t)
     assert t.crashes == 1 and "таймаут" in db.list_attempts(task.id)[0].summary
@@ -313,3 +314,18 @@ async def test_only_dev_moves_the_head_and_a_different_head_elsewhere_is_a_crash
     assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "other" in att.summary
     assert t.state == TaskState.PUBLISH and t.head_commit == "reviewed" and t.pr_url is None
 
+
+
+async def test_engine_step_timeout_leaves_the_runner_a_margin(db, project, task, make_engine):
+    agent = db.active_agent(project.id, Role.dev)
+    db.save_agent(agent.model_copy(update={"timeout_s": 1}))
+
+    class Slow:
+        async def execute(self, ctx):
+            await asyncio.sleep(1.3)  # past the agent timeout: the runner, not the engine, reports it
+            return StepResult(outcome=Outcome.ok)
+
+    engine, _, _ = make_engine({Step.DEV: Slow()})
+    t = await engine.run_one_step(task)
+    await engine.run_one_step(t)
+    assert db.list_attempts(task.id)[0].outcome == Outcome.ok
