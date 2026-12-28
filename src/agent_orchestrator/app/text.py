@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit
 
 from agent_orchestrator.models import (
     AttemptStatus, AttributionKind, ErrorReport, EventKind, FindingStatus, HistoryKind, Outcome, Role, Severity, Step,
     TaskState, utcnow,
 )
+from agent_orchestrator.textsafe import plain
 
 LINE_MAX = 2000  # longer lines are split on screen: laying one out would freeze the window
+MORE = "↳ "  # begins the rest of a split line
 
 STATE = {
     TaskState.QUEUED: "в очереди", TaskState.HUMAN: "PR ждёт вас", TaskState.BLOCKED: "заблокирована",
@@ -39,25 +40,45 @@ ROLE = {
 NOT_RECORDED = "Не записано"
 NO_CULPRIT = "виновник не установлен"
 
-# C0/C1 controls except tab and newline, line/paragraph separators, zero-width and bidi characters: they can hide or
-# reorder what the reader sees, so they are shown instead of obeyed.
-_HIDDEN = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]")
+NO_TITLE = "(без названия)"
+
 _COLOUR = re.compile("\x1b\\[[0-9;]*m")
-
-
-def _show(match: re.Match[str]) -> str:
-    code = ord(match.group())
-    return chr(0x2400 + code) if code < 0x20 else f"‹U+{code:04X}›"
+_GAP = re.compile("[ \t\n]+")
+FULL_MAX = 4000  # a tooltip
 
 
 def clean(text: str) -> str:
     """Multi-line text as it is safe to read: invisible characters become visible."""
-    return _HIDDEN.sub(_show, text.replace("\r\n", "\n"))
+    return plain(text.replace("\r\n", "\n"))
 
 
 def one_line(text: str, limit: int = 300) -> str:
-    text = " ".join(text[: limit * 4].split())
-    return clean(text if len(text) <= limit else text[: limit - 1] + "…")
+    """The text on one line; whatever did not fit is marked with an ellipsis."""
+    text = text.lstrip(" \t\r\n")
+    shown = _GAP.sub(" ", clean(text[: limit * 4])).rstrip(" ")
+    if len(shown) > limit or text[limit * 4:].strip(" \t\r\n"):
+        return shown[: limit - 1].rstrip(" ") + "…"
+    return shown
+
+
+def title(text: str, limit: int = 300) -> str:
+    """`one_line` for a heading, which must not be blank."""
+    return one_line(text, limit) or NO_TITLE
+
+
+def path(text: str, limit: int = 300) -> str:
+    """A file name exactly as it is, spaces included. A long one loses its middle: the end matters most."""
+    shown = clean(text).replace("\n", "<U+000A>").replace("\t", "<U+0009>")
+    if len(shown) <= limit:
+        return shown
+    half = (limit - 1) // 2
+    return shown[:half] + "…" + shown[-half:]
+
+
+def full(text: str) -> str:
+    """For tooltips: the text a row had to shorten."""
+    shown = clean(text[:FULL_MAX])
+    return shown + "\n… показано начало" if len(text) > FULL_MAX else shown
 
 
 def log_text(text: str) -> str:
@@ -70,30 +91,123 @@ def split_long(line: str) -> list[str]:
     if len(line) <= LINE_MAX:
         return [line]
     parts = [line[i:i + LINE_MAX] for i in range(0, len(line), LINE_MAX)]
-    return [parts[0], *("↳ " + x for x in parts[1:])]
+    return [parts[0], *(MORE + x for x in parts[1:])]
+
+
+# ---- diffs ----
+
+_RTL = re.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff]")
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)" "((?:[^"\\]|\\.)*)"')
+_ESCAPED = re.compile(rb"\\([0-7]{3}|.)")
+_LETTERS = dict(zip(b"abfnrtv", b"\a\b\f\n\r\t\v"))
+
+
+def has_rtl(line: str) -> bool:
+    """Letters written from right to left also move the signs around them, so code may read differently than it runs."""
+    return _RTL.search(line) is not None
+
+
+def _unquote(name: str) -> str:
+    """A path as git quotes it: C escapes and octal bytes."""
+    def byte(m: re.Match[bytes]) -> bytes:
+        return bytes([int(m[1], 8) & 0xFF if len(m[1]) == 3 else _LETTERS.get(m[1][0], m[1][0])])
+
+    return _ESCAPED.sub(byte, name.encode()).decode(errors="replace")
+
+
+class DiffReader:
+    """Tells, line by line, what each line of a `git diff` is.
+
+    Every line of a file's content begins with a sign inside a hunk, so a line that begins with `diff --git` is always
+    a real header and whatever begins with + or - after the first @@ is content, `+++x` included. The numbers in @@ are
+    not used: hiding a multi-line secret joins lines, and a count that is off would take the next header for content.
+    """
+
+    def __init__(self) -> None:
+        self._inside = False
+        self.file: str | None = None  # whose section starts with the line just read
+
+    def read(self, line: str) -> str:
+        """The sign of a content line (' ' for context), '@' for a hunk header, '' for the rest."""
+        self.file = None
+        first = line[:1]
+        if first == "@":
+            self._inside = True
+            return "@"
+        if self._inside and first in ("+", "-", " "):
+            return first
+        if line.startswith("diff --git "):
+            self._inside = False
+            self.file = self._name(line.removeprefix("diff --git "))
+        return ""
+
+    @staticmethod
+    def _name(both: str) -> str | None:
+        """Both names are the same, as renames are not detected; anything else is not guessed at."""
+        if (quoted := _QUOTED.fullmatch(both)) is not None:
+            old, new = _unquote(quoted[1]), _unquote(quoted[2])
+        else:
+            half = len(both) // 2
+            old, new = both[:half], both[half + 1:]
+        same = old.startswith("a/") and new.startswith("b/") and old[2:] == new[2:]
+        return new[2:] if same else None
+
+
+# ---- tool input ----
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a repeated key would hide the first value")
+    return found
+
+
+def _indented(value: object, limit: int) -> str:
+    """Pretty JSON, given up once it grows out of proportion: every level of nesting indents every line in it."""
+    out, size = [], 0
+    for piece in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(value):
+        out.append(piece)
+        size += len(piece)
+        if size > limit:
+            raise ValueError("too deep to be readable")
+    return "".join(out)
 
 
 def payload_text(payload: str) -> str:
-    """Tool input is a JSON object: show its fields with real line breaks."""
+    """Tool input is a JSON object: show its fields with real line breaks, or the payload as it is.
+
+    Lines of a value are indented, so that text inside a value cannot pass for another field.
+    """
+    limit = 4 * len(payload) + 1000
     try:
-        data = json.loads(payload)
-    except ValueError:
+        data = json.loads(payload, object_pairs_hook=_unique)
+        if not isinstance(data, dict) or not data:
+            return payload
+        out = []
+        for key, value in data.items():
+            name = key if key.isprintable() else json.dumps(key)
+            value = value if isinstance(value, str) else _indented(value, limit)
+            out.append(f"{name}:\n{indent(value)}" if "\n" in value else f"{name}: {value}")
+    except (ValueError, RecursionError):
         return payload
-    if not isinstance(data, dict) or not data:
-        return payload
-    out = []
-    for key, value in data.items():
-        value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
-        out.append(f"{key}:\n{value}" if "\n" in value else f"{key}: {value}")
     return "\n".join(out)
 
 
-def safe_pr_url(url: str | None) -> str | None:
-    """`url` if it is an https link to github.com itself, else None."""
-    if not url or not re.fullmatch(r"https://github\.com/[A-Za-z0-9._~%/#?=&+-]*", url):
-        return None  # an allowlist of characters: no userinfo, port, backslash, whitespace or control character
-    parts = urlsplit(url)
-    return url if parts.scheme == "https" and parts.netloc == "github.com" else None
+def indent(text: str) -> str:
+    return "\n".join("    " + line for line in text.split("\n"))
+
+
+_PR = re.compile(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/[0-9]+")
+
+
+def safe_pr_url(url: str | None, repo: str | None = None) -> str | None:
+    """`url` if it is exactly the address of a pull request on github.com, in `repo` when that is given."""
+    found = _PR.fullmatch(url or "")
+    if found is None or any(part.strip(".") == "" for part in found[1].split("/")):
+        return None
+    if repo is not None and found[1].lower() != repo.lower():
+        return None  # GitHub ignores the case of owner and name
+    return url
 
 
 # ---- time, money, places ----
@@ -132,7 +246,7 @@ def money(usd: float) -> str:
 def place(file: str | None, line: int | None) -> str:
     if not file:
         return ""
-    return one_line(f"{file}:{line}" if line is not None else file)
+    return path(file) + (f":{line}" if line is not None else "")
 
 
 def attempt_name(step: Step, number: int) -> str:

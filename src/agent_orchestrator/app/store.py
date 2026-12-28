@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from importlib import metadata
 from typing import Any
 
@@ -10,11 +11,12 @@ from PySide6.QtCore import QObject, Signal
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import (
-    Agent, Attempt, AttemptStatus, Project, Role, ServiceStatus, Task, TaskState,
+    Agent, Attempt, AttemptStatus, Project, Role, ServiceStatus, Step, Task, TaskState,
 )
 
 from .bridge import Bridge, Failure
 from .session import Link, LinkState
+from .steps import doubts
 
 
 def app_version() -> str:
@@ -44,9 +46,15 @@ class Store(QObject):
         self.bridge = bridge
         self.link = bridge.link
         self.projects: dict[int, Project] = {}
+        self.projects_loaded = False
+        self._unknown: set[int] = set()  # projects already looked for in vain: archived ones, as a rule
         self.agents: dict[int, list[Agent]] = {}
+        self.agents_error: dict[int, str] = {}
         self.tasks: dict[int, Task] = {}
-        self.running: Attempt | None = None  # while offline: the last one known, see `busy_with`
+        self.running: Attempt | None = None  # the last one known, see `current`
+        self.current = False  # `running` was confirmed since the last connection
+        self._doubts: dict[int, tuple[datetime, dict[Step, str]]] = {}  # of HUMAN tasks, as of `updated_at`
+        self._checking = False
         self.status: ServiceStatus | None = None
         self.status_error = ""
         self.loaded = False  # the task list was received at least once
@@ -61,8 +69,8 @@ class Store(QObject):
         return self.link.link == Link.online
 
     def busy_with(self, task_id: int | None) -> bool:
-        """The task's step is running right now. Offline nobody can tell, so this is False."""
-        return self.online and self.running is not None and self.running.task_id == task_id
+        """The task's step is running right now. False while nobody can tell."""
+        return self.current and self.running is not None and self.running.task_id == task_id
 
     @property
     def version_differs(self) -> bool:
@@ -78,8 +86,17 @@ class Store(QObject):
         agents = self.agents.get(project_id)
         return agents is not None and not any(a.active and a.role == Role.security for a in agents)
 
+    def is_archived(self, task: Task) -> bool:
+        return self.projects_loaded and task.project_id not in self.projects
+
     def needs_human(self) -> list[Task]:
-        return [t for t in self.tasks.values() if t.state in (TaskState.BLOCKED, TaskState.HUMAN)]
+        return [t for t in self.tasks.values()
+                if t.state in (TaskState.BLOCKED, TaskState.HUMAN) and not self.is_archived(t)]
+
+    def doubts(self, task: Task) -> dict[Step, str]:
+        """For a HUMAN task: steps not proven to have passed on its commit; empty while that is not known."""
+        at, found = self._doubts.get(task.id or 0, (None, {}))
+        return found if at == task.updated_at else {}
 
     # ---- loading ----
 
@@ -91,6 +108,7 @@ class Store(QObject):
     def reload_projects(self) -> None:
         def ok(projects: list[Project]) -> None:
             self.projects = {x.id: x for x in projects if x.id is not None and not x.archived}
+            self.projects_loaded = True
             self.projects_changed.emit()
             for project_id in self.projects:
                 self.reload_agents(project_id)
@@ -100,9 +118,14 @@ class Store(QObject):
     def reload_agents(self, project_id: int) -> None:
         def ok(agents: list[Agent]) -> None:
             self.agents[project_id] = agents
+            self.agents_error.pop(project_id, None)
             self.agents_changed.emit(project_id)
 
-        self.bridge.request(self, p.AGENT_LIST, {"project_id": project_id}, _list("agents", Agent), ok)
+        def failed(failure: Failure) -> None:
+            self.agents_error[project_id] = failure.text
+            self.agents_changed.emit(project_id)
+
+        self.bridge.request(self, p.AGENT_LIST, {"project_id": project_id}, _list("agents", Agent), ok, failed)
 
     def reload_tasks(self) -> None:
         def ok(tasks: list[Task]) -> None:
@@ -110,6 +133,7 @@ class Store(QObject):
             self.loaded, self.load_error = True, ""
             self.loaded_changed.emit()
             self.tasks_changed.emit()
+            self._look_into_finished()
 
         self.bridge.request(self, p.TASK_LIST, {}, _list("tasks", Task), ok, self._load_failed)
 
@@ -117,12 +141,43 @@ class Store(QObject):
         self.load_error = failure.text
         self.loaded_changed.emit()
 
+    def _look_into_finished(self) -> None:
+        """Read the attempts of tasks that wait for a merge: the list must not call unchecked work ready."""
+        want = {t.id: t.updated_at for t in self.tasks.values()
+                if t.id is not None and t.state == TaskState.HUMAN and not self.is_archived(t)
+                and self._doubts.get(t.id, (None,))[0] != t.updated_at}
+        if self._checking or not want or not self.online:
+            return
+        self._checking = True
+
+        async def work(session: Any) -> dict[int, tuple[datetime, dict[Step, str]]]:
+            found = {}
+            for task_id, at in want.items():
+                try:
+                    d = p.TaskDetail.model_validate(await session.call(p.TASK_GET, task_id=task_id))
+                except p.ApiError:
+                    continue  # asked again when the task changes or the list is read
+                found[task_id] = (at, doubts(d.task, d.attempts))
+            return found
+
+        def ok(found: dict[int, tuple[datetime, dict[Step, str]]]) -> None:
+            self._checking = False
+            self._doubts |= found
+            self.tasks_changed.emit()
+            if found:
+                self._look_into_finished()  # what has changed meanwhile
+
+        def failed(_: Failure) -> None:
+            self._checking = False
+
+        self.bridge.run(self, work, ok, failed)
+
     def reload_status(self) -> None:
         def ok(status: ServiceStatus) -> None:
             self.status, self.status_error = status, ""
             self.status_changed.emit()
             if status.running_task_id is None:
-                self._set_running(None)
+                self._set_running(None, True)
             else:
                 self.bridge.request(self, p.TASK_GET, {"task_id": status.running_task_id},
                                     p.TaskDetail.model_validate, lambda d: self._running_from(d.attempts))
@@ -134,19 +189,22 @@ class Store(QObject):
         self.bridge.request(self, p.SERVICE_STATUS, {}, ServiceStatus.model_validate, ok, failed)
 
     def _running_from(self, attempts: list[Attempt]) -> None:
-        self._set_running(next((a for a in attempts if a.status == AttemptStatus.running), None))
+        self._set_running(next((a for a in attempts if a.status == AttemptStatus.running), None), True)
 
-    def _set_running(self, attempt: Attempt | None) -> None:
-        if attempt != self.running:
-            self.running = attempt
+    def _set_running(self, attempt: Attempt | None, current: bool) -> None:
+        if (attempt, current) != (self.running, self.current):
+            self.running, self.current = attempt, current
             self.running_changed.emit()
 
     # ---- live updates ----
 
     def _on_link(self, state: LinkState) -> None:
         self.link = state
+        if not self.online:
+            self.current = False
         self.link_changed.emit()
         if self.online:
+            self._unknown.clear()
             self.reload()
 
     def put_task(self, task: Task) -> None:
@@ -159,20 +217,22 @@ class Store(QObject):
         self.tasks[task.id] = task
         self.tasks_changed.emit()
         self.task_changed.emit(task.id)
+        self._look_into_finished()
 
     def _on_event(self, event: p.Event) -> None:
         try:
             if event.event == p.TASK_CHANGED:
                 task = Task.model_validate(event.data)
-                if task.project_id not in self.projects:
+                if task.project_id not in self.projects and task.project_id not in self._unknown:
+                    self._unknown.add(task.project_id)
                     self.reload_projects()  # projects have no events of their own
                 self.put_task(task)
             elif event.event == p.ATTEMPT_CHANGED:
                 attempt = Attempt.model_validate(event.data)
                 if attempt.status == AttemptStatus.running:
-                    self._set_running(attempt)
+                    self._set_running(attempt, True)
                 elif self.running is not None and self.running.id == attempt.id:
-                    self._set_running(None)
+                    self._set_running(None, True)
                 self.attempt_changed.emit(attempt)
         except ValueError:
             return

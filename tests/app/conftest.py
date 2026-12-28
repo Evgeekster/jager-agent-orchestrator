@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.paths import Paths
 from tests.fakes.fake_service import FakeService
@@ -96,6 +97,21 @@ async def until(check, timeout=5.0):
     while not check():
         assert time.monotonic() < end, "condition not reached"
         await asyncio.sleep(0.01)
+
+
+def slow(ui, monkeypatch, name, delay=0.0, fail=None):
+    """Delay or break one method of the service; returns the list its calls are recorded in."""
+    real, calls = getattr(ui.host.fake, name), []
+
+    async def method(*args, **kw):
+        calls.append(args)
+        await asyncio.sleep(delay)
+        if fail:
+            raise p.ApiError(p.INTERNAL, fail)
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(ui.host.fake, name, method)
+    return calls
 
 
 # ---- the window ----

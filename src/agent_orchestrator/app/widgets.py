@@ -10,14 +10,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPersistentModelIndex, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QKeyEvent, QPainter, QPalette, QTextCursor
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics, QKeyEvent, QPainter, QPalette, QTextCursor, QWheelEvent
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListView, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget,
-    QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QFrame, QHBoxLayout, QLabel, QListView, QPlainTextEdit, QPushButton, QScrollArea,
+    QSizePolicy, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from . import theme
-from .text import clean, log_text, split_long
+from .text import LINE_MAX, MORE, DiffReader, clean, has_rtl, log_text, split_long
 
 GAP = 8
 Index = QModelIndex | QPersistentModelIndex
@@ -31,7 +32,10 @@ def set_tip(widget: QWidget, text: str) -> None:
 
 
 def tip(text: str) -> str:
-    return f"<qt>{html.escape(clean(text)).replace(chr(10), '<br>')}</qt>" if text else ""
+    if not text:
+        return ""
+    lines = html.escape(clean(text)).replace("\n", "<br>")
+    return f'<qt><span style="white-space: pre-wrap">{lines}</span></qt>'
 
 
 def caption(text: str) -> str:
@@ -114,10 +118,11 @@ class Elided(QWidget):
     def text(self) -> str:
         return self._text
 
-    def setText(self, text: str) -> None:
+    def setText(self, text: str, full: str = "") -> None:
+        """`full`: what the tooltip shows when `text` is already shortened."""
         self._text = text
         self.setAccessibleName(text)
-        set_tip(self, text)
+        set_tip(self, full or text)
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -186,6 +191,35 @@ class Rule(QFrame):
 
     def paintEvent(self, event: Any) -> None:
         QPainter(self).fillRect(self.rect(), theme.line(self.palette()))
+
+
+# ---- choices ----
+
+class Combo(QComboBox):
+    """The wheel scrolls the form; it changes a value only where the user has put the focus."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        edit = self.lineEdit()
+        if self.hasFocus() or (edit is not None and edit.hasFocus()):
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class Spin(QSpinBox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 # ---- messages ----
@@ -307,6 +341,7 @@ class Row:
     badge: str = ""  # a second chip, always in the security colour
     right: str = ""  # quiet text at the end of the second line
     header: bool = False
+    full: str = ""  # tooltip, when the title was shortened
     data: Any = field(default=None, compare=False)
 
     def spoken(self) -> str:
@@ -314,6 +349,9 @@ class Row:
 
 
 ROW = Qt.ItemDataRole.UserRole
+
+
+MANY_ROWS = 600
 
 
 class RowModel(QAbstractListModel):
@@ -333,7 +371,7 @@ class RowModel(QAbstractListModel):
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
             return row.spoken()
         if role == Qt.ItemDataRole.ToolTipRole and not row.header:
-            return tip("\n".join(x for x in (row.title, row.sub) if x))
+            return tip("\n".join(x for x in (row.full or row.title, row.sub) if x))
         return None
 
     def flags(self, index: Index) -> Qt.ItemFlag:
@@ -350,6 +388,11 @@ class RowModel(QAbstractListModel):
                 self.beginInsertRows(QModelIndex(), len(self.rows), len(rows) - 1)
                 self.rows += rows[len(self.rows):]
                 self.endInsertRows()
+            return
+        if len(rows) + len(self.rows) > MANY_ROWS:
+            self.beginResetModel()  # row by row would take a time that grows with the square of the length
+            self.rows = rows
+            self.endResetModel()
             return
         keep = {r.key for r in rows}
         for i in reversed(range(len(self.rows))):
@@ -474,14 +517,15 @@ class RowList(QListView):
 
     def set_rows(self, rows: Iterable[Row]) -> None:
         """Keeps the selected key; `picked` is not emitted unless the selected row went away."""
-        before = self.current()
+        before, bar = self.current(), self.verticalScrollBar()
+        place = bar.value()
         self._quiet = True
         self._model.set_rows(rows)
         self._quiet = False
         after = self.current()
         if before is not None and (after is None or after.key != before.key):
-            if any(r.key == before.key for r in self.rows()):
-                self.pick(before.key, silent=True)
+            if self.pick(before.key, silent=True):
+                bar.setValue(place)
             else:
                 self.unpick()
                 self.picked.emit(None)
@@ -517,18 +561,27 @@ class RowList(QListView):
 
 # ---- long text ----
 
+LOG_BLOCKS = 100_000
+_SIGNS = {"+": 1, "-": 2, "@": 3}  # how a diff line's sign is kept in its block's user state
+_FILLS = {code: sign for sign, code in _SIGNS.items()}
+_RTL = 8
+
+
 class TextView(QPlainTextEdit):
     """Read-only text of any size. Text is added in small portions between events, so the window stays responsive.
 
     `follow`: stay at the end while the reader is there; a reader who scrolled up is left alone.
+    `blocks`: how many lines to keep; the earliest ones are dropped and counted in `omitted`.
     """
 
     BUDGET_S = 0.008  # per portion
+    CHUNK_ROWS, CHUNK_CHARS = 200, 50_000
     filled = Signal()
     unread_changed = Signal(int)
+    omitted_changed = Signal(int)
 
     def __init__(self, name: str, *, mono: bool = True, wrap: bool = False, diff: bool = False, follow: bool = False,
-                 log: bool = False) -> None:
+                 log: bool = False, blocks: int = 0) -> None:
         super().__init__()
         self.setAccessibleName(name)
         self.setReadOnly(True)
@@ -545,11 +598,21 @@ class TextView(QPlainTextEdit):
             self.setFont(font)
             self.setTabStopDistance(4 * QFontMetrics(font).horizontalAdvance(" "))
         self.document().setDocumentMargin(8)
-        self._diff, self._follow = diff, follow
+        option = self.document().defaultTextOption()  # with the wrapping and tab stops set above
+        option.setTextDirection(Qt.LayoutDirection.LeftToRight)  # or the first letter of a line would turn it around
+        self.document().setDefaultTextOption(option)
+        self._follow = follow
         self._clean = log_text if log else clean
+        self._reader = DiffReader() if diff else None
+        self.sections: dict[str, int] = {}  # of a diff: path -> the block its section starts at
+        self.rtl_lines = 0  # of a diff
         self._waiting: deque[str] = deque()
+        self._ready: deque[tuple[str, int]] = deque()  # what is shown on one row, and its user state
         self._empty = True
         self._unread = 0
+        self._blocks = blocks
+        self.omitted = 0
+        self.setMaximumBlockCount(blocks)
         self._timer = QTimer(self)
         self._timer.setInterval(0)
         self._timer.timeout.connect(self._portion)
@@ -557,24 +620,36 @@ class TextView(QPlainTextEdit):
 
     def set_text(self, text: str) -> None:
         self.reset()
+        if self._reader is None:
+            text = text.replace("\r\n", "\n")  # in a diff a changed line end must be seen
         self.add_lines(text.split("\n"))
 
     def reset(self) -> None:
         self._waiting.clear()
+        self._ready.clear()
         self._timer.stop()
         self.clear()
         self._empty = True
+        self.sections, self.rtl_lines = {}, 0
+        if self._reader is not None:
+            self._reader = DiffReader()
+        self._omit(-self.omitted)
         self._set_unread(0)
 
     def add_lines(self, lines: Iterable[str]) -> None:
+        """`lines` hold no line breaks."""
         self._waiting.extend(lines)
+        if self._blocks and (extra := len(self._waiting) - self._blocks) > 0:
+            for _ in range(extra):
+                self._waiting.popleft()
+            self._omit(extra)
         if self._waiting and not self._timer.isActive():
             self._portion()
-            if self._waiting:
+            if self.busy():
                 self._timer.start()
 
     def busy(self) -> bool:
-        return bool(self._waiting)
+        return bool(self._waiting or self._ready)
 
     def at_end(self) -> bool:
         bar = self.verticalScrollBar()
@@ -584,29 +659,71 @@ class TextView(QPlainTextEdit):
         self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
         self._set_unread(0)
 
+    def _split(self, line: str, block: int) -> None:
+        """Queue the rows of one line; the first of them will be the block number `block`."""
+        if self._reader is None:
+            self._ready.extend((row, 0) for row in split_long(self._clean(line)))
+            return
+        sign = self._reader.read(line)
+        if self._reader.file is not None:
+            self.sections.setdefault(self._reader.file, block)
+        state = _SIGNS.get(sign, 0)
+        if has_rtl(line):
+            state |= _RTL
+            self.rtl_lines += 1
+        shown = self._clean(line)
+        self._ready.append((shown[:LINE_MAX], state))
+        for i in range(LINE_MAX, len(shown), LINE_MAX):
+            self._ready.append(((sign if sign != "@" else "") + MORE + shown[i:i + LINE_MAX], state))
+
     def _portion(self) -> None:
         end = time.perf_counter() + self.BUDGET_S
-        stay = self._follow and self.at_end()
+        stay, place = self._follow and self.at_end(), self.verticalScrollBar().value()
         cursor = QTextCursor(self.document())
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.beginEditBlock()
-        added = 0
-        while self._waiting and time.perf_counter() < end:
-            chunk: list[str] = []
-            while self._waiting and len(chunk) < 100:
-                chunk += split_long(self._clean(self._waiting.popleft()))
-                added += 1
-            text = "\n".join(chunk)
+        before = after = 0 if self._empty else self.blockCount()
+        lines = 0
+        while self.busy() and time.perf_counter() < end:
+            rows: list[str] = []
+            states: list[tuple[int, int]] = []
+            size = 0
+            while len(rows) < self.CHUNK_ROWS and size < self.CHUNK_CHARS:
+                if not self._ready:
+                    if not self._waiting:
+                        break
+                    self._split(self._waiting.popleft(), after + len(rows))
+                    lines += 1
+                row, state = self._ready.popleft()
+                if state:
+                    states.append((after + len(rows), state))
+                rows.append(row)
+                size += len(row)
+            text = "\n".join(rows)
             cursor.insertText(text if self._empty else "\n" + text)
             self._empty = False
+            after += len(rows)
+            for number, state in states:
+                self.document().findBlockByNumber(number).setUserState(state)
         cursor.endEditBlock()
+        dropped = after - self.blockCount() if after > before else 0
+        if dropped:
+            self._omit(dropped)
         if stay:
             self.to_end()
-        elif self._follow:
-            self._set_unread(self._unread + added)
-        if not self._waiting:
+        else:
+            if dropped:
+                self.verticalScrollBar().setValue(max(place - dropped, 0))
+            if self._follow:
+                self._set_unread(self._unread + lines)
+        if not self.busy():
             self._timer.stop()
             self.filled.emit()
+
+    def _omit(self, count: int) -> None:
+        if count:
+            self.omitted += count
+            self.omitted_changed.emit(self.omitted)
 
     def _scrolled(self) -> None:
         if self._unread and self.at_end():
@@ -624,19 +741,20 @@ class TextView(QPlainTextEdit):
             self.to_end()
 
     def paintEvent(self, event: Any) -> None:
-        if self._diff:  # only what is visible: a highlighter would walk the whole document
+        if self._reader is not None:  # only what is visible: a highlighter would walk the whole document
             painter = QPainter(self.viewport())
             block, offset = self.firstVisibleBlock(), self.contentOffset()
             while block.isValid():
                 box = self.blockBoundingGeometry(block).translated(offset)
                 if box.top() > self.viewport().height():
                     break
-                text = block.text()
-                fill: QColor | None = None
-                if not text.startswith(("+++", "---")):
-                    fill = theme.diff_fill(self.palette(), text[:1])
-                if fill is not None:
-                    painter.fillRect(QRect(0, int(box.top()), self.viewport().width(), int(box.height()) + 1), fill)
+                state = max(block.userState(), 0)
+                height = int(box.height()) + 1
+                if (sign := _FILLS.get(state & ~_RTL)) is not None:
+                    painter.fillRect(QRect(0, int(box.top()), self.viewport().width(), height),
+                                     theme.diff_fill(self.palette(), sign))
+                if state & _RTL:
+                    painter.fillRect(QRect(0, int(box.top()), 5, height), theme.tone(self.palette(), "warn")[0])
                 block = block.next()
             painter.end()
         super().paintEvent(event)
@@ -647,21 +765,113 @@ class LiveLog(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.view = TextView("Лог попытки", follow=True, log=True)
+        self.view = TextView("Лог попытки", follow=True, log=True, blocks=LOG_BLOCKS)
+        self.earlier = Notice("info", "↑")
         self.jump = QToolButton()
         self.jump.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.jump.clicked.connect(self.view.to_end)
         self.jump.hide()
         self.view.unread_changed.connect(self._on_unread)
+        self.view.omitted_changed.connect(self._on_omitted)
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
+        column.addWidget(self.earlier)
         column.addWidget(self.view, 1)
         column.addWidget(self.jump)
 
     def _on_unread(self, count: int) -> None:
         self.jump.setText(f"↓ Новые строки: {count}")
         self.jump.setVisible(count > 0)
+
+    def _on_omitted(self, count: int) -> None:
+        self.earlier.show_text(f"Показан конец лога. Более ранние строки опущены: {count}." if count else "")
+
+
+class Fitted(TextView):
+    """As high as its text, up to a limit; beyond it the text scrolls."""
+
+    HIGHEST = 340
+
+    def __init__(self, name: str, mono: bool) -> None:
+        super().__init__(name, wrap=True, mono=mono)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.filled.connect(self._fit)
+
+    def _fit(self) -> None:
+        height, block = 2 * self.document().documentMargin(), self.document().begin()
+        while block.isValid() and height < self.HIGHEST:
+            height += self.blockBoundingRect(block).height()
+            block = block.next()
+        height = min(int(height) + 2, self.HIGHEST)
+        if height != self.height() or height != self.minimumHeight():
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._fit()
+
+
+@dataclass(frozen=True)
+class Part:
+    title: str
+    text: str | None = None  # None: the title says it all
+    mono: bool = False
+
+
+class Sections(Stateful):
+    """Titled texts one below the other. The titles are not a part of any text, so no text can imitate them."""
+
+    MOST = 80
+
+    def __init__(self, empty: str) -> None:
+        self._box = QWidget()
+        self._column = QVBoxLayout(self._box)
+        self._column.setContentsMargins(10, 8, 10, 8)
+        self._column.setSpacing(4)
+        self._column.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidget(self._box)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        super().__init__(scroll)
+        self._nothing = empty
+        self._parts: list[Part] = []
+        self._widgets: list[QWidget] = []
+        self.show_message(empty)
+
+    def parts(self) -> list[Part]:
+        return self._parts
+
+    def set_parts(self, parts: list[Part]) -> None:
+        if parts == self._parts:
+            return
+        for w in self._widgets:
+            self._column.removeWidget(w)
+            w.hide()
+            w.deleteLater()
+        self._widgets, self._parts = [], []
+        for part in parts[: self.MOST]:
+            self.add(part)
+        if len(parts) > self.MOST:
+            self.add(Part(f"Ещё {len(parts) - self.MOST} не показаны"))
+        if not parts:
+            self.show_message(self._nothing)
+
+    def add(self, part: Part) -> None:
+        self._parts.append(part)
+        self._put(label(clean(part.title), bold=True, wrap=True))
+        if part.text is not None:
+            view = Fitted(part.title, part.mono)
+            self._put(view)
+            view.set_text(part.text)
+        self.show_view()
+
+    def _put(self, widget: QWidget) -> None:
+        self._widgets.append(widget)
+        self._column.insertWidget(self._column.count() - 1, widget)
 
 
 def panel(*items: QWidget | tuple[QWidget, int], margins: tuple[int, int, int, int] = (0, 0, 0, 0),

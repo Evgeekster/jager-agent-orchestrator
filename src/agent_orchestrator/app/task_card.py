@@ -7,24 +7,27 @@ from typing import Any
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
-from PySide6.QtWidgets import QComboBox, QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QMessageBox, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import (
-    STEP_ORDER, Attempt, CommitRecord, ErrorReport, FindingStatus, LogLine, LogStream, Project,
-    Step, Task, TaskState,
+    Attempt, CommitRecord, ErrorReport, FindingStatus, LogLine, LogStream, Step, Task, TaskState,
 )
 
 from . import text as t
 from . import theme
 from .bridge import Failure
-from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, omitted, severity_chip, tabs
+from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, severity_chip, tabs
+from .steps import doubts, doubts_text, pipeline
 from .store import Store
 from .widgets import (
-    GAP, Chip, Elided, LiveLog, Notice, Row, RowList, Stateful, TextView, caption, chip_size, label, paint_chip, panel,
+    GAP, Chip, Combo, Elided, LiveLog, Notice, Part, Row, RowList, Sections, Stateful, caption, chip_size, label, paint_chip,
+    panel,
 )
 
 REFRESH_MS = 150  # a step's end changes the task and the attempt at once: ask the service one time
+
+ACTION = {p.TASK_STOP: "остановить", p.TASK_RESUME: "продолжить", p.TASK_RETRY: "повторить"}
 
 Confirm = Callable[[QWidget, str, str, str, Callable[[], None]], None]
 
@@ -56,33 +59,6 @@ def task_chip(task: Task, running: bool) -> tuple[str, str]:
     if task.state == TaskState.QUEUED:
         return t.STATE[task.state], "neutral"
     return (f"● {task.state.value}", "info") if running else (task.state.value, "neutral")
-
-
-def pipeline(task: Task, project: Project | None, running: bool, online: bool = True) -> list[tuple[Step, str, str, str]]:
-    """(step, sign, tone, spoken word) for every step of the task's project."""
-    steps = project.enabled_steps if project else [s for s in STEP_ORDER if s not in (Step.TESTS, Step.QA)]
-    if task.state == TaskState.HUMAN:
-        return [(s, "✓", "ok", "пройден") for s in steps]
-    blocked = task.state == TaskState.BLOCKED
-    at = task.blocked_step.value if blocked and task.blocked_step else task.state.value
-    here = next((i for i, s in enumerate(steps) if s.value == at), -1)
-    out = []
-    for i, step in enumerate(steps):
-        if i < here:
-            out.append((step, "✓", "ok", "пройден"))
-        elif i > here:
-            out.append((step, "", "neutral", "впереди"))
-        elif blocked:
-            out.append((step, "✕", "danger", "остановлен"))
-        elif task.paused:
-            out.append((step, "‖", "warn", "на паузе"))
-        elif running:
-            out.append((step, "●", "info", "идёт"))
-        elif not online:
-            out.append((step, "?", "neutral", "нет связи"))
-        else:
-            out.append((step, "…", "info", "ждёт очереди"))
-    return out
 
 
 class PipelineBar(QWidget):
@@ -140,9 +116,11 @@ class PipelineBar(QWidget):
             paint_chip(painter, box, self.font(), self.palette(), text, tone)
 
 
-def log_line(line: LogLine) -> str:
+def log_rows(line: LogLine) -> list[str]:
+    """The rows of one record. Only the first has a time: the others cannot pass for records of their own."""
     mark = {LogStream.stdout: " ", LogStream.stderr: "!", LogStream.system: "•"}[line.stream]
-    return f"{t.clock(line.ts)} {mark} {line.text}"
+    first, *rest = line.text.replace("\r\n", "\n").split("\n")
+    return [f"{t.clock(line.ts)} {mark} {first}", *(f"         ┆ {x}" for x in rest)]
 
 
 def error_row(e: ErrorReport) -> Row:
@@ -150,14 +128,15 @@ def error_row(e: ErrorReport) -> Row:
     if e.status == FindingStatus.fixed:
         tone = "neutral"
     return Row(
-        key=e.finding_id, title=t.one_line(e.title), chip=chip, tone=tone,
+        key=e.finding_id, title=t.title(e.title), full=t.full(e.title), chip=chip, tone=tone,
         badge="безопасность" if is_security(e) else "", right=t.FINDING_STATUS[e.status],
         sub=" · ".join(x for x in (t.place(e.file, e.line), t.culprit(e)) if x), data=e)
 
 
 def commit_row(c: CommitRecord) -> Row:
-    return Row(key=c.sha, title=t.one_line(c.subject), chip=c.sha[:7], right=t.when(c.created_at),
-               sub=f"{t.one_line(c.agent_name, 60)} · " + ", ".join(t.one_line(f.path, 80) for f in c.files[:4]))
+    return Row(key=c.sha, title=t.title(c.subject), full=t.full(c.subject), chip=c.sha[:7], right=t.when(c.created_at),
+               sub=f"{t.one_line(c.agent_name, 60)} · " + ", ".join(t.path(f.path, 80) for f in c.files[:4])
+               + (" и другие" if len(c.files) + c.files_omitted > 4 else ""))
 
 
 def attempt_row(a: Attempt) -> Row:
@@ -180,9 +159,9 @@ class TaskLog(QWidget):
         self._latest: int | None = None
         self._ended = False
         self.attempt_id: int | None = None
-        self.choice = QComboBox()
+        self.choice = Combo()
         self.choice.setAccessibleName("Попытка")
-        self.choice.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.choice.setSizeAdjustPolicy(Combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.choice.setMinimumContentsLength(32)
         self.choice.activated.connect(self._follow_choice)
         self.state = label(quiet=True)
@@ -248,11 +227,12 @@ class TaskLog(QWidget):
             self.body.failed(failure.text, lambda: self._open(attempt_id))
 
         self._requests.begin(self._store.bridge.follow(
-            self, attempt_id, log_line, self.log.view.add_lines, done, failed))
+            self, attempt_id, log_rows, self.log.view.add_lines, done, failed))
 
 
 class TaskCard(QWidget):
     new_agent = Signal(int)  # project id: it has no security agent
+    failed_unseen = Signal(int, str)  # an action failed for a task that is not on screen any more
 
     def __init__(self, store: Store, open_url: Callable[[str], None], ask: Confirm = confirm) -> None:
         super().__init__()
@@ -260,7 +240,9 @@ class TaskCard(QWidget):
         self._open_url = open_url
         self._ask = ask
         self._requests = Requests()
-        self._acting = False
+        self._acting: set[int] = set()  # tasks with an action in flight
+        self._failures: dict[int, str] = {}  # task id -> why its last action failed
+        self._load_problem = ""
         self.task_id: int | None = None
         self.detail: p.TaskDetail | None = None
         bridge = store.bridge
@@ -271,9 +253,11 @@ class TaskCard(QWidget):
         self.steps = PipelineBar()
         self.reason = Notice("danger", "✕")
         self.no_agent = Notice("security", "!")
-        self.no_agent.add_button("Создать агента", lambda: self.new_agent.emit(self._task().project_id))
+        self.no_agent.add_button("Создать агента", self._new_agent)
         self.problem = Notice("warn", "!")
-        self.problem.add_button("Скрыть", lambda: self.problem.show_text(""))
+        self.problem.add_button("Скрыть", self._hide_problem)
+        self.unproven = Notice("warn", "!")
+        self.bad_link = Notice("warn", "!")
         self.stop = QPushButton("Остановить")
         self.resume = QPushButton("Продолжить")
         self.retry = QPushButton("Повторить")
@@ -294,12 +278,13 @@ class TaskCard(QWidget):
                                   ("Коммитов нет", "Их делает служба после каждой удачной попытки DEV."))
         self.attempts = ListDetail(RowList("Попытки"), attempts, attempts.load,
                                    ("Попыток ещё нет", "Задача ждёт своей очереди."))
-        self.brief = TextView("Задание", wrap=True, mono=False)
+        self.brief = Sections("Задание не загружено")
         self.pages = tabs((self.log, "Лог"), (self.errors, "Ошибки"), (self.commits, "Коммиты"),
                           (self.attempts, "Попытки"), (self.brief, "Задание"))
         head = panel(panel((self.title, 1), self.chip, across=True, spacing=GAP), self.info, self.steps, buttons,
                      margins=(12, 10, 12, 8), spacing=7)
-        self.body = Stateful(panel(head, self.reason, self.no_agent, self.problem, (self.pages, 1)))
+        self.body = Stateful(panel(
+            head, self.reason, self.unproven, self.bad_link, self.no_agent, self.problem, (self.pages, 1)))
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.body)
@@ -310,6 +295,7 @@ class TaskCard(QWidget):
         self._timer.timeout.connect(self._load)
         store.link_changed.connect(self._on_link)
         store.task_changed.connect(self._on_task)
+        store.tasks_changed.connect(self._on_tasks)
         store.attempt_changed.connect(lambda a: self._later() if a.task_id == self.task_id else None)
         store.running_changed.connect(self._refresh_head)
         store.projects_changed.connect(self._refresh_head)
@@ -328,8 +314,7 @@ class TaskCard(QWidget):
         if task_id == self.task_id:
             return
         self.task_id, self.detail = task_id, None
-        self._acting = False
-        self.problem.show_text("")
+        self._load_problem = ""
         self.log.reset()
         for page in (self.errors, self.commits, self.attempts):
             page.reset()
@@ -338,9 +323,18 @@ class TaskCard(QWidget):
         self.body.show_view()
         self._load()
 
-    def _task(self) -> Task:
-        assert self.task_id is not None
-        return self._store.tasks[self.task_id]
+    def _task(self) -> Task | None:
+        return self._store.tasks.get(self.task_id) if self.task_id is not None else None
+
+    def _on_tasks(self) -> None:
+        if self.task_id is not None and self._store.loaded and self._task() is None:
+            gone = self.task_id
+            self.close_task()
+            self.body.show_message(f"Задачи #{gone} больше нет в службе", "Выберите другую задачу в списке.")
+
+    def _new_agent(self) -> None:
+        if (task := self._task()) is not None:
+            self.new_agent.emit(task.project_id)
 
     # ---- loading ----
 
@@ -368,7 +362,7 @@ class TaskCard(QWidget):
             errors = [ErrorReport.model_validate(x) for x in reply["errors"]]
             commits = [CommitRecord.model_validate(x)
                        for x in (await s.call(p.COMMIT_LIST, task_id=task_id))["commits"]]
-            return detail, errors, reply.get("omitted", 0), commits
+            return detail, errors, reply["omitted"], commits
 
         self._requests.begin(self._store.bridge.run(self, work, lambda r: self._loaded(*r), self._failed))
 
@@ -376,7 +370,8 @@ class TaskCard(QWidget):
         if self.detail is None:  # otherwise the data already shown stays readable
             self.body.failed(failure.text, self._reload)
         elif self._store.online:
-            self._problem(f"Карточка не обновилась: {failure.text}")
+            self._load_problem = f"Карточка не обновилась: {failure.text}"
+            self._show_problem()
 
     def _reload(self) -> None:
         self.body.show_view()
@@ -385,10 +380,12 @@ class TaskCard(QWidget):
     def _loaded(self, detail: p.TaskDetail, errors: list[ErrorReport], more: int,
                 commits: list[CommitRecord]) -> None:
         before, self.detail = self.detail, detail
+        self._load_problem = ""
         self._store.put_task(detail.task)
+        self._refresh_head()  # the marks of the steps come from the attempts
         self.body.show_view()
         errors.sort(key=lambda e: e.status != FindingStatus.open)
-        open_errors = len(detail.open_findings) + omitted(detail, "open_findings_omitted")
+        open_errors = len(detail.open_findings) + detail.open_findings_omitted
         self._counts(f"{open_errors} из {len(errors) + more}" if errors else "", len(commits), len(detail.attempts))
         self.log.set_attempts(detail.attempts)
         self.errors.set_rows([error_row(e) for e in errors] + (
@@ -405,11 +402,9 @@ class TaskCard(QWidget):
                 if self.error_view.context.error.status != chosen.data.status:
                     self.error_view.load(chosen.key, refresh=True)
         task = detail.task
-        criteria = "\n".join(f"• {c}" for c in task.acceptance_criteria)
-        brief = f"ОПИСАНИЕ\n{task.description or 'нет'}\n\nКРИТЕРИИ ПРИЁМКИ\n{criteria}"
-        if before is None or before.task.description != task.description \
-                or before.task.acceptance_criteria != task.acceptance_criteria:
-            self.brief.set_text(brief)
+        self.brief.set_parts([
+            Part("Название", task.title), Part("Описание", task.description) if task.description.strip() else Part("Описания нет"),
+            Part("Критерии приёмки", "\n".join(f"• {c}" for c in task.acceptance_criteria))])
 
     def _counts(self, errors: str, commits: int, attempts: int) -> None:
         """Errors: open ones out of all in the list."""
@@ -420,12 +415,12 @@ class TaskCard(QWidget):
     # ---- the head ----
 
     def _refresh_head(self) -> None:
-        if self.task_id is None or self.task_id not in self._store.tasks:
-            return
         task, store = self._task(), self._store
+        if task is None or task.id is None:
+            return
         running = store.busy_with(task.id)
         project = store.projects.get(task.project_id)
-        self.title.setText(f"#{task.id} {t.one_line(task.title)}")
+        self.title.setText(f"#{task.id} {t.title(task.title)}", t.full(task.title))
         self.chip.set(*task_chip(task, running))
         limit = project.max_returns if project else "?"
         info = [f"Возвраты {task.returns} из {limit}", t.money(task.cost_usd)]
@@ -433,31 +428,46 @@ class TaskCard(QWidget):
             info.insert(1, "подряд " + t.plural(task.crashes, "сбой", "сбоя", "сбоев"))
         info += [store.project_name(task.project_id), f"изменена {t.when(task.updated_at)}"]
         self.info.setText(" · ".join(info))
-        self.steps.set_steps(pipeline(task, project, running, store.online))
+        detail = self.detail
+        attempts = detail.attempts if detail is not None else None
+        stale = detail is not None and detail.task.updated_at != task.updated_at
+        self.steps.set_steps(pipeline(task, project, running, store.current, attempts, stale))
+        waiting = task.state == TaskState.HUMAN and attempts is not None and not stale
+        unproven = doubts_text(doubts(task, attempts or []), project) if waiting else ""
+        self.unproven.show_text(f"{unproven}. Проверьте изменения сами, прежде чем сливать PR." if unproven else "")
         self.reason.show_text(blocked_text(task) if task.state == TaskState.BLOCKED else "")
         waits = task.state not in (TaskState.HUMAN, TaskState.PUBLISH) and store.lacks_security_agent(task.project_id)
         self.no_agent.show_text(
             "У проекта нет агента security: на шаге SECURITY задача остановится." if waits else "")
-        ready = store.online and not self._acting
+        ready = store.online and task.id not in self._acting
         stopped = task.state in (TaskState.HUMAN, TaskState.BLOCKED)
         self.stop.setEnabled(ready and not stopped and not task.paused)
         self.resume.setEnabled(ready and task.paused)
         self.retry.setEnabled(ready and task.state == TaskState.BLOCKED)
-        url = t.safe_pr_url(task.pr_url)
-        self.pr.setEnabled(url is not None)
-        self.pr.setToolTip("" if url or not task.pr_url else "Ссылка ведёт не на https://github.com/ и не открывается")
-        if task.pr_url and url is None:
-            self._problem("Ссылка на PR ведёт не на https://github.com/, поэтому не открывается: "
-                          + t.one_line(task.pr_url, 200))
+        self.pr.setEnabled(self._pr_url() is not None)
+        self.bad_link.show_text("" if self._pr_url() or not task.pr_url else (
+            "Ссылка на PR не открывается: " + ("она ведёт не в репозиторий проекта. " if project else "проекта нет в списке. ")
+            + t.one_line(task.pr_url, 200)))
+        self._show_problem()
 
-    def _problem(self, text: str) -> None:
-        self.problem.show_text(text)
+    def _show_problem(self) -> None:
+        self.problem.show_text("\n".join(x for x in (self._failures.get(self.task_id or 0, ""), self._load_problem) if x))
+
+    def _hide_problem(self) -> None:
+        self._failures.pop(self.task_id or 0, None)
+        self._load_problem = ""
+        self._show_problem()
 
     # ---- actions ----
 
+    def _pr_url(self) -> str | None:
+        """The task's link, if it leads to a pull request of its own project."""
+        task = self._task()
+        project = self._store.projects.get(task.project_id) if task is not None else None
+        return t.safe_pr_url(task.pr_url, project.repo) if task is not None and project is not None else None
+
     def _open_pr(self) -> None:
-        url = t.safe_pr_url(self._task().pr_url)
-        if url is not None:
+        if (url := self._pr_url()) is not None:
             self._open_url(url)
 
     def _stop(self) -> None:
@@ -469,29 +479,35 @@ class TaskCard(QWidget):
         self._ask(self, "Остановить задачу",
                   f"Идёт {t.attempt_name(running.step, running.number)}. Работа этой попытки пропадёт, "
                   "после продолжения шаг начнётся заново.",
-                  "Остановить", lambda: self._act(p.TASK_STOP) if self.task_id == task_id else None)
+                  "Остановить", lambda: self._act(p.TASK_STOP, task_id))
 
-    def _act(self, method: str) -> None:
-        task_id = self.task_id
-        self._acting = True
-        self.problem.show_text("")
+    def _act(self, method: str, task_id: int | None = None) -> None:
+        """One action per task at a time. The answer belongs to the task it was asked for, whatever is shown by then."""
+        target = task_id if task_id is not None else self.task_id
+        if target is None or target in self._acting:
+            return
+        self._acting.add(target)
+        self._failures.pop(target, None)
         self._refresh_head()
 
         def ok(task: Task) -> None:
-            self._acting = False
+            self._acting.discard(target)
             self._store.put_task(task)
             self._refresh_head()
 
         def failed(failure: Failure) -> None:
-            self._acting = False
-            if self.task_id == task_id:
-                more = " Выполнено ли действие, неизвестно: проверьте состояние задачи." if failure.unknown else ""
-                self._problem(f"{failure.text}.{more}")
+            self._acting.discard(target)
+            more = " Выполнено ли действие, неизвестно: проверьте состояние задачи." if failure.unknown else ""
+            text = f"Не удалось {ACTION[method]} задачу: {failure.text.rstrip('.')}.{more}"
+            self._failures[target] = text
+            if target != self.task_id or not self.isVisible():
+                self.failed_unseen.emit(target, text)
+            elif self.task_id is not None:
                 self._later()
             self._refresh_head()
 
         self._store.bridge.request(
-            self, method, {"task_id": task_id}, lambda r: Task.model_validate(r["task"]), ok, failed)
+            self, method, {"task_id": target}, lambda r: Task.model_validate(r["task"]), ok, failed)
 
 
 def blocked_text(task: Task) -> str:

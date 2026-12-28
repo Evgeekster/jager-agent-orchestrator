@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QCheckBox, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget
 
 from agent_orchestrator.api import protocol as p
+from agent_orchestrator.history import SERVICE
 from agent_orchestrator.models import (
     AttemptDetail, AttemptEvent, AttemptStatus, AttributionKind, CommitDetail, CommitFile, ErrorContext, ErrorReport, EventKind,
     Outcome, Step,
@@ -17,14 +18,19 @@ from agent_orchestrator.models import (
 from . import text as t
 from .bridge import Bridge, Call, Failure
 from .widgets import (
-    GAP, Chip, Elided, Notice, Row, RowList, Stateful, TextView, caption, label, panel,
+    GAP, Chip, Elided, Notice, Part, Row, RowList, Sections, Stateful, TextView, caption, label, panel, set_tip,
 )
 
 NOT_RECORDED_WHY = "Попытка была до появления истории."
 PURGED_WHY = "Действия агента хранятся 30 дней; у старых попыток их не было вовсе."
 INCOMPLETE = "Действия этой попытки записаны не полностью: часть ленты отсутствует."
 BASH_NOTE = "Правки через Bash не называют файл: они видны только в полной ленте."
+SERVICE_NOTE = "Заметка службы, не текст агента."
+CUT = "Обрезано при записи: показано только начало."
+BROKEN = "не удалось показать"
 TAIL = 30
+MOST_INPUTS = 50
+LAST_ACTIONS = "Последние действия перед сбоем"
 
 
 def severity_chip(e: ErrorReport) -> tuple[str, str]:
@@ -80,6 +86,7 @@ class EventsView(QWidget):
         self.only_file.toggled.connect(self._refilter)
         self.note = label(wrap=True, quiet=True)
         self.list = RowList("Действия агента")
+        self.mark = Notice("info", "i")  # what the service says about the text below, never a part of it
         self.payload = TextView("Содержимое действия", wrap=True)
         self.more = QPushButton("Показать ещё")
         self.more.clicked.connect(self._check_new)
@@ -88,7 +95,7 @@ class EventsView(QWidget):
         split = QSplitter(Qt.Orientation.Vertical)
         split.setChildrenCollapsible(False)
         split.addWidget(panel((self.list, 1), self.more))
-        split.addWidget(self.payload)
+        split.addWidget(panel(self.mark, (self.payload, 1)))
         split.setSizes([200, 160])
         self.body = Stateful(split)
         column = QVBoxLayout(self)
@@ -139,7 +146,7 @@ class EventsView(QWidget):
         self._next, self._loading, self._ended, self._again = 0, False, False, False
         self.rows = []
         self.list.set_rows([])
-        self.payload.reset()
+        self._pick(None)
         self.body.loading()
         self._load()
 
@@ -193,36 +200,45 @@ class EventsView(QWidget):
             self._load()
 
     def _pick(self, row: Row | None) -> None:
+        self.payload.reset()  # first: nothing of another action may stay under this one
+        self.mark.show_text("")
         if row is None:
-            self.payload.reset()
             return
         event: AttemptEvent = row.data
-        body = t.payload_text(event.payload) if event.kind == EventKind.tool_use else event.payload
-        note = "[Обрезано при записи: показано только начало]\n" if event.truncated else ""
-        if is_service_note(event):
-            note += "[Заметка службы, не текст агента]\n"
-        self.payload.set_text(note + body)
+        try:
+            body = t.payload_text(event.payload) if event.kind == EventKind.tool_use else event.payload
+            self.payload.set_text(body)
+        except Exception as exc:
+            self.payload.reset()
+            self.mark.show_text(f"Содержимое {BROKEN} ({type(exc).__name__}).", "danger", "✕")
+            return
+        marks = [SERVICE_NOTE] if is_service_note(event) else []
+        self.mark.show_text(" ".join(marks + ([CUT] if event.truncated else [])), "info" if marks else "warn", "i")
 
 
 def is_service_note(e: AttemptEvent) -> bool:
     """The service's own remark in the feed, such as "recording stopped"; agents have no tool of that name."""
-    return e.kind == EventKind.text and e.tool == "orchestrator"
+    return e.kind == EventKind.text and e.tool == SERVICE
 
 
 def event_row(e: AttemptEvent) -> Row:
+    """One action. An action that cannot be shown says so and does not take the others with it."""
+    try:
+        return _event_row(e)
+    except Exception:
+        return Row(key=e.seq, title=t.EVENT_KIND[e.kind], sub=BROKEN, right=t.clock(e.ts), chip="ошибка", tone="danger", data=e)
+
+
+def _event_row(e: AttemptEvent) -> Row:
     if is_service_note(e):
         return Row(key=e.seq, title="Заметка службы", sub=t.one_line(e.payload, 200), right=t.clock(e.ts),
                    chip="не от агента", tone="info", data=e)
     name = t.EVENT_KIND[e.kind] + (f" {t.one_line(e.tool, 60)}" if e.tool else "")
-    body = t.payload_text(e.payload[:2000]) if e.kind == EventKind.tool_use else e.payload
+    body = t.payload_text(e.payload) if e.kind == EventKind.tool_use and len(e.payload) <= 2000 else e.payload
     return Row(
-        key=e.seq, title=name + (f"  {t.one_line(e.file, 200)}" if e.file else ""), sub=t.one_line(body, 200),
+        key=e.seq, title=name + (f"  {t.path(e.file, 200)}" if e.file else ""), sub=t.one_line(body, 200) or "(пусто)",
+        full=name + (f"  {t.full(e.file)}" if e.file else ""),
         right=t.clock(e.ts), chip="обрезано" if e.truncated else "", tone="warn", data=e)
-
-
-def omitted(model: Any, field: str) -> int:
-    """How many entries the service left out of a long list; an older service does not say."""
-    return getattr(model, field, 0) or 0
 
 
 def file_text(f: CommitFile) -> str:
@@ -242,14 +258,19 @@ class CommitView(QWidget):
         self.files = RowList("Файлы коммита")
         self.files.picked.connect(self._to_file)
         self.cut = Notice("warn", "!")
+        self.rtl = Notice("warn", "!")
         self.diff = TextView("Diff", diff=True)
+        self.diff.filled.connect(self._filled)
+        self._wanted: CommitFile | None = None  # chosen before its part of the diff was on screen
+        self.shown = Stateful(self.diff)
         self.split = QSplitter(Qt.Orientation.Vertical)
         self.split.setChildrenCollapsible(False)
         self.split.addWidget(self.files)
-        self.split.addWidget(self.diff)
+        self.split.addWidget(self.shown)
         self.split.setStretchFactor(1, 1)
         self.body = Stateful(panel(
-            panel(self.title, self.info, margins=(10, 8, 10, 6), spacing=2), self.cut, (self.split, 1)))
+            panel(self.title, self.info, margins=(10, 8, 10, 6), spacing=2), self.cut, self.rtl,
+            (self.split, 1)))
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.body)
@@ -277,11 +298,12 @@ class CommitView(QWidget):
     def show_commit(self, c: CommitDetail) -> None:
         self._requests.drop()
         self.commit = c
-        more = omitted(c, "files_omitted")
-        self.title.setText(t.one_line(c.subject))
+        more = c.files_omitted
+        self.title.setText(t.title(c.subject))
+        set_tip(self.title, t.full(c.subject))
         self.info.setText(f"{c.sha[:10]} · {t.one_line(c.agent_name, 60)} · {t.when(c.created_at)} · "
                           + t.plural(len(c.files) + more, "файл", "файла", "файлов"))
-        self.files.set_rows([Row(key=f.path, title=t.one_line(f.path), chip=file_text(f)) for f in c.files]
+        self.files.set_rows([Row(key=f.path, title=t.path(f.path), full=t.full(f.path), chip=file_text(f), data=f) for f in c.files]
                             + ([Row(key=None, title=f"ещё {more}", header=True)] if more else []))
         self.files.unpick()
         self.files.setVisible(len(c.files) > 1 or more > 0)
@@ -290,17 +312,42 @@ class CommitView(QWidget):
         self.split.setSizes([height, 400])
         self.cut.show_text("Diff обрезан при записи: сохранено только начало." if c.diff_truncated else "")
         self.diff.setPlaceholderText("В коммите нет текстовых изменений")
+        self._wanted = None
+        self.rtl.show_text("")
         self.diff.reset()
         if c.diff:
             self.diff.set_text(c.diff)
+        self.shown.show_view()
         self.body.show_view()
 
+    def _filled(self) -> None:
+        if self.diff.rtl_lines:
+            self.rtl.show_text(f"Строк с буквами, которые пишутся справа налево: {self.diff.rtl_lines}. Они отмечены полосой "
+                               "слева; порядок знаков в них может отличаться от настоящего.")
+        self._seek()
+
     def _to_file(self, row: Row | None) -> None:
-        if row is None:
+        self._wanted = row.data if row is not None else None
+        self._seek()
+
+    def _seek(self) -> None:
+        """Show the section of the wanted file, or say that there is none: never another file under its name."""
+        file, commit = self._wanted, self.commit
+        if file is None or commit is None:
             return
-        found = self.diff.document().find(t.clean(f"diff --git a/{row.key} b/{row.key}"))
-        if not found.isNull():
-            self.diff.verticalScrollBar().setValue(found.block().blockNumber())
+        at = self.diff.sections.get(file.path)
+        if at is not None and at < self.diff.blockCount():
+            self._wanted = None
+            self.shown.show_view()
+            self.diff.verticalScrollBar().setValue(at)
+        elif self.diff.busy():
+            self.shown.loading()
+        else:
+            self._wanted = None
+            self.shown.show_message(
+                "В diff нет раздела этого файла",
+                "Diff обрезан при записи, до этого файла он не дошёл." if commit.diff_truncated
+                else "Файл изменён, но его раздел в diff найти не удалось.", "Показать весь diff", self.shown.show_view)
 
 
 def attempt_line(a: AttemptDetail) -> str:
@@ -315,23 +362,25 @@ def attempt_line(a: AttemptDetail) -> str:
     return " · ".join(parts)
 
 
-def finding_text(e: ErrorReport) -> str:
+def finding_part(name: str, e: ErrorReport) -> Part:
     where = t.place(e.file, e.line)
-    return f"[{t.SEVERITY[e.severity]}] {e.title}" + (f"  {where}" if where else "") + f"\n{e.scenario}"
+    return Part(f"{name}, {t.SEVERITY[e.severity]}" + (f", {where}" if where else ""), f"{e.title}\n{e.scenario}")
 
 
-def attempt_text(a: AttemptDetail) -> str:
+def attempt_parts(a: AttemptDetail) -> list[Part]:
     out = []
     if a.error:
-        out.append("СБОЙ\n" + a.error)
+        out.append(Part("Сбой", a.error))
     if a.summary:
-        out.append("ИТОГ\n" + a.summary)
+        out.append(Part("Итог", a.summary))
     if a.prompt is None:
-        out.append(f"ВХОДНЫЕ ЗАМЕЧАНИЯ\n{t.NOT_RECORDED}" if a.step == Step.DEV else "")
-    elif a.input_findings:
-        out.append("ВХОДНЫЕ ЗАМЕЧАНИЯ\n" + "\n\n".join(finding_text(e) for e in a.input_findings)
-                   + (f"\n\nещё {more}" if (more := omitted(a, "input_findings_omitted")) else ""))
-    return "\n\n".join(x for x in out if x)
+        if a.step == Step.DEV:
+            out.append(Part(f"Входные замечания: {t.NOT_RECORDED.lower()}"))
+    else:
+        out += [finding_part(f"Входное замечание {i}", e) for i, e in enumerate(a.input_findings[:MOST_INPUTS], 1)]
+        if more := a.input_findings_omitted + max(len(a.input_findings) - MOST_INPUTS, 0):
+            out.append(Part(f"Ещё входных замечаний: {more}"))
+    return out
 
 
 class PromptView(Stateful):
@@ -357,8 +406,7 @@ class AttemptView(QWidget):
         self.name = Elided(bold=True)
         self.chip = Chip()
         self.info = label(quiet=True, wrap=True, selectable=True)
-        self.outcome = TextView("Итог попытки", wrap=True, mono=False)
-        self.outcome.setPlaceholderText("Итог не записан")
+        self.outcome = Sections("Итог не записан")
         self.prompt = PromptView()
         self.events = EventsView(bridge)
         self.pages = tabs((self.outcome, "Итог"), (self.prompt, "Промпт"), (self.events, "Действия"))
@@ -399,7 +447,7 @@ class AttemptView(QWidget):
         self.name.setText(t.attempt_name(a.step, a.number))
         self.chip.set(word, tone)
         self.info.setText(attempt_line(a))
-        self.outcome.set_text(attempt_text(a))
+        self.outcome.set_parts(attempt_parts(a))
         if before is None or before.id != a.id or before.prompt != a.prompt:
             self.prompt.show_prompt(a)
             self._events_for = None
@@ -409,15 +457,11 @@ class AttemptView(QWidget):
             attempt_id = a.id
             self._tail.begin(self._bridge.run(
                 self, lambda s: s.last_events(attempt_id, TAIL), self._show_tail,
-                lambda f: self._append(f"ПОСЛЕДНИЕ ДЕЙСТВИЯ ПЕРЕД СБОЕМ\nНе загрузились: {f.text}")))
-
-    def _append(self, text: str) -> None:
-        empty = not self.outcome.toPlainText() and not self.outcome.busy()
-        self.outcome.add_lines((text if empty else "\n" + text).split("\n"))
+                lambda f: self.outcome.add(Part(f"{LAST_ACTIONS}: не загрузились. {f.text}"))))
 
     def _show_tail(self, events: list[AttemptEvent]) -> None:
         body = "\n".join(f"{t.clock(e.ts)}  {(r := event_row(e)).title}  {r.sub}" for e in events)
-        self._append("ПОСЛЕДНИЕ ДЕЙСТВИЯ ПЕРЕД СБОЕМ\n" + (body or t.NOT_RECORDED))
+        self.outcome.add(Part(LAST_ACTIONS, body) if body else Part(f"{LAST_ACTIONS}: {t.NOT_RECORDED.lower()}"))
 
     def _lazy(self) -> None:
         a = self.attempt
@@ -440,8 +484,6 @@ class AttemptView(QWidget):
 class ErrorView(QWidget):
     """error -> commit and diff -> attempt and prompt -> actions."""
 
-    open_task = Signal(int)
-
     def __init__(self, bridge: Bridge) -> None:
         super().__init__()
         self._bridge = bridge
@@ -453,7 +495,7 @@ class ErrorView(QWidget):
         self.where = Elided()
         self.found = label(quiet=True, wrap=True)
         self.culprit = label(wrap=True, selectable=True)
-        self.summary = TextView("Суть ошибки", wrap=True, mono=False)
+        self.summary = Sections("Подробностей нет")
         self.commit = CommitView(bridge)
         self.prompt = PromptView()
         self.events = EventsView(bridge)
@@ -488,25 +530,27 @@ class ErrorView(QWidget):
 
     def show_context(self, c: ErrorContext) -> None:
         before, self.context = self.context, c
-        if before == c:
-            return
         e = c.error
-        self.title.setText(t.one_line(e.title))
+        self.status.set(t.FINDING_STATUS[e.status], "ok" if e.status.value == "fixed" else "neutral")
+        if before is not None and before == c.model_copy(update={"error": e.model_copy(update={"status": before.error.status})}):
+            return  # at most the status is new: the reader keeps the place in the texts
+        self.title.setText(t.title(e.title))
+        set_tip(self.title, t.full(e.title))
         self.severity.set(*severity_chip(e))
         category = f"безопасность: {t.one_line(e.category, 30)}" if e.category else "безопасность"
         self.badge.set(category if is_security(e) else "", "security")
-        self.status.set(t.FINDING_STATUS[e.status], "ok" if e.status.value == "fixed" else "neutral")
-        self.where.setText(t.place(e.file, e.line) or "место не указано")
+        self.where.setText(t.place(e.file, e.line) or "место не указано", t.full(e.file or ""))
         self.culprit.setText(t.culprit(e))
         finder = t.one_line(e.attempt_agent_name, 60) if e.attempt_agent_name else "служба"
         self.found.setText(f"Нашёл: {finder} · {t.attempt_name(e.attempt_step, e.attempt_number)} · "
                            f"задача #{e.task_id} {t.one_line(e.task_title, 80)}")
-        parts = ["СЦЕНАРИЙ\n" + e.scenario]
+        parts = [Part("Заголовок целиком", e.title)] if t.title(e.title).endswith("…") else []
+        parts.append(Part("Сценарий", e.scenario) if e.scenario.strip() else Part("Сценарий не описан"))
         if e.snippet:
-            parts.append("СТРОКА КОДА\n" + e.snippet)
+            parts.append(Part("Строка кода", e.snippet, mono=True))
         if e.detail:
-            parts.append("ПОДРОБНОСТИ\n" + e.detail)
-        self.summary.set_text("\n\n".join(parts))
+            parts.append(Part("Подробности", e.detail, mono=True))
+        self.summary.set_parts(parts)
 
         nobody = t.NO_CULPRIT.capitalize()
         why = ("Строка существовала до задачи." if e.attribution == AttributionKind.preexisting
@@ -539,10 +583,10 @@ class ErrorView(QWidget):
         else:
             assert c.introduced_by.id is not None
             untouched = (c.error.attribution == AttributionKind.checked_commit and c.commit is not None
-                         and not omitted(c.commit, "files_omitted")
+                         and not c.commit.files_omitted
                          and c.error.file not in [f.path for f in c.commit.files])
             self.events.show_attempt(c.introduced_by.id, c.error.file, untouched=untouched,
-                                     incomplete=bool(omitted(c, "events_incomplete")))
+                                     incomplete=c.events_incomplete)
 
 
 Loader = Callable[[Any], None]
