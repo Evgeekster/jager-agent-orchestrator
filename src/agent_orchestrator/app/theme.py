@@ -13,7 +13,7 @@ TONES = {
     "security": ("#5b2c91", "#ebe1f8", "#d6bdff", "#3b2a53"),
     "neutral": ("#474c54", "#e6e8eb", "#ccd1d8", "#3f434a"),
 }
-DIFF = {"+": ("#dcf5e2", "#1c3a27"), "-": ("#fde4e4", "#4a2323"), "@": ("#e3ebf8", "#263650")}
+DIFF = {"+": ("#dcf5e2", "#1c3a27"), "-": ("#fde4e4", "#4a2323"), "@": ("#e3ebf8", "#263650"), "=": ("#cfd4dc", "#50565f")}
 
 
 def is_dark(palette: QPalette) -> bool:

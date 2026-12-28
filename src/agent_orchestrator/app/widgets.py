@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .text import LINE_MAX, MORE, DiffReader, clean, has_rtl, log_text, split_long
+from .text import LINE_MAX, MORE, DiffReader, FileDiff, clean, has_rtl, log_text, split_long
 
 GAP = 8
 Index = QModelIndex | QPersistentModelIndex
@@ -562,9 +562,16 @@ class RowList(QListView):
 # ---- long text ----
 
 LOG_BLOCKS = 100_000
-_SIGNS = {"+": 1, "-": 2, "@": 3}  # how a diff line's sign is kept in its block's user state
+_SIGNS = {"+": 1, "-": 2, "@": 3, "=": 4}  # how a diff line's sign is kept in its block's user state
 _FILLS = {code: sign for sign, code in _SIGNS.items()}
 _RTL = 8
+_SERVICE = 16
+
+
+class ServiceRow(str):
+    """A row of a log written by the service itself: coloured, which no text of an agent can be."""
+
+    __slots__ = ()
 
 
 class TextView(QPlainTextEdit):
@@ -603,8 +610,11 @@ class TextView(QPlainTextEdit):
         self.document().setDefaultTextOption(option)
         self._follow = follow
         self._clean = log_text if log else clean
+        self._log = log
         self._reader = DiffReader() if diff else None
-        self.sections: dict[str, int] = {}  # of a diff: path -> the block its section starts at
+        if diff:
+            self.setCenterOnScroll(True)  # scrolls past the end: the last section can reach the top as well
+        self.sections: list[FileDiff] = []  # of a diff
         self.rtl_lines = 0  # of a diff
         self._waiting: deque[str] = deque()
         self._ready: deque[tuple[str, int]] = deque()  # what is shown on one row, and its user state
@@ -630,7 +640,7 @@ class TextView(QPlainTextEdit):
         self._timer.stop()
         self.clear()
         self._empty = True
-        self.sections, self.rtl_lines = {}, 0
+        self.sections, self.rtl_lines = [], 0
         if self._reader is not None:
             self._reader = DiffReader()
         self._omit(-self.omitted)
@@ -662,11 +672,16 @@ class TextView(QPlainTextEdit):
     def _split(self, line: str, block: int) -> None:
         """Queue the rows of one line; the first of them will be the block number `block`."""
         if self._reader is None:
-            self._ready.extend((row, 0) for row in split_long(self._clean(line)))
+            state = _SERVICE if isinstance(line, ServiceRow) else 0
+            self._ready.extend((row, state) for row in split_long(self._clean(line)))
             return
         sign = self._reader.read(line)
-        if self._reader.file is not None:
-            self.sections.setdefault(self._reader.file, block)
+        if self._reader.starts:
+            self.sections.append(FileDiff(self._reader.file, block))
+        elif self.sections and sign == "+":
+            self.sections[-1].added += 1
+        elif self.sections and sign == "-":
+            self.sections[-1].deleted += 1
         state = _SIGNS.get(sign, 0)
         if has_rtl(line):
             state |= _RTL
@@ -674,7 +689,7 @@ class TextView(QPlainTextEdit):
         shown = self._clean(line)
         self._ready.append((shown[:LINE_MAX], state))
         for i in range(LINE_MAX, len(shown), LINE_MAX):
-            self._ready.append(((sign if sign != "@" else "") + MORE + shown[i:i + LINE_MAX], state))
+            self._ready.append(((sign if sign not in ("@", "=") else "") + MORE + shown[i:i + LINE_MAX], state))
 
     def _portion(self) -> None:
         end = time.perf_counter() + self.BUDGET_S
@@ -741,7 +756,7 @@ class TextView(QPlainTextEdit):
             self.to_end()
 
     def paintEvent(self, event: Any) -> None:
-        if self._reader is not None:  # only what is visible: a highlighter would walk the whole document
+        if self._reader is not None or self._log:  # only what is visible: a highlighter would walk the whole document
             painter = QPainter(self.viewport())
             block, offset = self.firstVisibleBlock(), self.contentOffset()
             while block.isValid():
@@ -753,6 +768,9 @@ class TextView(QPlainTextEdit):
                 if (sign := _FILLS.get(state & ~_RTL)) is not None:
                     painter.fillRect(QRect(0, int(box.top()), self.viewport().width(), height),
                                      theme.diff_fill(self.palette(), sign))
+                if state == _SERVICE:
+                    painter.fillRect(QRect(0, int(box.top()), self.viewport().width(), height),
+                                     theme.tone(self.palette(), "info")[1])
                 if state & _RTL:
                     painter.fillRect(QRect(0, int(box.top()), 5, height), theme.tone(self.palette(), "warn")[0])
                 block = block.next()

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from agent_orchestrator.models import (
-    AttemptStatus, AttributionKind, ErrorReport, EventKind, FindingStatus, HistoryKind, Outcome, Role, Severity, Step,
+    AttemptStatus, AttributionKind, CommitFile, ErrorReport, EventKind, FindingStatus, HistoryKind, Outcome, Role, Severity, Step,
     TaskState, utcnow,
 )
 from agent_orchestrator.textsafe import plain
@@ -67,8 +70,8 @@ def title(text: str, limit: int = 300) -> str:
 
 
 def path(text: str, limit: int = 300) -> str:
-    """A file name exactly as it is, spaces included. A long one loses its middle: the end matters most."""
-    shown = clean(text).replace("\n", "<U+000A>").replace("\t", "<U+0009>")
+    """A file name exactly as it is, spaces included; a byte that was not text is an escape. A long one loses its middle: the end matters most."""
+    shown = clean(text).replace("\n", "<U+000A>").replace("\t", "<U+0009>").replace("\ufffd", "<U+FFFD>")
     if len(shown) <= limit:
         return shown
     half = (limit - 1) // 2
@@ -108,11 +111,54 @@ def has_rtl(line: str) -> bool:
 
 
 def _unquote(name: str) -> str:
-    """A path as git quotes it: C escapes and octal bytes."""
+    """A path as git quotes it: C escapes and octal bytes. Bytes that are no text stay escapes, or two names could merge."""
     def byte(m: re.Match[bytes]) -> bytes:
         return bytes([int(m[1], 8) & 0xFF if len(m[1]) == 3 else _LETTERS.get(m[1][0], m[1][0])])
 
-    return _ESCAPED.sub(byte, name.encode()).decode(errors="replace")
+    return _ESCAPED.sub(byte, name.encode()).decode(errors="backslashreplace")
+
+
+@dataclass
+class FileDiff:
+    """The section of one file in a diff."""
+
+    path: str | None  # None: the header does not say it clearly
+    row: int  # where it starts
+    added: int = 0
+    deleted: int = 0
+
+
+PARTLY = "показан не полностью"
+ABSENT = "раздела нет"
+
+
+def _count(sums: dict[Any, list[int]], name: str | None, added: int, deleted: int) -> None:
+    row = sums.setdefault(name, [0, 0, 0])
+    row[0], row[1], row[2] = row[0] + 1, row[1] + added, row[2] + deleted
+
+
+def unshown(files: Sequence[CommitFile], omitted: int, sections: Sequence[FileDiff],
+            truncated: bool) -> tuple[dict[str, str], int]:
+    """Files of a commit whose changes its diff does not show, each with the reason, and how many more without a name.
+
+    The line counts of the commit are git's own; the diff has been through masking and truncation since.
+    """
+    wanted: dict[str, list[int]] = {}  # name -> how many files, lines added, lines deleted
+    found: dict[str | None, list[int]] = {}
+    for f in files:
+        _count(wanted, f.path, f.added or 0, f.deleted or 0)
+    for x in sections:
+        _count(found, x.path, x.added, x.deleted)
+    last = sections[-1].path if truncated and sections else None
+    out = {}
+    for name, sums in wanted.items():
+        there = found.pop(name, [0, 0, 0])
+        if there[0] < sums[0]:
+            out[name] = ABSENT
+        elif there != sums or name == last:
+            out[name] = PARTLY
+    unnamed = sum(sums[0] for sums in found.values())
+    return out, max(omitted - unnamed, 0)
 
 
 class DiffReader:
@@ -125,21 +171,23 @@ class DiffReader:
 
     def __init__(self) -> None:
         self._inside = False
-        self.file: str | None = None  # whose section starts with the line just read
+        self._header = False
+        self.starts = False  # the line just read begins the section of a file, `file` if its name is clear
+        self.file: str | None = None
 
     def read(self, line: str) -> str:
-        """The sign of a content line (' ' for context), '@' for a hunk header, '' for the rest."""
-        self.file = None
+        """The sign of a content line (' ' for context), '@' for a hunk header, '=' for the header of a file, else ''."""
+        self.starts, self.file = False, None
         first = line[:1]
         if first == "@":
-            self._inside = True
+            self._inside, self._header = True, False
             return "@"
         if self._inside and first in ("+", "-", " "):
             return first
         if line.startswith("diff --git "):
-            self._inside = False
+            self._inside, self._header, self.starts = False, True, True
             self.file = self._name(line.removeprefix("diff --git "))
-        return ""
+        return "=" if self._header and line else ""
 
     @staticmethod
     def _name(both: str) -> str | None:

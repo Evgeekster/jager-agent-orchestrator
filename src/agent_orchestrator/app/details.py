@@ -31,6 +31,7 @@ CUT = "Обрезано при записи: показано только на�
 BROKEN = "не удалось показать"
 TAIL = 30
 MOST_INPUTS = 50
+MOST_NAMES = 20
 LAST_ACTIONS = "Последние действия перед сбоем"
 
 
@@ -261,6 +262,7 @@ class CommitView(QWidget):
         self.info = label(quiet=True, wrap=True, selectable=True)
         self.files = RowList("Файлы коммита")
         self.files.picked.connect(self._to_file)
+        self.unseen = Notice("danger", "✕")  # files the commit changed and the diff does not show
         self.cut = Notice("warn", "!")
         self.rtl = Notice("warn", "!")
         self.diff = TextView("Diff", diff=True)
@@ -273,7 +275,7 @@ class CommitView(QWidget):
         self.split.addWidget(self.shown)
         self.split.setStretchFactor(1, 1)
         self.body = Stateful(panel(
-            panel(self.title, self.info, margins=(10, 8, 10, 6), spacing=2), self.cut, self.rtl,
+            panel(self.title, self.info, margins=(10, 8, 10, 6), spacing=2), self.unseen, self.cut, self.rtl,
             (self.split, 1)))
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -307,8 +309,7 @@ class CommitView(QWidget):
         set_tip(self.title, t.full(c.subject))
         self.info.setText(f"{c.sha[:10]} · {t.one_line(c.agent_name, 60)} · {t.when(c.created_at)} · "
                           + t.plural(len(c.files) + more, "файл", "файла", "файлов"))
-        self.files.set_rows([Row(key=f.path, title=t.path(f.path), full=t.full(f.path), chip=file_text(f), data=f) for f in c.files]
-                            + ([Row(key=None, title=f"ещё {more}", header=True)] if more else []))
+        self._list_files({})
         self.files.unpick()
         self.files.setVisible(len(c.files) > 1 or more > 0)
         shown = min(len(c.files), 4)
@@ -318,13 +319,43 @@ class CommitView(QWidget):
         self.diff.setPlaceholderText("В коммите нет текстовых изменений")
         self._wanted = None
         self.rtl.show_text("")
+        self.unseen.show_text("")
         self.diff.reset()
         if c.diff:
             self.diff.set_text(c.diff)
+        else:
+            self._compare()
         self.shown.show_view()
         self.body.show_view()
 
+    def _list_files(self, unshown: dict[str, str]) -> None:
+        assert self.commit is not None
+        rows, seen = [], set()
+        for i, f in enumerate(self.commit.files):
+            key = (f.path, i) if f.path in seen else f.path  # names that git could not tell us apart
+            seen.add(f.path)
+            badge = {t.ABSENT: "не показан", t.PARTLY: "не весь"}.get(unshown.get(f.path, ""), "")
+            rows.append(Row(key=key, title=t.path(f.path), full=t.path(f.path, t.FULL_MAX), chip=file_text(f), badge=badge, data=f))
+        if more := self.commit.files_omitted:
+            rows.append(Row(key=None, title=f"ещё {more}", header=True))
+        self.files.set_rows(rows)
+
+    def _compare(self) -> None:
+        """Whatever the reason, a change that is not on screen must not pass for a change that is not there."""
+        c = self.commit
+        if c is None:
+            return
+        found, unnamed = t.unshown(c.files, c.files_omitted, self.diff.sections, c.diff_truncated)
+        lines = [f"{t.path(name)}: {why}" for name, why in list(found.items())[:MOST_NAMES]]
+        if len(found) > MOST_NAMES:
+            lines.append(f"и ещё {len(found) - MOST_NAMES}, они отмечены в списке файлов")
+        if unnamed:
+            lines.append(f"и ещё {t.plural(unnamed, 'файл', 'файла', 'файлов')}, чьи имена не записаны")
+        self.unseen.show_text("\n".join(["Diff показывает не все изменения коммита:", *lines]) if lines else "")
+        self._list_files(found)
+
     def _filled(self) -> None:
+        self._compare()
         if self.diff.rtl_lines:
             self.rtl.show_text(f"Строк с буквами, которые пишутся справа налево: {self.diff.rtl_lines}. Они отмечены полосой "
                                "слева; порядок знаков в них может отличаться от настоящего.")
@@ -339,8 +370,15 @@ class CommitView(QWidget):
         file, commit = self._wanted, self.commit
         if file is None or commit is None:
             return
-        at = self.diff.sections.get(file.path)
-        if at is not None and at < self.diff.blockCount():
+        parts = [x.row for x in self.diff.sections if x.path == file.path]
+        at = parts[0] if parts else None
+        if len(parts) > 1 or sum(f.path == file.path for f in commit.files) > 1:
+            self._wanted = None
+            self.shown.show_message(
+                "Файлов с таким именем несколько",
+                "Их имена различаются только байтами, которые нельзя показать: какой раздел чей, неизвестно.",
+                "Показать весь diff", self.shown.show_view)
+        elif at is not None and at < self.diff.blockCount():
             self._wanted = None
             self.shown.show_view()
             self.diff.verticalScrollBar().setValue(at)

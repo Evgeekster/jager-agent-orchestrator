@@ -41,11 +41,12 @@ def fills(view):
     """The background at the right edge of every visible row, as the sign it stands for."""
     QApplication.processEvents()
     image = view.viewport().grab().toImage()
-    known = {theme.diff_fill(view.palette(), sign).name(): sign for sign in "+-@"}
+    known = {theme.diff_fill(view.palette(), sign).name(): sign for sign in "+-@="}
     out, block = [], view.document().begin()
     while block.isValid():
         y = int(view.blockBoundingGeometry(block).translated(view.contentOffset()).center().y())
-        out.append(known.get(image.pixelColor(image.width() - 5, y).name(), ""))
+        colours = {image.pixelColor(x, y).name() for x in range(image.width() - 30, image.width())}  # between the letters
+        out.append(next((sign for name, sign in known.items() if name in colours), ""))
         block = block.next()
     return out
 
@@ -100,7 +101,8 @@ HEAD = ["diff --git a/x.sql b/x.sql", "index 1..2 100644", "--- a/x.sql", "+++ b
 
 def test_diff_colours_follow_the_hunk_not_the_look_of_a_line(qapp):
     view = diff(*HEAD, "+++x; evil()", "--- drop table", " ctx", "+@@ no", "\\ No newline at end of file", *HEAD, "-old")
-    assert fills(view) == ["", "", "", "", "@", "+", "-", "", "+", "", "", "", "", "", "@", "-"]
+    assert fills(view) == [
+        "=", "=", "=", "=", "@", "+", "-", "", "+", "", "=", "=", "=", "=", "@", "-"]
 
 
 def test_the_rest_of_a_long_line_keeps_its_sign_and_colour(qapp):
@@ -112,7 +114,7 @@ def test_the_rest_of_a_long_line_keeps_its_sign_and_colour(qapp):
 def test_a_joined_secret_does_not_hide_the_next_file(qapp):
     """Hiding a private key makes one line of many, so the numbers in @@ no longer add up."""
     view = diff("diff --git a/k b/k", "@@ -0,0 +1,30 @@", "+***", "diff --git a/z b/z", "--- a/z", "+++ b/z", "@@ -1 +1 @@", "-a")
-    assert view.sections == {"k": 0, "z": 3} and fills(view)[3:] == ["", "", "", "@", "-"]
+    assert [(x.path, x.row) for x in view.sections] == [("k", 0), ("z", 3)] and fills(view)[3:] == ["=", "=", "=", "@", "-"]
 
 
 def test_lines_with_right_to_left_letters_are_marked(qapp):
@@ -130,7 +132,7 @@ def test_lines_with_right_to_left_letters_are_marked(qapp):
 @pytest.mark.parametrize("header,name", [
     ("diff --git a/x b/x", "x"), ("diff --git a/a b/a b/a b/a", "a b/a"), ("diff --git a/old b/new", None),
     ('diff --git "a/\\321\\204 \\"q\\".txt" "b/\\321\\204 \\"q\\".txt"', 'ф "q".txt'), ("diff --git a/ b/", ""),
-    ('diff --git "a/tab\\t1" "b/tab\\t1"', "tab\t1"), ("diff --git x", None),
+    ('diff --git "a/tab\\t1" "b/tab\\t1"', "tab\t1"), ('diff --git "a/x\\377.py" "b/x\\377.py"', "x\\xff.py"), ("diff --git x", None),
 ])
 def test_names_in_diff_headers(header, name):
     reader = t.DiffReader()
@@ -239,3 +241,27 @@ def test_the_wheel_changes_only_a_focused_box(ui, editable):
     ui.wait(spin.hasFocus)
     wheel(spin)
     assert spin.value() == 4
+
+
+def test_a_context_line_does_not_look_like_the_header_of_a_file(qapp):
+    view = diff(*HEAD, *(" " + x for x in HEAD), "+a")
+    assert fills(view)[:5] == ["=", "=", "=", "=", "@"] and fills(view)[5:10] == [""] * 5
+
+
+def test_rows_of_the_service_have_a_colour_of_their_own_in_a_log(qapp, monkeypatch):
+    from agent_orchestrator.app.widgets import ServiceRow
+
+    monkeypatch.setattr(widgets, "LOG_BLOCKS", 4)
+    log = LiveLog()
+    log.resize(400, 300)
+    log.show()
+    log.view.add_lines(["x"] * 4)
+    log.view.add_lines(["12:00:00 • готово", ServiceRow("12:00:00 • готово"), "после"])  # the first rows are dropped
+    fill(log.view)
+    image = log.view.viewport().grab().toImage()
+    fill_colour, seen, block = theme.tone(log.view.palette(), "info")[1].name(), [], log.view.document().begin()
+    while block.isValid():
+        y = int(log.view.blockBoundingGeometry(block).translated(log.view.contentOffset()).center().y())
+        seen.append(image.pixelColor(image.width() - 5, y).name() == fill_colour)
+        block = block.next()
+    assert seen == [False, False, True, False]

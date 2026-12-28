@@ -1,4 +1,6 @@
 """History, error context and the service screen."""
+import subprocess
+
 import pytest
 
 from agent_orchestrator.api import protocol as p
@@ -431,7 +433,7 @@ def test_quoted_names_are_found(ui):
     view = commit_view(ui, REAL + 'diff --git "a/\\321\\204.py" "b/\\321\\204.py"\n@@ -1 +1 @@\n+x\n', "auth.py", "ф.py")
     fill(view.diff)
     view.files.pick("ф.py")
-    assert not view.shown.message() and view.diff.sections["ф.py"] == 4
+    assert not view.shown.message() and [(x.path, x.row) for x in view.diff.sections][1] == ("ф.py", 4)
 
 
 def test_right_to_left_lines_of_a_commit_are_announced(ui):
@@ -527,3 +529,97 @@ def test_explicit_socket_can_reconnect_from_every_offline_state(host, make_ui):
     host.up()
     page.start.click()
     ui.wait(lambda: ui.store.online)
+
+
+# ---- what a diff does not show ----
+
+def test_files_whose_changes_are_not_shown_are_named(ui):
+    view = commit_view(ui, REAL + "diff --git a/k.pem b/k.pem\n@@ -0,0 +1,9 @@\n+***\n", "auth.py", "k.pem", "gone.py")
+    fill(view.diff)
+    text = view.unseen.text()
+    assert "gone.py: раздела нет" in text and "k.pem: показан не полностью" in text and "auth.py" not in text
+    assert view.unseen.isVisible()
+    view.files.pick("auth.py")
+    assert view.unseen.isVisible()
+    assert {r.key: r.badge for r in view.files.rows()} == {"auth.py": "", "k.pem": "не весь", "gone.py": "не показан"}
+
+
+def test_a_whole_diff_has_no_such_notice_and_an_empty_one_has(ui):
+    view = commit_view(ui, REAL, "auth.py")
+    fill(view.diff)
+    assert not view.unseen.text()
+    view = commit_view(ui, "", "auth.py")
+    assert "auth.py: раздела нет" in view.unseen.text()
+
+
+def test_the_last_file_of_a_truncated_diff_is_not_taken_for_whole(ui):
+    view = commit_view(ui, REAL + REAL.replace("auth", "b"), "auth.py", "b.py", truncated=True)
+    fill(view.diff)
+    assert "b.py: показан не полностью" in view.unseen.text() and "auth.py" not in view.unseen.text()
+
+
+def test_unnamed_files_that_are_not_shown_are_counted(ui):
+    from agent_orchestrator.app import text as t
+
+    two = [t.FileDiff("a", 0, 1, 0), t.FileDiff("b", 3, 1, 0)]
+    files = [CommitFile(path="a", added=1, deleted=0)]
+    assert t.unshown(files, 1, two, False) == ({}, 0)
+    assert t.unshown(files, 3, two, False) == ({}, 2)
+
+
+def test_names_that_look_the_same_are_never_chosen_between(ui):
+    same = REAL.replace("auth", "x\ufffd")
+    view = commit_view(ui, same + same.replace("pass", "evil()"), "x\ufffd.py", "x\ufffd.py")
+    fill(view.diff)
+    first, second = view.files.rows()
+    assert first.key != second.key and "<U+FFFD>" in first.title
+    for row in (first, second):
+        view.files.pick(row.key)
+        assert view.shown.message() == "Файлов с таким именем несколько"
+    assert not view.unseen.text()  # both are in the diff
+
+
+def test_a_short_last_section_still_reaches_the_top(ui):
+    view = commit_view(ui, REAL + " x\n" * 300 + REAL.replace("auth", "z"), "auth.py", "z.py")
+    fill(view.diff)
+    view.files.pick("z.py")
+    ui.pump(0.05)
+    assert view.diff.firstVisibleBlock().text() == "diff --git a/z.py b/z.py"
+
+
+def test_nothing_is_missed_in_the_diff_of_a_real_commit(ui, tmp_path):
+    """The two lists come from two commands of git: an ordinary commit must not raise an alarm."""
+    import os
+
+    from agent_orchestrator.app import text as t
+    from agent_orchestrator.workspace.git import HARDENED
+    from agent_orchestrator.workspace.workspace import DIFF
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *HARDENED, *args], cwd=tmp_path,
+                              check=True, capture_output=True).stdout.decode(errors="replace")
+
+    git("init", "-q")
+    old = {b"gone.txt": b"a\nb\n", b"mode.sh": b"x\n", b"crlf.txt": b"a\r\nb\r\n", b"moved.txt": b"1\n2\n3\n", b"bin": b"\0\1"}
+    new = {b"crlf.txt": b"a\nb\n", b"to/moved.txt": b"1\n2\n3\n", b"bin": b"\0\2", b"empty": b"", b"no newline": b"x", b'q"\t.py': b"-- a\n++ b\n@@\n",
+           "имя.py".encode(): b"diff --git a/x b/x\n", b"x\xff.py": b"1\n", b"cr": b"a\rb\n"}
+    root = os.fsencode(tmp_path)
+    for files in (old, new):
+        for name, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+            with open(os.path.join(root, name), "wb") as out:
+                out.write(data)
+        if files is new:
+            (tmp_path / "gone.txt").unlink()
+            (tmp_path / "moved.txt").unlink()
+            (tmp_path / "mode.sh").chmod(0o755)
+        git("add", "-A")
+        git("commit", "-qm", "x")
+    files = []
+    for row in filter(None, git(*DIFF, "--numstat", "-z", "HEAD~1", "HEAD", "--").split("\0")):
+        added, deleted, name = row.split("\t", 2)
+        files.append(CommitFile(path=name, added=None if added == "-" else int(added), deleted=None if deleted == "-" else int(deleted)))
+    assert len(files) == 12
+    view = commit_view(ui, git(*DIFF, "HEAD~1", "HEAD", "--"))
+    fill(view.diff)
+    assert t.unshown(files, 0, view.diff.sections, False) == ({}, 0)
