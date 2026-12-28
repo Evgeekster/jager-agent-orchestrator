@@ -71,6 +71,7 @@ retry_blocked(task)                            # tainted -> DEV; the engine also
 # Marking: the executor calls db.update_task(task.id, tainted=True), then returns StepResult(block_reason=...)
 
 # api/protocol.py, PROTOCOL_VERSION = 2; ServiceFacade gains
+list_checks(project_id) -> list[Check]   # check.list -> {"checks": [...]}; project.save replaces all checks
 get_attempt(attempt_id) -> AttemptDetail                                             # attempt.get
 read_events(attempt_id, from_seq, limit, file=None) -> EventPage(events, next_seq)   # attempt.events
 list_commits(task_id) -> list[CommitRecord]                                          # commit.list

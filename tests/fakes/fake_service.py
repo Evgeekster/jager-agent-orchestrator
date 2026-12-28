@@ -330,6 +330,10 @@ class FakeService(ServiceFacade):
         project = self._get(self.projects, project_id, "project")
         self.projects[project_id] = project.model_copy(update={"archived": True})
 
+    async def list_checks(self, project_id: int) -> list[Check]:
+        self._get(self.projects, project_id, "project")
+        return self.checks.get(project_id, [])
+
     async def list_agents(self, project_id: int) -> list[Agent]:
         self._get(self.projects, project_id, "project")
         return [a for a in self.agents.values() if a.project_id == project_id]

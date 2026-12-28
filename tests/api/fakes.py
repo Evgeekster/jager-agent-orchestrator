@@ -60,6 +60,10 @@ class FakeFacade:
     async def archive_project(self, project_id: int) -> None:
         self._rec("archive_project", project_id)
 
+    async def list_checks(self, project_id: int) -> list[Check]:
+        self._rec("list_checks", project_id)
+        return []
+
     async def list_agents(self, project_id: int) -> list[Agent]:
         self._rec("list_agents", project_id)
         return self.agents

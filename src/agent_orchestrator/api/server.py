@@ -127,6 +127,7 @@ class ApiServer:
             p.PROJECT_LIST: (_NoParams, self._project_list),
             p.PROJECT_SAVE: (_SaveProject, self._project_save),
             p.PROJECT_ARCHIVE: (_ProjectId, self._project_archive),
+            p.CHECK_LIST: (_ProjectId, self._check_list),
             p.AGENT_LIST: (_ProjectId, self._agent_list),
             p.AGENT_SAVE: (_SaveAgent, self._agent_save),
             p.TASK_LIST: (_ListTasks, self._task_list),
@@ -318,6 +319,9 @@ class ApiServer:
 
     async def _agent_list(self, a: _ProjectId) -> Any:
         return {"agents": await self.facade.list_agents(a.project_id)}
+
+    async def _check_list(self, a: _ProjectId) -> Any:
+        return {"checks": await self.facade.list_checks(a.project_id)}
 
     async def _agent_save(self, a: _SaveAgent) -> Any:
         return {"agent": await self.facade.save_agent(a.agent)}

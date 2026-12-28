@@ -189,6 +189,13 @@ async def test_add_task_needs_a_criterion(svc, git_remote):
     assert e.value.code == "not_found"
 
 
+async def test_list_checks_returns_the_saved_checks_in_order(svc, git_remote):
+    project = await setup_project(svc, git_remote, checks=["make lint", "make test"])
+    assert [c.command for c in await svc.list_checks(project.id)] == ["make lint", "make test"]
+    with pytest.raises(ApiError):
+        await svc.list_checks(999)
+
+
 async def test_save_project_validates_steps(svc, git_remote):
     bad = Project(name="x", repo="o/x", remote_url="/srv/git/x.git").model_copy(update={"enabled_steps": [Step.DEV]})
     with pytest.raises(ApiError) as e:

@@ -242,6 +242,15 @@ async def test_fake_saves_projects_and_agents(client, fake):
     assert [a["name"] for a in agents if a["role"] == "dev" and a["active"]] == ["dev-2"]
 
 
+async def test_saved_checks_can_be_read_back(client, fake):
+    project = (await client.call(p.PROJECT_LIST))["projects"][0]
+    checks = [{"project_id": 0, "position": i, "name": n, "command": f"make {n}"} for i, n in enumerate(("a", "b"))]
+    await client.call(p.PROJECT_SAVE, project=project, checks=checks)
+    got = (await client.call(p.CHECK_LIST, project_id=project["id"]))["checks"]
+    assert [(c["name"], c["command"]) for c in got] == [("a", "make a"), ("b", "make b")]
+    await rejects(client, p.NOT_FOUND, p.CHECK_LIST, project_id=999)
+
+
 async def test_fake_emits_a_live_log(client, sock, fake):
     attempt = fake.running_attempt().id
     have = (await fake.read_log(attempt, 0, 5000)).next_seq

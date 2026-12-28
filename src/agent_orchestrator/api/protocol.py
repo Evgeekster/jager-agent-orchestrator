@@ -38,6 +38,7 @@ MAX_REPLY_BYTES = 64 * 1024 * 1024
 PROJECT_LIST = "project.list"
 PROJECT_SAVE = "project.save"
 PROJECT_ARCHIVE = "project.archive"
+CHECK_LIST = "check.list"  # params: project_id -> {"checks": [Check, ...]} in run order
 AGENT_LIST = "agent.list"
 AGENT_SAVE = "agent.save"
 TASK_LIST = "task.list"
@@ -58,7 +59,7 @@ ERROR_CONTEXT = "error.context"  # finding_id -> ErrorContext
 SERVICE_STATUS = "service.status"  # -> ServiceStatus
 SERVICE_STOP = "service.stop"  # force=False -> {}
 METHODS = (
-    PROJECT_LIST, PROJECT_SAVE, PROJECT_ARCHIVE, AGENT_LIST, AGENT_SAVE, TASK_LIST, TASK_GET,
+    PROJECT_LIST, PROJECT_SAVE, PROJECT_ARCHIVE, CHECK_LIST, AGENT_LIST, AGENT_SAVE, TASK_LIST, TASK_GET,
     TASK_ADD, TASK_STOP, TASK_RESUME, TASK_RETRY, TASK_ERRORS, LOG_READ, SUBSCRIBE,
     ATTEMPT_GET, ATTEMPT_EVENTS, COMMIT_LIST, COMMIT_GET, HISTORY_LIST, ERROR_CONTEXT, SERVICE_STATUS, SERVICE_STOP,
 )
@@ -188,6 +189,7 @@ class ServiceFacade(Protocol):
     async def list_projects(self) -> list[Project]: ...
     async def save_project(self, project: Project, checks: list[Check]) -> Project: ...
     async def archive_project(self, project_id: int) -> None: ...
+    async def list_checks(self, project_id: int) -> list[Check]: ...
     async def list_agents(self, project_id: int) -> list[Agent]: ...
     async def save_agent(self, agent: Agent) -> Agent: ...
     async def list_tasks(

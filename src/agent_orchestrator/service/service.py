@@ -225,6 +225,10 @@ class Service:
         self._project(project_id)
         self.db.archive_project(project_id)
 
+    async def list_checks(self, project_id: int) -> list[Check]:
+        self._project(project_id)
+        return self.db.list_checks(project_id)
+
     async def list_agents(self, project_id: int) -> list[Agent]:
         self._project(project_id)
         return self.db.list_agents(project_id)

@@ -124,6 +124,7 @@ async def test_version_mismatch(tmp_path_factory):
 @pytest.mark.parametrize("method,params,call", [
     (p.PROJECT_LIST, {}, "list_projects"),
     (p.PROJECT_ARCHIVE, {"project_id": 1}, "archive_project"),
+    (p.CHECK_LIST, {"project_id": 1}, "list_checks"),
     (p.AGENT_LIST, {"project_id": 1}, "list_agents"),
     (p.TASK_LIST, {"state": "DEV"}, "list_tasks"),
     (p.TASK_GET, {"task_id": 3}, "get_task"),
