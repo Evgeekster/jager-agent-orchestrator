@@ -445,3 +445,21 @@ async def test_git_errors_redact_url_credentials(tmp_path):
         await git.run(["git", "-C", str(tmp_path), "ls-remote", "--", "https://alice:hunter2@127.0.0.1:9/x.git"])
     msg = str(e.value)
     assert "hunter2" not in msg and "alice" not in msg and "https://***@127.0.0.1:9/x.git" in msg
+
+
+async def test_blame_names_the_original_file_of_a_rename(workspace, project, task, snapshot, clone):
+    (clone.path / "old.txt").write_text("one\ntwo\nthree\n")
+    s1 = await workspace.checkpoint(project, task, make_attempt(41), snapshot, clone.base_commit)
+    (clone.path / "old.txt").rename(clone.path / "new.txt")
+    s2 = await workspace.checkpoint(project, task, make_attempt(42, 2), snapshot, s1)
+    got = await workspace.blame(project, task, s2, "new.txt", 2, {s1: 41, s2: 42})
+    assert (got.commit, got.origin_file) == (s1, "old.txt")
+    assert (await workspace.blame(project, task, s1, "old.txt", 2, {s1: 41})).origin_file is None
+
+
+def test_relative_path(tmp_path):
+    from agent_orchestrator.workspace.worktree import relative_path
+
+    for given, want in ((f"{tmp_path}/a/b.py", "a/b.py"), ("./a//b.py", "a/b.py"), ("a/../../x", None), ("/etc/passwd", None),
+                        (str(tmp_path), None), ("", None), (None, None), ("a\0b", None)):
+        assert relative_path(tmp_path, given) == want

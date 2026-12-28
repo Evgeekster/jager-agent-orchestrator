@@ -10,7 +10,7 @@ import shutil
 import signal
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,7 +35,7 @@ CLEAN_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ATTR_NOSYSTEM": "1",
     "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
 }
-HARDENED = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
+HARDENED = ("-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
 _HOST_ENV = ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "http_proxy", "https_proxy", "no_proxy",
              "all_proxy", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY")
 
@@ -113,13 +113,13 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
 
 def result_of(
     argv: Sequence[str], code: int, out: bytes | None, err: bytes | None, *, secrets: Sequence[str] = (),
-    check: bool = True,
+    check: bool = True, redact: Callable[[str], str] = lambda text: text,
 ) -> GitResult:
     """Decode what a finished git process said; with `check` a non-zero exit code raises GitError."""
     result = GitResult(code, (out or b"").decode(errors="replace"), (err or b"").decode(errors="replace"))
     if check and result.code != 0:
-        detail = scrub(result.err.strip() or result.out.strip(), secrets)[-ERROR_MAX:]
-        raise GitError(scrub(f"{' '.join(argv[:6])} failed with exit code {result.code}: {detail}", secrets))
+        detail = redact(scrub(result.err.strip() or result.out.strip(), secrets))[-ERROR_MAX:]
+        raise GitError(redact(scrub(f"{' '.join(argv[:6])} failed with exit code {result.code}: {detail}", secrets)))
     return result
 
 
@@ -129,6 +129,7 @@ async def run(
     env: dict[str, str] | None = None,
     secrets: Sequence[str] = (),
     check: bool = True,
+    redact: Callable[[str], str] = lambda text: text,
 ) -> GitResult:
     """Run a service-side command outside the sandbox: never on a clone."""
     try:
@@ -146,4 +147,4 @@ async def run(
             raise
     except OSError as e:
         raise GitError(scrub(f"cannot run {argv[0]}: {e}", secrets)) from None
-    return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check)
+    return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check, redact=redact)

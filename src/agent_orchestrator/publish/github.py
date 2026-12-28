@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 
+from agent_orchestrator.security.redact import Redactor
 from agent_orchestrator.workspace.githost import PullRequest
 
 API = "https://api.github.com"
+MESSAGE_MAX = 500
 
 
 class GitHostError(RuntimeError):
@@ -14,7 +18,8 @@ class GitHostError(RuntimeError):
 
 
 class GitHubHost:
-    def __init__(self, token: str, client: httpx.AsyncClient) -> None:
+    def __init__(self, token: str, client: httpx.AsyncClient, redact: Callable[[str], str] | None = None) -> None:
+        self._redact = redact or Redactor([token]).redact
         self._token = token
         self._client = client
 
@@ -32,9 +37,8 @@ class GitHubHost:
             try:
                 message = str(resp.json().get("message", ""))
             except (ValueError, AttributeError):
-                message = resp.text[:200]
-            if self._token:
-                message = message.replace(self._token, "***")
+                message = resp.text
+            message = self._redact(message)[:MESSAGE_MAX]
             raise GitHostError(f"GitHub {method} {path} returned {resp.status_code}: {message}")
         try:
             return resp.json()

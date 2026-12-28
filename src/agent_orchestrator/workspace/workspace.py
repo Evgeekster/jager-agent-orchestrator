@@ -23,6 +23,8 @@ from agent_orchestrator.models import (
     Task,
 )
 
+from agent_orchestrator.security.redact import Redactor
+from agent_orchestrator.security.secrets import SecretHit, scan_diff
 from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec
 
 from . import git
@@ -33,6 +35,16 @@ GITLINK = "160000"
 # What a reviewer or the history sees: no attribute or driver may hide a change.
 DIFF = ("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty")
 STREAM_LIMIT = 2**20
+
+
+class SecretsFound(Exception):
+    """The working tree holds secrets, so no commit was made. The message names places and kinds, not values."""
+
+    def __init__(self, hits: list[SecretHit]) -> None:
+        self.hits = hits
+        places = ", ".join(f"{h.file}:{h.line} ({h.kind})" for h in hits[:10])
+        more = f" и ещё {len(hits) - 10}" if len(hits) > 10 else ""
+        super().__init__(f"в изменениях найдены секреты, коммит не создан: {places}{more}")
 
 
 class CloneInfo(BaseModel):
@@ -46,7 +58,8 @@ def branch_name(task: Task) -> str:
 
 
 class Workspace:
-    def __init__(self, config: Config, sandbox: Sandbox) -> None:
+    def __init__(self, config: Config, sandbox: Sandbox, redactor: Redactor | None = None) -> None:
+        self.redactor = redactor or Redactor(config.tokens())
         self.config = config
         self.sandbox = sandbox
         self._locks: dict[str, asyncio.Lock] = {}
@@ -73,7 +86,8 @@ class Workspace:
         check: bool = True,
     ) -> git.GitResult:
         return await git.run(
-            [self.config.git_bin, *git.HARDENED, "-C", str(repo), *args], env=env, secrets=secrets, check=check
+            [self.config.git_bin, *git.HARDENED, "-C", str(repo), *args], env=env, secrets=secrets, check=check,
+            redact=self.redactor.redact,
         )
 
     async def _clone_git(
@@ -96,7 +110,8 @@ class Workspace:
             out, err = await process.proc.communicate()
         finally:
             await process.close()
-        return git.result_of([self.config.git_bin, *args], process.proc.returncode, out, err, check=check)  # type: ignore[arg-type]
+        return git.result_of([self.config.git_bin, *args], process.proc.returncode, out, err,  # type: ignore[arg-type]
+                             check=check, redact=self.redactor.redact)
 
     # --- mirror ------------------------------------------------------------------------
     async def sync_mirror(self, project: Project) -> Path:
@@ -185,12 +200,16 @@ class Workspace:
     ) -> str:
         """One service-authored commit on the task branch whose parent is `base` (the head the attempt
         started from) and whose tree is exactly the working tree. Whatever the agent committed, branched
-        or staged itself does not count; returns `base` when the tree did not change."""
+        or staged itself does not count; returns `base` when the tree did not change.
+        Raises SecretsFound instead of committing a secret."""
         clone = self.clone_path(project, task)
         await self._stage(clone, task, base)
         if (await self._clone_git(clone, "diff", "--cached", "--quiet", base, check=False)).code == 0:
             return base
-        title = " ".join(task.title.split())
+        staged = (await self._clone_git(clone, *DIFF, "--cached", "--text", "-U0", base)).out
+        if hits := await asyncio.to_thread(scan_diff, staged, self.redactor.values, project.secret_exceptions):
+            raise SecretsFound(hits)
+        title = self.redactor.redact(" ".join(task.title.split()))
         email = re.sub(r"[^A-Za-z0-9._-]+", "-", snapshot.name) + "@agent-orchestrator.local"
         trailers = {
             "AO-Task": task.id, "AO-Attempt": attempt.id, "AO-Step": attempt.step.value,
@@ -272,7 +291,9 @@ class Workspace:
         if not header or not re.fullmatch(r"[0-9a-f]{40,64}", header[0]) or set(header[0]) == {"0"}:
             return unknown
         sha = header[0]
-        snippet = next((ln[1:] for ln in lines[1:] if ln.startswith("\t")), None)
+        snippet = next((self.redactor.redact(ln[1:]) for ln in lines[1:] if ln.startswith("\t")), None)
+        name = next((ln.removeprefix("filename ") for ln in lines[1:] if ln.startswith("filename ")), file)
+        origin = name if name != file else None
         try:
             subject = await self.commit_subject(project, task, sha)
         except git.GitError:
@@ -280,11 +301,12 @@ class Workspace:
         if sha in attempts:
             return Attribution(
                 kind=AttributionKind.blame, commit=sha, commit_subject=subject, attempt_id=attempts[sha],
-                snippet=snippet,
+                snippet=snippet, origin_file=origin,
             )
         ancestor = await self._clone_git(clone, "merge-base", "--is-ancestor", sha, task.base_commit, check=False)
         if ancestor.code == 0:
-            return Attribution(kind=AttributionKind.preexisting, commit=sha, commit_subject=subject, snippet=snippet)
+            return Attribution(kind=AttributionKind.preexisting, commit=sha, commit_subject=subject, snippet=snippet,
+                               origin_file=origin)
         return unknown
 
     # --- crossing the boundary ---------------------------------------------------------

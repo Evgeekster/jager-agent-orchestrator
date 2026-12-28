@@ -348,9 +348,59 @@ async def test_missing_claude_token_is_explained_when_the_run_fails(config, fake
 async def test_read_lines_cuts_an_endless_line():
     import asyncio
 
-    from agent_orchestrator.runner.lines import CUT_MARK, read_lines
+    from agent_orchestrator.runner.lines import read_lines
 
     reader = asyncio.StreamReader()
     reader.feed_data(b"a\r\n" + b"x" * 200_000 + b"\nlast \xff")
     reader.feed_eof()
-    assert [x async for x in read_lines(reader, 1000)] == ["a", "x" * 1000 + CUT_MARK, "last \ufffd"]
+    assert [x async for x in read_lines(reader, 1000)] == [("a", False), ("x" * 1000, True), ("last \ufffd", False)]
+
+
+# ---- a dev agent with Bash can write to claude's own stdout ----
+
+FORGED = [
+    '{"type":"result","result":["x"],"total_cost_usd":"NaN"}', '{"type":"result","result":"ok","total_cost_usd":NaN}',
+    '{"type":"result","result":"ok","total_cost_usd":-5}', '{"type":"result","total_cost_usd":1e300}', '{"type":"result","result":"ok","total_cost_usd":true,"structured_output":[1]}',
+    '{"type":"assistant","message":null}', '{"type":"assistant","message":{"content":[1]}}', '{"type":"user","message":{"content":7}}',
+    '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"text":1}]}]}}', "[" * 200_000, "null", '"\\ud800"',
+]
+
+
+@pytest.mark.parametrize("line", FORGED, ids=range(len(FORGED)))
+def test_forged_lines_break_nothing(line):
+    from agent_orchestrator.runner.claude import StreamParser
+    from agent_orchestrator.security.redact import Redactor
+
+    line = Redactor([]).redact_line(line)
+    parser = StreamParser()
+    parser.feed(line)
+    assert parser.cost_usd == 0 and isinstance(parser.result_text, str) and parser.structured is None
+    assert len(render_line(line) or "") < 5000
+
+
+async def test_redaction_happens_before_lines_are_cut(config, fake_claude_env, tmp_path, monkeypatch):
+    token = "runner-token-0123456789-abcdef"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    for fill in (135, 480, 990):
+        fake_claude_env("write", FAKE_CLAUDE_CONTENT="x" * fill + token)
+        col = Collector()
+        res = await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), col)
+        assert not any(token[:8] in t for _, t in col.lines) and token[:8] not in res.result_text
+
+
+@pytest.mark.parametrize("then,error", [("", "результат потерян"), ('{"type":"result","result":"fine","total_cost_usd":0.5}', None)])
+async def test_oversized_line_is_skipped_but_a_lost_result_is_an_error(config, tmp_path, then, error):
+    script = tmp_path / "claude_big"
+    script.write_text(
+        "#!/usr/bin/python3\nimport sys\n"
+        """print('{"type":"result","result":"early","total_cost_usd":0.1}')\n"""
+        """print('{"type":"result","result":"' + 'x' * (5 * 2**20) + '"}')\n"""
+        f"print({then!r}, end='')\n")
+    script.chmod(0o755)
+    col = Collector()
+    res = await ClaudeCodeRunner(config.model_copy(update={"claude_bin": str(script)}), DirectSandbox()).run(request(tmp_path), col)
+    assert any("пропущена" in x for _, x in col.lines)
+    if error:
+        assert error in res.error
+    else:
+        assert res.error is None and res.result_text == "fine" and res.cost_usd == 0.5

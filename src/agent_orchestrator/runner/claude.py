@@ -11,7 +11,8 @@ from pathlib import Path
 
 from agent_orchestrator.models import Config, LogStream, Role
 from agent_orchestrator.runner.base import EventCallback, LineCallback, RunRequest, RunResult
-from agent_orchestrator.runner.lines import read_lines
+from agent_orchestrator.runner.lines import CUT_MARK, read_lines
+from agent_orchestrator.security.redact import Redactor
 from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec, sandbox_failure
 from agent_orchestrator.sandbox.bwrap import HOME
 
@@ -21,7 +22,8 @@ READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 KILL_GRACE_S = 5.0
 CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
-MAX_LINE = 64 * 1024 * 1024  # a single stream-json line (e.g. a big tool result) can be large
+MAX_LINE = 4 * 1024 * 1024  # bytes of one stream-json line; parsing a longer one costs too much memory
+MAX_COST_USD = 10_000.0  # of one run; more is not a cost
 RAW_LINE_MAX = 4000  # a line that is not stream-json, shown as it is
 TOOL_RESULT_MAX = 500
 TOOL_INPUT_MAX = 150
@@ -96,10 +98,19 @@ def _tool_result_text(content: object) -> str:
 
 
 def render_line(line: str) -> str | None:
-    """Short human-readable text for one stdout line; None to drop it; unknown lines verbatim."""
+    """Short human-readable text for one stdout line; None to drop it; unknown lines verbatim.
+
+    The lines are not trusted: a program the dev agent starts can write to this stream."""
+    try:
+        return _render(line)
+    except (AttributeError, TypeError, KeyError, RecursionError):  # not the shape claude writes
+        return _short(line, RAW_LINE_MAX)
+
+
+def _render(line: str) -> str | None:
     try:
         d = json.loads(line)
-    except json.JSONDecodeError:
+    except ValueError:
         return _short(line, RAW_LINE_MAX)
     if not isinstance(d, dict):
         return _short(line, RAW_LINE_MAX)
@@ -133,7 +144,11 @@ def render_line(line: str) -> str | None:
 
 
 class StreamParser:
-    """Collects the final `result` line of a stream-json run."""
+    """Collects the final `result` line of a stream-json run.
+
+    For a dev agent it is a claim, not a fact: with Bash the agent can write to claude's own stdout. It can lie
+    about the summary and the cost, nothing else: the commit comes from the working tree, the exit code from the
+    process. Read-only roles have no Bash, so their findings cannot be forged this way."""
 
     def __init__(self) -> None:
         self.result_text = ""
@@ -141,26 +156,33 @@ class StreamParser:
         self.structured: dict | None = None
         self.is_error = False
         self.seen_result = False
+        self.lost_line = False  # an oversized line came after the last result: it may have been the real one
+
+    def skipped(self) -> None:
+        self.lost_line = True
 
     def feed(self, line: str) -> None:
         try:
             d = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return
         if not isinstance(d, dict) or d.get("type") != "result":
             return
-        self.seen_result = True
-        self.result_text = d.get("result") or ""
-        self.cost_usd = float(d.get("total_cost_usd") or 0.0)
+        self.seen_result, self.lost_line = True, False
+        text, cost = d.get("result"), d.get("total_cost_usd")
+        self.result_text = text if isinstance(text, str) else ""
+        valid = isinstance(cost, (int, float)) and not isinstance(cost, bool) and 0 <= cost <= MAX_COST_USD  # false for NaN too
+        self.cost_usd = float(cost) if valid else 0.0
         self.is_error = bool(d.get("is_error"))
         structured = d.get("structured_output")
         self.structured = structured if isinstance(structured, dict) else None
 
 
 class ClaudeCodeRunner:
-    def __init__(self, config: Config, sandbox: Sandbox, kill_grace_s: float = KILL_GRACE_S) -> None:
+    def __init__(self, config: Config, sandbox: Sandbox, redactor: Redactor | None = None, kill_grace_s: float = KILL_GRACE_S) -> None:
         self._config = config
         self._sandbox = sandbox
+        self._redactor = redactor or Redactor(config.tokens())
         self._grace = kill_grace_s
 
     async def run(
@@ -194,13 +216,18 @@ class ClaudeCodeRunner:
                 pass  # the child exited without reading its prompt; its exit status says why
 
         async def pump(stream: asyncio.StreamReader, kind: LogStream) -> None:
-            async for line in read_lines(stream, MAX_LINE):
-                if kind is LogStream.stdout:
+            hide = self._redactor.line_filter()
+            async for raw, cut in read_lines(stream, MAX_LINE):  # redacted before anything cuts, parses or keeps it
+                if kind is LogStream.stdout and cut:
+                    parser.skipped()
+                    text = f"строка вывода claude длиннее {MAX_LINE // 2**20} МБ пропущена"
+                elif kind is LogStream.stdout:
+                    line = self._redactor.redact_line(raw)
                     parser.feed(line)
                     text = render_line(line)
                 else:
-                    stderr_tail.append(line)
-                    text = line
+                    text = hide(raw) + (CUT_MARK if cut else "")
+                    stderr_tail.append(text)
                 if text is not None:
                     await on_line(kind, text)
 
@@ -237,6 +264,8 @@ class ClaudeCodeRunner:
         elif exit_code != 0:
             tail = "\n".join(stderr_tail)
             error = f"exit code {exit_code}" + (f": {tail}" if tail else "")
+        elif parser.lost_line:
+            error = f"последняя строка ответа claude длиннее {MAX_LINE // 2**20} МБ, результат потерян"
         elif parser.is_error:
             error = f"claude reported an error: {parser.result_text}"
         elif not parser.seen_result:

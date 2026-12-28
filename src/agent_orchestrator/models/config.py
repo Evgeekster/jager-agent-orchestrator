@@ -65,5 +65,8 @@ class Config(BaseModel):
     def telegram_token(self) -> str | None:
         return os.environ.get("AO_TELEGRAM_TOKEN") or None
 
+    def tokens(self) -> list[str]:
+        return [t for t in (self.github_token(), self.telegram_token(), self.claude_token()) if t]
+
     def claude_token(self) -> str | None:
         return os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or None

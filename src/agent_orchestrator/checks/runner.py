@@ -21,7 +21,7 @@ from agent_orchestrator.models import (
 )
 from agent_orchestrator.models.entities import DETAIL_MAX
 from agent_orchestrator.runner.base import LineCallback
-from agent_orchestrator.runner.lines import read_lines
+from agent_orchestrator.runner.lines import CUT_MARK, read_lines
 from agent_orchestrator.sandbox.base import Profile, SandboxError, SandboxSpec, sandbox_failure
 from agent_orchestrator.workspace.workspace import Workspace
 from agent_orchestrator.workspace.worktree import is_plain_path
@@ -29,8 +29,10 @@ from agent_orchestrator.workspace.worktree import is_plain_path
 KILL_WAIT_S = 5.0
 MAX_LINE = 256 * 1024
 TAIL_LINES = 200
-_TRACEBACK = re.compile(r'File "([^"]+)", line (\d+)')
-_PATH_LINE = re.compile(r"^([^\s:\"'()]+\.\w+):(\d+):", re.MULTILINE)
+LINE_MAX = 2**31 - 1
+PROTECTED_MAX = 20  # findings listed one by one; the rest is a number
+_TRACEBACK = re.compile(r'File "([^"]+)", line (\d{1,10})\b')
+_PATH_LINE = re.compile(r"^([^\s:\"'()]+\.\w+):(\d{1,10}):", re.MULTILINE)
 
 
 def _inside(path: str, root: Path | None) -> str | None:
@@ -54,10 +56,10 @@ def extract_location(output: str, root: Path | None = None) -> tuple[str, int] |
     """Best effort: innermost traceback frame inside the clone, else the first `path:N:` line."""
     frames = [(f, int(n)) for f, n in _TRACEBACK.findall(output)]
     for f, n in reversed(frames):
-        if (rel := _inside(f, root)) is not None:
+        if 1 <= n <= LINE_MAX and (rel := _inside(f, root)) is not None:
             return rel, n
     for m in _PATH_LINE.finditer(output):
-        if (rel := _inside(m.group(1), root)) is not None:
+        if 1 <= int(m.group(2)) <= LINE_MAX and (rel := _inside(m.group(1), root)) is not None:
             return rel, int(m.group(2))
     return None
 
@@ -73,7 +75,10 @@ async def _run_check(
     """-> (exit code, timed out, output tail). Raises SandboxError: then the check says nothing about the code."""
     tail: deque[str] = deque(maxlen=TAIL_LINES)
 
+    hide = workspace.redactor.line_filter()
+
     async def emit(stream: LogStream, text: str) -> None:
+        text = hide(text)  # before the tail is cut
         if stream is not LogStream.system:
             tail.append(text)
         if on_line is not None:
@@ -90,8 +95,8 @@ async def _run_check(
     proc = process.proc
 
     async def pump() -> None:
-        async for line in read_lines(proc.stdout, MAX_LINE):  # type: ignore[arg-type]
-            await emit(LogStream.stdout, line)
+        async for line, cut in read_lines(proc.stdout, MAX_LINE):  # type: ignore[arg-type]
+            await emit(LogStream.stdout, line + CUT_MARK if cut else line)
 
     work = asyncio.gather(pump(), proc.wait())
     try:
@@ -136,12 +141,18 @@ async def run_checks(
             severity=Severity.high, title=check.name, scenario=scenario, detail=output or None,
             file=loc[0] if loc else None, line=loc[1] if loc else None,
         ))
-    for path in await workspace.changed_files(project, task, head):
-        if is_protected(path, project.protected_paths):
-            findings.append(FindingIn(
-                severity=Severity.high, title=f"изменён защищённый путь {path}",
-                scenario="задача не должна менять защищённые пути проекта", file=path,
-            ))
+    changed = await workspace.changed_files(project, task, head)
+    protected = [path for path in changed if is_protected(path, project.protected_paths)]
+    for path in protected[:PROTECTED_MAX]:
+        findings.append(FindingIn(
+            severity=Severity.high, title=f"изменён защищённый путь {path}",
+            scenario="задача не должна менять защищённые пути проекта", file=path,
+        ))
+    if (more := len(protected) - PROTECTED_MAX) > 0:
+        findings.append(FindingIn(
+            severity=Severity.high, title=f"изменены и другие защищённые пути: ещё {more}",
+            scenario="задача не должна менять защищённые пути проекта",
+        ))
     if findings:
         return StepResult(outcome=Outcome.fail, summary=f"проверки не пройдены: {len(findings)}", findings=findings)
     return StepResult(outcome=Outcome.ok, summary=f"все проверки пройдены ({len(checks)})")

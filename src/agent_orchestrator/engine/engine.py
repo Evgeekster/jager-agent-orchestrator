@@ -27,6 +27,8 @@ from agent_orchestrator.models import (
     retry_blocked,
 )
 
+from agent_orchestrator.security.redact import Redactor
+
 from .events import EventBus
 from .executors import StepContext, StepExecutor
 
@@ -77,6 +79,7 @@ class Engine:
         poll_interval: float = 1.0,
         agentless_timeout_s: float = AGENTLESS_TIMEOUT_S,
         agent_timeout_margin_s: float = AGENT_TIMEOUT_MARGIN_S,
+        redactor: Redactor | None = None,
         on_recover: Callable[[Task], Awaitable[None] | None] | None = None,
     ) -> None:
         self.db = db
@@ -86,6 +89,7 @@ class Engine:
         self.agentless_timeout_s = agentless_timeout_s
         self.agent_timeout_margin_s = agent_timeout_margin_s
         self.on_recover = on_recover
+        self.redactor = redactor or Redactor([])
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
 
@@ -163,7 +167,10 @@ class Engine:
     ) -> Task:
         self._publish_attempt(attempt)
 
+        hide = {stream: self.redactor.line_filter() for stream in LogStream}
+
         async def on_line(stream: LogStream, text: str) -> None:
+            text = hide[stream](text).encode("utf-8", "replace").decode("utf-8")  # lone surrogates cannot be stored
             line = self.db.append_log(attempt.id, stream, text)
             if line is not None:
                 self.bus.publish(LOG, line)
@@ -220,6 +227,7 @@ class Engine:
 
     def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
         step = Step(task.state.value)
+        result = self.redactor.model(result)  # everything a step says is stored from here
         if result.head_commit and step != Step.DEV and result.head_commit != task.head_commit:
             result = StepResult(
                 outcome=Outcome.crash, cost_usd=result.cost_usd,

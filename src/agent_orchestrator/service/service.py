@@ -52,6 +52,7 @@ from agent_orchestrator.runner.claude import ClaudeCodeRunner
 from agent_orchestrator.sandbox.base import Sandbox, SandboxError
 from agent_orchestrator.sandbox.bwrap import resolve_ro_paths
 from agent_orchestrator.sandbox.runner import BwrapSandbox
+from agent_orchestrator.security.redact import Redactor
 from agent_orchestrator.workspace.git import GitError, remote_url_problem
 from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
@@ -84,12 +85,13 @@ class Service:
         notifier_factory: NotifierFactory | None = None,
     ) -> None:
         self.config = config
+        self.redactor = Redactor(config.tokens())  # before the database: its store redacts as well
         self.db = Database(config.db_path, log_cap_bytes=config.log_cap_bytes)
         self.bus = EventBus(queue_size=config.client_queue_max)
         self.private_dirs = [config.db_path.parent, config.clone_root, config.mirror_root, config.socket_path.parent]
         self.sandbox = sandbox or BwrapSandbox(self.private_dirs)
-        self.workspace = Workspace(config, self.sandbox)
-        self.runner = runner or ClaudeCodeRunner(config, self.sandbox)
+        self.workspace = Workspace(config, self.sandbox, self.redactor)
+        self.runner = runner or ClaudeCodeRunner(config, self.sandbox, self.redactor)
         self.outbox_interval_s = OUTBOX_INTERVAL_S
         self._http: httpx.AsyncClient | None = None
         self._githost_factory = githost_factory or self._default_githost
@@ -103,6 +105,7 @@ class Service:
         self.engine = Engine(
             self.db, self.executors, self.bus,
             poll_interval=config.poll_interval_s, on_recover=self._on_recover,
+            redactor=self.redactor,
         )
         self.api = ApiServer(config.socket_path, self, self.bus)
         self.outbox = OutboxDispatcher(self.db, self._notifier_for)
@@ -120,7 +123,7 @@ class Service:
                 raise ValueError('githost = "fake-file" requires fake_githost_path')
             return FileGitHost(self.config.fake_githost_path)
         token = self.config.github_token()
-        return GitHubHost(token, self._client()) if token else None
+        return GitHubHost(token, self._client(), self.redactor.redact) if token else None
 
     def _default_notifier(self, project: Project) -> Notifier | None:
         token = self.config.telegram_token()
@@ -211,6 +214,8 @@ class Service:
         if project.id is not None and self.db.get_project(project.id) is None:
             raise ApiError("not_found", f"project {project.id} not found")
         try:
+            project = self.redactor.known_model(project)
+            checks = [self.redactor.known_model(c) for c in checks]
             saved = self.db.save_project(project)
             self.db.save_checks(saved.id, [c.model_copy(update={"project_id": saved.id}) for c in checks])  # type: ignore[arg-type]
         except sqlite3.IntegrityError as e:
@@ -232,7 +237,7 @@ class Service:
     async def save_agent(self, agent: Agent) -> Agent:
         self._project(agent.project_id)
         try:
-            return self.db.save_agent(agent)
+            return self.db.save_agent(self.redactor.known_model(agent))
         except sqlite3.IntegrityError as e:
             raise ApiError("validation_error", f"агент не сохранён: {e}") from None
 
@@ -255,9 +260,9 @@ class Service:
             raise ApiError("validation_error", "нужен хотя бы один критерий приёмки")
         if not title.strip():
             raise ApiError("validation_error", "нужен заголовок задачи")
-        task = self.db.add_task(
+        task = self.db.add_task(self.redactor.known_model(
             Task(project_id=project_id, title=title.strip(), description=description, acceptance_criteria=criteria)
-        )
+        ))
         self.bus.publish(TASK_CHANGED, task)
         return task
 

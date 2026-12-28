@@ -43,6 +43,16 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def relative_path(clone: Path, path: str | None) -> str | None:
+    """A path as an agent wrote it, relative to the repository; None if it is not inside."""
+    if not path or "\0" in path or len(path) > 4096:
+        return None
+    norm = os.path.normpath(path)
+    if os.path.isabs(norm):
+        norm = os.path.relpath(norm, clone)
+    return None if norm in (".", "..") or norm.startswith("../") else norm
+
+
 def is_plain_path(root: Path, rel: str) -> bool:
     """`rel` names something in `root` and no component on the way to it is a symlink."""
     path = root

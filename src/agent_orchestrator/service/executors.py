@@ -16,6 +16,7 @@ from agent_orchestrator.models import (
     FindingIn,
     FindingStatus,
     Outcome,
+    Severity,
     Step,
     StepResult,
     Task,
@@ -24,10 +25,15 @@ from agent_orchestrator.publish import publish
 from agent_orchestrator.review.findings import ReviewParseError, parse_findings, review_outcome
 from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, build_dev_prompt, build_review_prompt
 from agent_orchestrator.runner.base import AgentRunner, RunRequest, RunResult
+from agent_orchestrator.security.secrets import SecretHit
 from agent_orchestrator.workspace.githost import GitHost
-from agent_orchestrator.workspace.workspace import Workspace
+from agent_orchestrator.workspace.workspace import SecretsFound, Workspace
+from agent_orchestrator.workspace.worktree import relative_path
 
 NO_GITHUB_TOKEN = "нет токена GitHub"
+SECRET = "secret"  # FindingBase.category of a leaked secret
+SECRETS_MAX = 20
+LINE_MAX = 2**31 - 1
 
 
 def _crash(error: str, cost: float = 0.0) -> StepResult:
@@ -38,6 +44,26 @@ def _run_error(res: RunResult) -> str | None:
     if res.timed_out:
         return res.error or "агент превысил таймаут"
     return res.error
+
+
+def _secret_findings(hits: list[SecretHit]) -> list[FindingIn]:
+    """Found before the commit: they tell the next DEV attempt what to remove. Never the value."""
+    shown = [FindingIn(
+        severity=Severity.critical, category=SECRET, title=f"секрет в изменениях: {h.kind}", file=h.file,
+        line=h.line or None, scenario="значение попало бы в историю ветки и в публичный PR; коммит не создан",
+    ) for h in hits[:SECRETS_MAX]]
+    if (more := len(hits) - SECRETS_MAX) > 0:
+        shown.append(FindingIn(severity=Severity.critical, category=SECRET, title=f"секреты в изменениях: ещё {more}",
+                               scenario="значения попали бы в историю ветки и в публичный PR; коммит не создан"))
+    return shown
+
+
+def _normalise(clone: Path, findings: list[FindingIn]) -> None:
+    """Agents may name files by the clone's absolute path and lines that do not fit the database."""
+    for f in findings:
+        f.file = relative_path(clone, f.file)
+        if f.file is None or f.line is None or not 1 <= f.line <= LINE_MAX:
+            f.line = None
 
 
 def _tool_paths(ctx: StepContext) -> list[Path]:
@@ -95,7 +121,12 @@ class DevExecutor(_Base):
         res = await self.runner.run(request, ctx.log)
         if (error := _run_error(res)) is not None:
             return _crash(error, res.cost_usd)
-        commit = await self.workspace.checkpoint(ctx.project, task, ctx.attempt, snapshot, base)
+        try:
+            commit = await self.workspace.checkpoint(ctx.project, task, ctx.attempt, snapshot, base)
+        except SecretsFound as e:
+            return StepResult(
+                outcome=Outcome.crash, error=str(e), cost_usd=res.cost_usd, findings=_secret_findings(e.hits)
+            )
         self.db.set_attempt_commits(ctx.attempt.id, base, commit)  # type: ignore[arg-type]
         fixed = [f.id for f in ctx.findings if f.severity.blocking and f.id is not None]
         self.db.set_findings_status(fixed, FindingStatus.fixed)
@@ -161,6 +192,7 @@ class ReviewExecutor(_Base):
             findings = parse_findings(res)
         except ReviewParseError as e:
             return _crash(f"ревьюер вернул непонятный ответ: {e}", res.cost_usd)
+        _normalise(request.cwd, findings)
         attempts = self._attempt_commits(task)
         for f in findings:  # before any later DEV round changes the clone
             f.attribution = await self._attribute(ctx, task, f, reviewed, attempts)

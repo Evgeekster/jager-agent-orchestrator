@@ -6,21 +6,21 @@ import asyncio
 from collections.abc import AsyncIterator
 
 CHUNK = 64 * 1024
-CUT_MARK = " ...[строка обрезана]"
+CUT_MARK = " ...[строка обрезана]"  # for whoever shows a cut line
 
 
-async def read_lines(stream: asyncio.StreamReader, max_line: int) -> AsyncIterator[str]:
-    """Decoded lines without their ends; the rest of a line longer than `max_line` bytes is dropped, marked."""
+async def read_lines(stream: asyncio.StreamReader, max_line: int) -> AsyncIterator[tuple[str, bool]]:
+    """(line without its end, was it cut); what a line has beyond `max_line` bytes is dropped, never buffered."""
     parts: list[bytes] = []
     size = 0
     cut = False
 
-    def take() -> str:
+    def take() -> tuple[str, bool]:
         nonlocal size, cut
-        text = b"".join(parts).decode("utf-8", errors="replace").rstrip("\r") + (CUT_MARK if cut else "")
+        line = b"".join(parts).decode("utf-8", errors="replace").rstrip("\r"), cut
         parts.clear()
         size, cut = 0, False
-        return text
+        return line
 
     while chunk := await stream.read(CHUNK):
         *ended, rest = chunk.split(b"\n")

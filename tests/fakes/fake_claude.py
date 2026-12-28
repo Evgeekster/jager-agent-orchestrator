@@ -142,6 +142,18 @@ def run_ok(edit=False, structured=None):
     return 0
 
 
+def run_write():
+    """Write FAKE_CLAUDE_CONTENT into settings.py and say so, as the Write tool does."""
+    t = Templates()
+    emit_preamble(t)
+    content = os.environ.get("FAKE_CLAUDE_CONTENT", "")
+    Path("settings.py").write_text(content + "\n")
+    tool_call(t, "Write", {"file_path": os.path.abspath("settings.py"), "content": content})
+    sys.stderr.write(content + "\n")
+    emit_result(t, "wrote " + content)
+    return 0
+
+
 def run_slow():
     t = Templates()
     emit_preamble(t)
@@ -226,6 +238,8 @@ def run(scenario, state_dir=None):
         return run_switch_branch()
     if scenario == "set_base":
         return run_set_base()
+    if scenario == "write":
+        return run_write()
     if scenario == "leave_child":
         return run_leave_child(state_dir)
     if scenario == "ok":

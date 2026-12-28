@@ -34,7 +34,8 @@ async def publish(
         pr = await githost.find_open_pr(project.repo, branch)
         if pr is None:
             pr = await githost.create_pr(
-                project.repo, branch, project.base_branch, task.title, build_body(task, minor_findings)
+                project.repo, branch, project.base_branch, workspace.redactor.redact(task.title),
+                workspace.redactor.redact(build_body(task, minor_findings)),
             )
     except (GitError, GitHostError) as e:
         return StepResult(outcome=Outcome.crash, error=str(e))

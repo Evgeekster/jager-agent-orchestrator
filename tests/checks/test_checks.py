@@ -205,3 +205,18 @@ def test_location_does_not_look_through_symlinks(tmp_path):
     (root / "link").symlink_to(outside)
     (root / "f.py").symlink_to(outside / "a.py")
     assert extract_location("link/a.py:1: x\nf.py:2: y\n", root) is None
+
+
+def test_location_line_must_fit_the_database():
+    for n in ("0", str(2**31), "9" * 5000):
+        assert extract_location(f'File "x.py", line {n}\nx.py:{n}: boom\n') is None
+    assert extract_location(f"x.py:{2**31 - 1}: x\n") == ("x.py", 2**31 - 1)
+
+
+async def test_many_protected_files_give_a_bounded_report(workspace, project, task, clone):
+    project.protected_paths = ["gen/"]
+    (clone.path / "gen").mkdir()
+    for i in range(50):
+        (clone.path / f"gen/f{i:02}").write_text("x\n")
+    res = await run_checks(workspace, project, task, [])
+    assert len(res.findings) == 21 and "ещё 30" in res.findings[-1].title
