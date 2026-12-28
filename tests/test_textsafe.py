@@ -50,3 +50,15 @@ def test_hidden_part_shows_the_text_only_when_something_was_hidden():
 def test_the_result_never_changes_when_shown_again():
     everything = "".join(map(chr, range(sys.maxunicode + 1)))
     assert plain(plain(everything)) == plain(everything)
+
+
+@pytest.mark.parametrize("text", ["a =\ufe0f= b", "x <\u200d> y", "a +\ufe0f b", "1 |\ufe0f| 2", "~\ufe0f", "$\ufe0f", "^\ufe0f"])
+def test_operators_of_code_are_no_emoji(text):
+    assert "<U+" in plain(text)
+
+
+def test_settings_know_no_exceptions():
+    """In a path or a command a character nobody sees is never harmless, not even beside an emoji."""
+    assert hidden_part("docs/\u26a0\ufe0f.md") == "docs/\u26a0<U+FE0F>.md"
+    assert hidden_part("1\ufe0f\u20e3") and hidden_part("\U0001f468\u200d\U0001f4bb")
+    assert not hidden_part("docs/\U0001f680.md")

@@ -43,7 +43,8 @@ _EMOJI_GLUE = re.compile("[\ufe0f\u200d]")
 
 
 def _is_symbol(char: str) -> bool:
-    return char in "\u203c\u2049\u3030" or (unicodedata.category(char) in ("So", "Sm") and not _hidden(char))
+    """A picture. The operators of code are symbols to Unicode as well, but nobody joins or colours them."""
+    return not char.isascii() and (char in "\u203c\u2049\u3030" or (unicodedata.category(char) in ("So", "Sm") and not _hidden(char)))
 
 
 def _inside_emoji(text: str, i: int) -> bool:
@@ -69,6 +70,9 @@ def plain(text: str) -> str:
 
 
 def hidden_part(text: str) -> str:
-    """'' if `text` shows everything it holds, else the text with the hidden characters spelled out."""
-    shown = plain(text)
+    """'' if `text` shows everything it holds, else the text with the hidden characters spelled out.
+
+    For settings: no exceptions, a selector or a joiner inside an emoji is hidden there too.
+    """
+    shown = text.translate(_VISIBLE)
     return shown if shown != text else ""
