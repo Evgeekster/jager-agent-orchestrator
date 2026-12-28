@@ -14,11 +14,10 @@ from pydantic import BaseModel, Field, ValidationError
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.engine.events import EventBus, SubscriberOverflow
-from agent_orchestrator.models import Agent, Check, Project, TaskState
+from agent_orchestrator.models import Agent, Check, HistoryKind, Project, TaskState
 
 log = logging.getLogger(__name__)
 
-MAX_LINE_BYTES = 1024 * 1024
 SOCKET_MODE = 0o660
 OVERFLOW_POLL_S = 0.05  # how often a connection stuck in a blocked write checks for overflow
 
@@ -60,6 +59,39 @@ class _ReadLog(BaseModel):
     attempt_id: int
     from_seq: int = Field(default=0, ge=0)
     limit: int = Field(default=p.LOG_READ_DEFAULT_LIMIT, ge=1, le=p.LOG_READ_MAX_LIMIT)
+
+
+class _AttemptId(BaseModel):
+    attempt_id: int
+
+
+class _ReadEvents(BaseModel):
+    attempt_id: int
+    from_seq: int = Field(default=0, ge=0)
+    limit: int = Field(default=p.EVENTS_READ_DEFAULT_LIMIT, ge=1, le=p.EVENTS_READ_MAX_LIMIT)
+    file: str | None = None
+
+
+class _Sha(BaseModel):
+    sha: str = Field(pattern=r"^[0-9a-f]{7,64}$")
+
+
+class _ListHistory(BaseModel):
+    project_id: int | None = None
+    task_id: int | None = None
+    agent: str | None = None
+    kind: HistoryKind | None = None
+    security: bool | None = None
+    cursor: str | None = None
+    limit: int = Field(default=p.HISTORY_DEFAULT_LIMIT, ge=1, le=p.HISTORY_MAX_LIMIT)
+
+
+class _FindingId(BaseModel):
+    finding_id: int
+
+
+class _StopService(BaseModel):
+    force: bool = False
 
 
 SUBSCRIBABLE = (p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG)
@@ -105,6 +137,14 @@ class ApiServer:
             p.TASK_RETRY: (_TaskId, self._task_retry),
             p.TASK_ERRORS: (_TaskId, self._task_errors),
             p.LOG_READ: (_ReadLog, self._log_read),
+            p.ATTEMPT_GET: (_AttemptId, self._attempt_get),
+            p.ATTEMPT_EVENTS: (_ReadEvents, self._attempt_events),
+            p.COMMIT_LIST: (_TaskId, self._commit_list),
+            p.COMMIT_GET: (_Sha, self._commit_get),
+            p.HISTORY_LIST: (_ListHistory, self._history_list),
+            p.ERROR_CONTEXT: (_FindingId, self._error_context),
+            p.SERVICE_STATUS: (_NoParams, self._service_status),
+            p.SERVICE_STOP: (_StopService, self._service_stop),
         }
 
     async def start(self) -> None:
@@ -112,7 +152,7 @@ class ApiServer:
         old_umask = os.umask(0o117)  # the socket is never even briefly wider than 0o660
         try:
             self._server = await asyncio.start_unix_server(
-                self._handle_connection, path=str(self.socket_path), limit=MAX_LINE_BYTES
+                self._handle_connection, path=str(self.socket_path), limit=p.MAX_REQUEST_BYTES
             )
         finally:
             os.umask(old_umask)
@@ -173,7 +213,7 @@ class ApiServer:
                 if wants_events and pump is None:
                     sub = self.bus.subscribe()
                     pump = asyncio.create_task(self._pump(sub, writer, wanted))
-                writer.write(p.encode(response))
+                writer.write(self._encode_reply(response))
                 await writer.drain()
         except (ConnectionError, asyncio.CancelledError):
             pass
@@ -186,6 +226,15 @@ class ApiServer:
                 self.bus.unsubscribe(sub)
             self._writers.discard(writer)
             writer.transport.abort()
+
+    @staticmethod
+    def _encode_reply(response: p.Response) -> bytes:
+        """A line the client could not read would cost it the connection: answer with an error instead."""
+        data = p.encode(response)
+        if len(data) <= p.MAX_REPLY_BYTES:
+            return data
+        log.error("reply of %d bytes is over the limit", len(data))
+        return p.encode(p.Response(id=response.id, error=p.ErrorBody(code=p.INTERNAL, message="ответ слишком большой")))
 
     async def _pump(self, sub: Any, writer: asyncio.StreamWriter, wanted: set[str]) -> None:
         """Forward bus events; drop the connection as soon as the subscription overflows."""
@@ -297,6 +346,34 @@ class ApiServer:
 
     async def _log_read(self, a: _ReadLog) -> Any:
         return await self.facade.read_log(a.attempt_id, a.from_seq, a.limit)
+
+    async def _attempt_get(self, a: _AttemptId) -> Any:
+        return await self.facade.get_attempt(a.attempt_id)
+
+    async def _attempt_events(self, a: _ReadEvents) -> Any:
+        return await self.facade.read_events(a.attempt_id, a.from_seq, a.limit, a.file)
+
+    async def _commit_list(self, a: _TaskId) -> Any:
+        return {"commits": await self.facade.list_commits(a.task_id)}
+
+    async def _commit_get(self, a: _Sha) -> Any:
+        return await self.facade.get_commit(a.sha)
+
+    async def _history_list(self, a: _ListHistory) -> Any:
+        return await self.facade.list_history(
+            project_id=a.project_id, task_id=a.task_id, agent=a.agent, kind=a.kind, security=a.security,
+            cursor=a.cursor, limit=a.limit,
+        )
+
+    async def _error_context(self, a: _FindingId) -> Any:
+        return await self.facade.error_context(a.finding_id)
+
+    async def _service_status(self, _: _NoParams) -> Any:
+        return await self.facade.service_status()
+
+    async def _service_stop(self, a: _StopService) -> Any:
+        await self.facade.stop_service(a.force)
+        return {}
 
 
 def _validation_message(exc: ValidationError) -> str:

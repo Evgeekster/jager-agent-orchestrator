@@ -13,19 +13,33 @@ from datetime import datetime, timezone
 
 import httpx
 
-from agent_orchestrator.api.protocol import TASK_CHANGED, ApiError, LogPage, TaskDetail
+from agent_orchestrator.api.protocol import (
+    HISTORY_DEFAULT_LIMIT,
+    TASK_CHANGED,
+    ApiError,
+    EventPage,
+    HistoryPage,
+    LogPage,
+    TaskDetail,
+)
 from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.db import Database
 from agent_orchestrator.engine import Engine, EventBus
 from agent_orchestrator.models import (
     STAGE1_STEPS,
     Agent,
+    AttemptDetail,
     Check,
+    CommitDetail,
+    CommitRecord,
     Config,
+    ErrorContext,
     ErrorReport,
     FindingStatus,
+    HistoryKind,
     OutboxMessage,
     Project,
+    ServiceStatus,
     Step,
     Task,
     TaskState,
@@ -49,6 +63,10 @@ SOCKET_GROUP = "orchestrator-ui"
 OUTBOX_INTERVAL_S = 5.0
 PURGE_INTERVAL_S = 24 * 3600.0
 STOP_WAIT_S = 30.0
+
+def _not_yet(method: str) -> ApiError:
+    return ApiError("internal", f"{method}: ещё не реализовано")
+
 
 GitHostFactory = Callable[[], GitHost | None]
 NotifierFactory = Callable[[Project], Notifier | None]
@@ -263,6 +281,36 @@ class Service:
         lines = self.db.read_log(attempt_id, from_seq, limit)
         next_seq = lines[-1].seq + 1 if lines else from_seq
         return LogPage(lines=lines, next_seq=next_seq, attempt_status=attempt.status)
+
+    # History (stream 3) and service control (stream 2) replace these stubs.
+
+    async def get_attempt(self, attempt_id: int) -> AttemptDetail:
+        raise _not_yet("attempt.get")
+
+    async def read_events(self, attempt_id: int, from_seq: int, limit: int, file: str | None = None) -> EventPage:
+        raise _not_yet("attempt.events")
+
+    async def list_commits(self, task_id: int) -> list[CommitRecord]:
+        raise _not_yet("commit.list")
+
+    async def get_commit(self, sha: str) -> CommitDetail:
+        raise _not_yet("commit.get")
+
+    async def list_history(
+        self, project_id: int | None = None, task_id: int | None = None, agent: str | None = None,
+        kind: HistoryKind | None = None, security: bool | None = None, cursor: str | None = None,
+        limit: int = HISTORY_DEFAULT_LIMIT,
+    ) -> HistoryPage:
+        raise _not_yet("history.list")
+
+    async def error_context(self, finding_id: int) -> ErrorContext:
+        raise _not_yet("error.context")
+
+    async def service_status(self) -> ServiceStatus:
+        raise _not_yet("service.status")
+
+    async def stop_service(self, force: bool) -> None:
+        raise _not_yet("service.stop")
 
     # ---- lookups ----
 

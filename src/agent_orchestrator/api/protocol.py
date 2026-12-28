@@ -10,16 +10,29 @@ from pydantic import BaseModel, Field, StrictInt, ValidationError
 from agent_orchestrator.models import (
     Agent,
     Attempt,
+    AttemptDetail,
+    AttemptEvent,
     AttemptStatus,
     Check,
+    CommitDetail,
+    CommitRecord,
+    ErrorContext,
     ErrorReport,
+    HistoryItem,
+    HistoryKind,
     LogLine,
     Project,
+    ServiceStatus,
     Task,
     TaskState,
 )
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+
+# One message is one line. Requests are small; a reply may carry a 2 MB diff, a prompt that quotes it
+# and agent events, all of which JSON escaping makes longer.
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_REPLY_BYTES = 64 * 1024 * 1024
 
 # Methods
 PROJECT_LIST = "project.list"
@@ -36,9 +49,18 @@ TASK_RETRY = "task.retry"
 TASK_ERRORS = "task.errors"  # params: task_id -> {"errors": [ErrorReport, ...]}
 LOG_READ = "log.read"
 SUBSCRIBE = "subscribe"
+ATTEMPT_GET = "attempt.get"  # attempt_id -> AttemptDetail
+ATTEMPT_EVENTS = "attempt.events"  # attempt_id, from_seq=0 (inclusive), limit, file=None -> EventPage
+COMMIT_LIST = "commit.list"  # task_id -> {"commits": [CommitRecord, ...]}, oldest first
+COMMIT_GET = "commit.get"  # sha (unique prefix, at least 7 hex digits) -> CommitDetail
+HISTORY_LIST = "history.list"  # all optional: project_id, task_id, agent, kind, security, cursor, limit -> HistoryPage
+ERROR_CONTEXT = "error.context"  # finding_id -> ErrorContext
+SERVICE_STATUS = "service.status"  # -> ServiceStatus
+SERVICE_STOP = "service.stop"  # force=False -> {}
 METHODS = (
     PROJECT_LIST, PROJECT_SAVE, PROJECT_ARCHIVE, AGENT_LIST, AGENT_SAVE, TASK_LIST, TASK_GET,
     TASK_ADD, TASK_STOP, TASK_RESUME, TASK_RETRY, TASK_ERRORS, LOG_READ, SUBSCRIBE,
+    ATTEMPT_GET, ATTEMPT_EVENTS, COMMIT_LIST, COMMIT_GET, HISTORY_LIST, ERROR_CONTEXT, SERVICE_STATUS, SERVICE_STOP,
 )
 
 # Events
@@ -59,6 +81,10 @@ ERROR_CODES = (BAD_REQUEST, UNKNOWN_METHOD, NOT_FOUND, INVALID_STATE, VALIDATION
 
 LOG_READ_DEFAULT_LIMIT = 500
 LOG_READ_MAX_LIMIT = 5000
+EVENTS_READ_DEFAULT_LIMIT = 100
+EVENTS_READ_MAX_LIMIT = 500
+HISTORY_DEFAULT_LIMIT = 50
+HISTORY_MAX_LIMIT = 200
 
 
 class ProtocolError(Exception):
@@ -147,6 +173,16 @@ class LogPage(BaseModel):
     attempt_status: AttemptStatus  # lets followers stop once the log is drained and the attempt is over
 
 
+class EventPage(BaseModel):
+    events: list[AttemptEvent]
+    next_seq: int  # pass as from_seq; an empty page means there is nothing more yet
+
+
+class HistoryPage(BaseModel):
+    items: list[HistoryItem]
+    next_cursor: str | None = None  # opaque; None: this was the last page
+
+
 class ServiceFacade(Protocol):
     async def list_projects(self) -> list[Project]: ...
     async def save_project(self, project: Project, checks: list[Check]) -> Project: ...
@@ -165,3 +201,17 @@ class ServiceFacade(Protocol):
     async def retry_task(self, task_id: int) -> Task: ...
     async def task_errors(self, task_id: int) -> list[ErrorReport]: ...
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage: ...
+    async def get_attempt(self, attempt_id: int) -> AttemptDetail: ...
+    async def read_events(
+        self, attempt_id: int, from_seq: int, limit: int, file: str | None = None
+    ) -> EventPage: ...
+    async def list_commits(self, task_id: int) -> list[CommitRecord]: ...
+    async def get_commit(self, sha: str) -> CommitDetail: ...
+    async def list_history(
+        self, project_id: int | None = None, task_id: int | None = None, agent: str | None = None,
+        kind: HistoryKind | None = None, security: bool | None = None, cursor: str | None = None,
+        limit: int = HISTORY_DEFAULT_LIMIT,
+    ) -> HistoryPage: ...
+    async def error_context(self, finding_id: int) -> ErrorContext: ...
+    async def service_status(self) -> ServiceStatus: ...
+    async def stop_service(self, force: bool) -> None: ...

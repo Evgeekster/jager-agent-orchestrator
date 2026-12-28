@@ -79,6 +79,14 @@ list_history(project_id=None, task_id=None, agent=None, kind=None, security=None
 error_context(finding_id) -> ErrorContext                                            # error.context
 service_status() -> ServiceStatus                                                    # service.status
 stop_service(force: bool) -> None   # service.stop; running step and not force -> invalid_state
+# Wire: request params have the names above. Replies: a model is returned as is (AttemptDetail, EventPage, CommitDetail,
+#   HistoryPage, ErrorContext, ServiceStatus); commit.list -> {"commits": [...]} oldest first; service.stop -> {}.
+# Limits: attempt.events 100, max 500; history.list 50, max 200. from_seq is inclusive, an empty page is the end so far.
+# commit.get: bad or ambiguous sha -> validation_error, none -> not_found. history.list: bad cursor -> validation_error.
+# HistoryItem.security = found by the SECURITY step; agent_name of a finding only when attribution is blame.
+# ErrorContext: checked_commit has commit and introduced_by (the UI labels it "виновник не установлен");
+#   preexisting/unknown have neither, and events_recorded is False.
+# Lines: requests up to MAX_REQUEST_BYTES (1 MiB), replies up to MAX_REPLY_BYTES (64 MiB); a larger reply -> internal.
 
 # paths.py
 class Paths (frozen): config_file, env_file, state_dir, db, mirrors, clones, log_file, lock_file, socket

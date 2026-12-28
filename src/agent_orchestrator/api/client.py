@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from agent_orchestrator.api import protocol as p
-from agent_orchestrator.api.server import MAX_LINE_BYTES
 from agent_orchestrator.models import AttemptStatus, LogLine
 
 
@@ -38,7 +37,7 @@ class ApiClient:
 
     async def connect(self) -> None:
         self._reader, self._writer = await asyncio.open_unix_connection(
-            self.socket_path, limit=MAX_LINE_BYTES
+            self.socket_path, limit=p.MAX_REPLY_BYTES
         )
         try:
             hello = await self._read_hello()

@@ -56,7 +56,7 @@ def test_api_error_carries_code():
 
 
 def test_constants():
-    assert p.PROTOCOL_VERSION == 1
+    assert p.PROTOCOL_VERSION == 2
     assert {p.PROJECT_LIST, p.SUBSCRIBE, p.LOG_READ} <= set(p.METHODS)
     assert set(p.EVENTS) == {"task_changed", "attempt_changed", "log", "hello"}
     assert set(p.ERROR_CODES) == {

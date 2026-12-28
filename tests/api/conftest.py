@@ -2,6 +2,7 @@ import pytest
 
 from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.engine.events import EventBus
+from agent_orchestrator.service.service import Service
 
 from .fakes import FakeFacade
 
@@ -27,3 +28,11 @@ async def server(sock, facade, bus):
     await srv.start()
     yield srv
     await srv.stop()
+
+
+@pytest.fixture
+def svc(config):
+    s = Service(config)
+    s.db.migrate()
+    yield s
+    s.db.close()

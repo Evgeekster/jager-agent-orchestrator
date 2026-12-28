@@ -6,7 +6,7 @@ import pytest
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import ApiClient, ProtocolMismatch, follow_log
-from agent_orchestrator.api.server import MAX_LINE_BYTES, ApiServer
+from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.models import Attempt, AttemptStatus, Step, TaskState
 
 from .fakes import SECRET, log_line, make_task
@@ -15,7 +15,7 @@ pytestmark = pytest.mark.asyncio
 
 
 async def raw_connect(sock):
-    r, w = await asyncio.open_unix_connection(sock, limit=4 * MAX_LINE_BYTES)
+    r, w = await asyncio.open_unix_connection(sock, limit=4 * p.MAX_REQUEST_BYTES)
     hello = p.decode(await r.readline())
     return r, w, hello
 
@@ -200,7 +200,7 @@ async def test_malformed_input(server, sock):
 
 async def test_oversized_line_closes_connection(server, sock):
     r, w, _ = await raw_connect(sock)
-    w.write(b"x" * (MAX_LINE_BYTES + 10) + b"\n")
+    w.write(b"x" * (p.MAX_REQUEST_BYTES + 10) + b"\n")
     await w.drain()
     resp = p.decode(await asyncio.wait_for(r.readline(), 5))
     assert resp.error.code == p.BAD_REQUEST
