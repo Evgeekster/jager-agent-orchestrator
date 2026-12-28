@@ -1,9 +1,15 @@
 """Forms: what can be saved, and that edits are not lost."""
 import pytest
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.app.editors import MODELS
 from agent_orchestrator.models import Check, Role, Step
+
+from .conftest import slow
+from .test_widgets import wheel
 
 
 @pytest.fixture
@@ -33,7 +39,7 @@ def test_new_task_needs_a_title_and_a_criterion(ui, window):
     ui.wait(lambda: window.card.task_id == 14)
     task = ui.host.fake.tasks[14]
     assert task.acceptance_criteria == ["Копия создаётся", "Старые удаляются"]
-    assert window.right.currentWidget() is window.card and window._drafts == {}
+    assert window.right.currentWidget() is window.card and window._drafts == []
 
 
 # ---- drafts ----
@@ -61,7 +67,7 @@ def test_edits_survive_live_updates_navigation_and_a_reconnect(host, make_ui):
 def test_untouched_form_is_closed_quietly(window):
     window.new_task()
     window.show_task(3)
-    assert window._drafts == {} and not window.drafts.isVisible()
+    assert window._drafts == [] and not window.drafts.isVisible()
 
 
 def test_closing_with_edits_warns_once_without_a_dialog(ui, window):
@@ -230,3 +236,218 @@ def test_buttons_ask_for_a_project_when_all_are_shown(ui, window):
     menu.close()
     assert window.right.currentWidget().project_id == 2 and window.project_id == 2
     assert window.add_agent.text() == "+ Агент"
+
+
+# ---- one form does not touch another ----
+
+def fill_agent(window, project_id, name, role=Role.planner):
+    window.new_agent(project_id)
+    editor = window.right.currentWidget()
+    editor.name_edit.setText(name)
+    editor.role.setCurrentIndex(editor.role.findData(role))
+    editor.prompt.setPlainText(f"промпт {name}")
+    return editor
+
+
+@pytest.mark.parametrize("then", ["save", "drop"])
+def test_saving_or_dropping_a_new_agent_leaves_the_other_draft_alone(ui, window, then):
+    first = fill_agent(window, 2, "aaa")
+    first.save.click()
+    ui.wait(lambda: first._agent is not None and not first.dirty())
+    first.prompt.setPlainText("правка")
+    second = fill_agent(window, 2, "bbb", Role.qa)
+    ui.wait(lambda: any(a.id == first._agent.id for a in ui.store.agents[2]))
+    window._open_agent(first._agent.id)
+    assert window.right.currentWidget() is first
+    getattr(first, then).click()
+    ui.wait(lambda: not first._busy and (then == "drop" or not first.dirty()))
+    assert second in window._drafts and second.prompt.toPlainText() == "промпт bbb"
+    window.show_task(3)
+    window._open_agent(first._agent.id)
+    assert window.right.currentWidget().name_edit.text() == "aaa"
+    window._back_to_draft()
+    assert window.right.currentWidget() is second
+
+
+def test_a_saved_new_project_and_the_next_new_one_are_two_forms(ui, window):
+    def fill(name):
+        window.edit_project(None)
+        editor = window.right.currentWidget()
+        for edit, value in ((editor.name_edit, name), (editor.repo, f"o/{name}"), (editor.remote, f"https://github.com/o/{name}.git")):
+            edit.setText(value)
+        return editor
+
+    first = fill("aaa")
+    first.save.click()
+    ui.wait(lambda: first.project_id in ui.store.projects and not first.dirty())
+    first.branch.setText("dev")
+    second = fill("bbb")
+    window.edit_project(first.project_id)
+    assert window.right.currentWidget() is first
+    first.drop.click()
+    assert window._drafts == [second] and second.name_edit.text() == "bbb"
+
+
+# ---- a check that is still being typed ----
+
+@pytest.fixture
+def typing(ui):
+    editor = open_project(ui)
+    ui.window.resize(1280, 1100)
+    ui.window.activateWindow()
+    ui.pump(0.05)
+    table = editor.checks.table
+    table.setCurrentCell(0, 1)
+    table.editItem(table.item(0, 1))
+    cell = editor.checks.cells.editor
+    cell.selectAll()
+    QTest.keyClicks(cell, "make NEW")
+    return editor
+
+
+def test_text_in_an_open_cell_is_an_edit_and_is_saved(ui, typing):
+    assert typing.dirty() and typing.save.isEnabled() and typing.checks.rows()[0][1] == "make NEW"
+    QTest.mouseClick(typing.save, Qt.MouseButton.LeftButton)
+    ui.wait(lambda: ui.host.fake.checks[1][0].command == "make NEW")
+    ui.wait(lambda: not typing.dirty() and not typing._busy)
+    assert typing.checks.cells.editor is None
+
+
+def test_text_in_an_open_cell_holds_the_window(ui, typing):
+    assert not ui.window.close() and "Проект cloud-emulator" in ui.window.drafts.text()
+
+
+def test_escape_in_a_cell_takes_the_edit_back(ui, typing):
+    QTest.keyClick(typing.checks.cells.editor, Qt.Key.Key_Escape)
+    ui.wait(lambda: typing.checks.cells.editor is None)
+    assert not typing.dirty() and not typing.save.isEnabled() and typing.checks.rows()[0][1] == "make test"
+
+
+def test_adding_a_check_keeps_the_open_cell(typing):
+    typing.checks.add.click()
+    assert [r[:2] for r in typing.checks.rows()] == [("tests", "make NEW"), ("", "")]
+    assert "имя и команда" in typing.why.text()
+
+
+def test_the_closing_warning_is_given_again_after_new_typing(window):
+    window.new_task()
+    form = window.right.currentWidget()
+    form.name_edit.setText("а")
+    assert not window.close() and "ещё раз" in window.drafts.text()
+    form.about.setPlainText("длинный текст, набранный после предупреждения")
+    assert "ещё раз" not in window.drafts.text()
+    assert not window.close() and "ещё раз" in window.drafts.text()
+    assert window.close()
+
+
+# ---- values change only when the user means it ----
+
+def test_the_wheel_over_a_form_changes_nothing(ui, window):
+    window._open_agent(1)
+    agent = window.right.currentWidget()
+    before = agent.value()
+    for box in (agent.role, agent.model, agent.timeout):
+        wheel(box)
+    assert agent.value() == before
+    project = open_project(ui)
+    wheel(project.returns)
+    assert not project.dirty()
+    window.new_task()
+    form = window.right.currentWidget()
+    wheel(form.project)
+    wheel(window.state_filter)
+    assert form.project.currentIndex() == 0 and window.state_filter.currentIndex() == 0
+
+
+def test_a_role_tried_and_taken_back_keeps_the_tools(window):
+    window._open_agent(1)
+    editor = window.right.currentWidget()
+    before = editor.value()
+    for role in (Role.reviewer, Role.security, Role.dev):
+        editor.role.setCurrentIndex(editor.role.findData(role))
+    assert editor.value() == before and not editor.dirty()
+
+
+# ---- pasted settings ----
+
+@pytest.mark.parametrize("field,text,name", [
+    ("protected", "Makefile\u200b\ntests/", "Защищённые пути"), ("sandbox", "/opt/\u2060x", "Пути песочницы"),
+    ("exceptions", "a\u2003b", "Исключения секретов"), ("protected", "\u3000Makefile", "Защищённые пути"),
+])
+def test_hidden_characters_in_settings_are_refused_by_field(ui, field, text, name):
+    editor = open_project(ui)
+    getattr(editor, field).setPlainText(text)
+    assert not editor.save.isEnabled() and f"«{name}»" in editor.why.text() and "<U+" in editor.why.text()
+
+
+def test_hidden_characters_in_lines_and_checks_are_refused(ui, window):
+    editor = open_project(ui)
+    editor.repo.setText("owner/x\u200d")
+    assert "«Репозиторий»" in editor.why.text()
+    editor.repo.setText("owner/x")
+    editor.checks.set_rows([("tests", "make\u00a0test", "600")])
+    assert "«Проверки»" in editor.why.text()
+    window._open_agent(1)
+    agent = window.right.currentWidget()
+    agent.denied.setText("Bash\u200b")
+    assert "«Запрещены»" in agent.why.text()
+
+
+# ---- the rest ----
+
+def test_an_archived_project_is_not_asked_for_again_and_again(ui, window, monkeypatch):
+    calls = slow(ui, monkeypatch, "list_projects")
+    ui.host.run(ui.host.fake.archive_project(1))
+    window.edit_project(1)
+    editor = window.right.currentWidget()
+    ui.wait(lambda: editor.notice.text())
+    ui.pump(0.3)
+    assert len(calls) < 4 and "больше нет" in editor.why.text() and not editor.save.isEnabled()
+
+
+def test_an_archived_project_with_live_tasks_is_looked_for_once(ui, monkeypatch):
+    fake = ui.host.fake
+    ui.host.run(fake.archive_project(1))
+    ui.store.reload()
+    ui.wait(lambda: 1 not in ui.store.projects)
+    calls = slow(ui, monkeypatch, "list_projects")
+    for i in range(20):
+        ui.host.do(fake._changed, fake.tasks[7], cost_usd=float(i + 1))
+    ui.wait(lambda: ui.store.tasks[7].cost_usd == 20)
+    ui.pump(0.2)
+    assert len(calls) == 1
+
+
+def test_a_form_cannot_be_dropped_while_it_is_being_saved(ui, monkeypatch):
+    editor = open_project(ui)
+    slow(ui, monkeypatch, "save_project", 0.3)
+    editor.branch.setText("dev")
+    editor.save.click()
+    assert not editor.drop.isEnabled()
+    ui.wait(lambda: ui.store.projects[1].base_branch == "dev")
+    assert editor.drop.isEnabled()
+
+
+def test_a_new_task_follows_the_chosen_project_until_it_is_edited(window):
+    window.projects.pick(1)
+    window.add_task.click()
+    form = window.right.currentWidget()
+    window.projects.pick(2)
+    assert form.project.currentData() == 2
+    form.name_edit.setText("x")
+    window.projects.pick(1)
+    assert form.project.currentData() == 2
+
+
+def test_closed_forms_are_freed(ui, window):
+    import gc
+    import weakref
+
+    seen = []
+    for _ in range(5):
+        window._open_agent(1)
+        seen.append(weakref.ref(window.right.currentWidget()))
+        window.show_task(1)
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    gc.collect()
+    assert sum(x() is not None for x in seen) <= 1

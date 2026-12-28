@@ -50,7 +50,8 @@ class ServicePage(QWidget):
         facts.setLayout(form)
         self.problems = Notice("danger", "✕")
         self.tokens = Notice("warn", "!")
-        self.message = Notice("warn", "!")
+        self.message = Notice("warn", "!")  # about the last command
+        self.unread = Notice("warn", "!")
         self.start = QPushButton("Запустить")
         self.restart = QPushButton("Перезапустить")
         self.stop = QPushButton("Остановить службу")
@@ -67,7 +68,7 @@ class ServicePage(QWidget):
         column.setSpacing(10)
         head = panel(label("Служба", bold=True, larger=2), self.chip, across=True, spacing=GAP)
         head.layout().addStretch(1)  # type: ignore[union-attr]
-        for w in (head, self.link_text, self.detail, self.message, self.problems, self.tokens, facts, buttons, label(
+        for w in (head, self.link_text, self.detail, self.message, self.unread, self.problems, self.tokens, facts, buttons, label(
                 "Закрытие окна не останавливает службу: агенты продолжают работать.", quiet=True, wrap=True),
                 self.tail_title):
             column.addWidget(w)
@@ -97,7 +98,9 @@ class ServicePage(QWidget):
         if status is not None and store.online:
             running = store.running
             now = "ничего, ждёт задачу"
-            if running is not None and store.online:
+            if not store.current:
+                now = "неизвестно"
+            elif running is not None:
                 task = store.tasks.get(running.task_id)
                 now = f"{t.attempt_name(running.step, running.number)}, задача #{running.task_id} " \
                       f"{t.one_line(task.title, 120) if task else ''}"
@@ -109,9 +112,12 @@ class ServicePage(QWidget):
         self.problems.show_text("\n".join(t.one_line(x, 500) for x in known.problems) if known else "")
         self.tokens.show_text(self._tokens_text(known.missing_tokens, known.env_path)
                               if known and known.missing_tokens else "")
-        if store.online and store.status_error:
-            self.message.show_text(f"Состояние службы не загрузилось: {store.status_error}")
-        self.start.setVisible(link.link in (Link.stopped, Link.failed) and store.bridge.autostart)
+        self.unread.show_text(f"Состояние службы не загрузилось: {store.status_error}"
+                              if store.online and store.status_error else "")
+        auto = store.bridge.autostart
+        self.start.setText("Запустить" if auto and link.link in (Link.stopped, Link.failed) else "Подключиться сейчас")
+        self.start.setVisible(link.link in (Link.stopped, Link.failed, Link.offline) or (
+            link.link == Link.mismatch and not auto))
         self.restart.setVisible(store.bridge.autostart)
         self.restart.setEnabled(link.link in (Link.online, Link.mismatch) and not self._busy)
         self.stop.setEnabled(link.link in (Link.online, Link.mismatch) and not self._busy)

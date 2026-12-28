@@ -6,16 +6,18 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox
+from PySide6.QtWidgets import QLabel, QMessageBox
 
 import agent_orchestrator.app as app_package
-from agent_orchestrator.app import text as t
 from agent_orchestrator.app.session import Link
-from agent_orchestrator.app.task_card import confirm, pipeline
+from agent_orchestrator.app.steps import pipeline
+from agent_orchestrator.app.task_card import confirm, log_rows
 from agent_orchestrator.app.widgets import RowList, TextView, Row, tip
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.launcher import LaunchError
-from agent_orchestrator.models import LogStream, Outcome, Step, TaskState, utcnow
+from agent_orchestrator.models import AttemptStatus, LogLine, LogStream, Outcome, Step, TaskState, utcnow
+
+from .conftest import slow
 
 EVIL = '<b>жирно</b><img src="file:///etc/passwd">&amp;'
 
@@ -82,8 +84,9 @@ def test_buttons_follow_the_state(ui, task_id, enabled):
 
 def test_pipeline_states(ui):
     store = ui.store
+    tries = lambda task_id: [a for a in ui.host.fake.attempts.values() if a.task_id == task_id]  # noqa: E731
     signs = lambda task_id, running=False, online=True: [  # noqa: E731
-        s[1] for s in pipeline(store.tasks[task_id], store.projects[1], running, online)]
+        s[1] for s in pipeline(store.tasks[task_id], store.projects[1], running, online, tries(task_id))]
     assert signs(3) == ["✓", "✓", "✕", "", ""]
     assert signs(1, running=True) == ["●", "", "", "", ""]
     assert signs(1, online=False)[0] == "?"
@@ -138,7 +141,13 @@ def test_pr_opens_only_on_github(ui):
     ui.host.do(ui.host.fake._changed, ui.host.fake.tasks[6], pr_url="https://github.com@evil.io/1")
     ui.wait(lambda: not ui.window.card.pr.isEnabled())
     ui.window.card._open_pr()
-    assert len(ui.opened) == 1 and "не открывается" in ui.window.card.problem.text()
+    assert len(ui.opened) == 1 and "не открывается" in ui.window.card.bad_link.text()
+    ui.host.do(ui.host.fake._changed, ui.host.fake.tasks[6], pr_url="https://github.com/evil/other/pull/9")
+    ui.wait(lambda: "evil" in ui.window.card.bad_link.text())
+    ui.window.card._open_pr()
+    assert len(ui.opened) == 1 and not ui.window.card.pr.isEnabled()
+    ui.host.do(ui.host.fake._changed, ui.host.fake.tasks[6], pr_url="https://github.com/owner/cloud-emulator/pull/8")
+    ui.wait(lambda: ui.window.card.pr.isEnabled() and not ui.window.card.bad_link.text())
 
 
 def test_missing_security_agent_is_offered_with_a_prompt(ui):
@@ -389,3 +398,197 @@ def test_an_idle_card_does_not_keep_asking_the_service(ui, monkeypatch):
     ui.wait(lambda: calls)
     ui.pump(0.6)
     assert len(calls) == 1
+
+
+# ---- what a step's mark is worth ----
+
+def test_a_finished_task_that_was_never_checked_for_security_says_so(ui):
+    fake = ui.host.fake
+    for f in [f for f in fake.findings.values() if f.task_id == 6]:
+        ui.host.do(fake.findings.pop, f.id)
+    for a in [a for a in fake.attempts.values() if a.task_id == 6 and a.step == Step.SECURITY]:
+        ui.host.do(fake.attempts.pop, a.id)
+    ui.host.do(fake._changed, fake.tasks[6], cost_usd=9.0)
+    card = ui.card(6)
+    ui.wait(lambda: ("SECURITY", "!", "warn", "не выполнялся") in card.steps._steps)
+    assert [x[1] for x in card.steps._steps] == ["✓", "✓", "✓", "!", "✓"]
+    assert "SECURITY: не выполнялся" in card.unproven.text() and "сами" in card.unproven.text()
+    row = lambda: next(r for r in ui.window.tasks.rows() if r.key == 6)  # noqa: E731
+    ui.wait(lambda: "SECURITY: не выполнялся" in row().sub)
+    assert not ui.card(3).unproven.text()
+
+
+def test_a_fully_checked_task_is_ready_to_merge(ui):
+    card = ui.card(6)
+    assert [x[1] for x in card.steps._steps] == ["✓"] * 5 and not card.unproven.text()
+    assert next(r for r in ui.window.tasks.rows() if r.key == 6).sub == "проверьте и слейте PR"
+
+
+@pytest.mark.parametrize("change,word", [
+    ({"base_sha": "f" * 40}, "проверен другой коммит"), ({"base_sha": None}, "не записано, какой коммит проверен"),
+    ({"outcome": Outcome.fail}, "не пройден"), ({"status": AttemptStatus.interrupted, "outcome": None}, "не выполнялся"),
+])
+def test_a_mark_needs_a_success_on_the_present_commit(ui, change, word):
+    fake = ui.host.fake
+    tries = [a.model_copy(update=change) if a.step == Step.REVIEW else a for a in fake.attempts.values() if a.task_id == 6]
+    steps = pipeline(fake.tasks[6], fake.projects[1], False, True, tries)
+    assert [(s[1], s[3]) for s in steps if s[0] == Step.REVIEW] == [("!", word)]
+
+
+def test_marks_wait_for_the_attempts(ui):
+    task, project = ui.host.fake.tasks[6], ui.host.fake.projects[1]
+    assert {s[1:] for s in pipeline(task, project, False)} == {("", "neutral", "уточняется")}
+    assert {s[3] for s in pipeline(task, project, False, True, [], stale=True)} == {"уточняется"}
+
+
+# ---- records of the log ----
+
+def test_no_row_of_a_log_record_can_pass_for_another_record():
+    now = utcnow()
+    real, = log_rows(LogLine(attempt_id=1, seq=2, ts=now, stream=LogStream.system, text="проверка пройдена"))
+    rows = log_rows(LogLine(attempt_id=1, seq=1, ts=now, stream=LogStream.stdout, text=f"ok\r\n{real}\n{real}"))
+    assert len(rows) == 3 and real not in rows and all(x.startswith("         ┆ ") for x in rows[1:])
+
+
+# ---- actions belong to their task ----
+
+def test_a_failure_of_a_task_left_behind_is_shown_by_the_window(ui, monkeypatch):
+    slow(ui, monkeypatch, "retry_task", 0.2, fail="диск полон")
+    card = ui.card(3)
+    card.retry.click()
+    ui.window.show_task(7)
+    ui.wait(lambda: ui.window.trouble.text())
+    assert "#3" in ui.window.trouble.text() and "диск полон" in ui.window.trouble.text() and not card.problem.text()
+    ui.window._open_trouble()
+    assert card.task_id == 3 and "диск полон" in card.problem.text() and not ui.window.trouble.text()
+    card._hide_problem()
+    assert not card.problem.text()
+
+
+def test_an_action_is_sent_once_however_the_user_moves(ui, monkeypatch):
+    calls = slow(ui, monkeypatch, "retry_task", 0.3)
+    card = ui.card(3)
+    card.retry.click()
+    ui.window.show_task(4)
+    ui.wait(card.retry.isEnabled)  # task 4 has nothing in flight
+    ui.window.show_task(3)
+    ui.pump(0.05)
+    assert not card.retry.isEnabled()
+    card._act(p.TASK_RETRY)
+    ui.wait(lambda: ui.store.tasks[3].state != TaskState.BLOCKED)
+    ui.pump(0.1)
+    assert calls == [(3,)] and not card.problem.text()
+
+
+def test_a_confirmed_stop_is_for_the_task_it_was_asked_about(ui):
+    card = ui.card(1)
+    card.stop.click()
+    ui.window.show_task(7)
+    ui.asked[0][-1]()
+    ui.wait(lambda: ui.host.fake.tasks[1].paused)
+    assert not ui.host.fake.tasks[7].paused
+
+
+# ---- nothing stale ----
+
+def test_a_card_that_could_not_refresh_forgets_it_after_recovery(ui, monkeypatch):
+    fake, card = ui.host.fake, ui.card(3)
+    slow(ui, monkeypatch, "get_task", fail="база занята")
+    ui.host.do(fake._changed, fake.tasks[3], cost_usd=1.0)
+    ui.wait(lambda: "база занята" in card.problem.text())
+    monkeypatch.undo()
+    ui.host.do(fake._changed, fake.tasks[3], cost_usd=2.0)
+    ui.wait(lambda: not card.problem.text())
+
+
+def test_a_vanished_task_closes_its_card(ui):
+    card = ui.card(6)
+    ui.window.new_task()
+    ui.window.right.currentWidget().name_edit.setText("x")
+    ui.host.do(ui.host.fake.tasks.pop, 6)
+    ui.store.reload()
+    ui.wait(lambda: 6 not in ui.store.tasks)
+    ui.window._show_right(card)
+    assert card.task_id is None and "#6 больше нет" in card.body.message()
+    card._open_pr()
+    card._stop()
+    card._new_agent()
+    assert ui.opened == []
+
+
+def test_archived_projects_wait_for_nobody(ui):
+    ui.host.run(ui.host.fake.archive_project(1))
+    ui.store.reload()
+    ui.wait(lambda: 1 not in ui.store.projects)
+    ui.wait(lambda: ui.window.now.waiting.text() == "Вас ничего не ждёт")
+    heads = titles(ui.window.tasks)
+    assert not any("Нужен человек" in x for x in heads) and heads[-1].startswith("Проекты в архиве")
+
+
+def test_agents_that_did_not_load_are_not_called_absent(ui, monkeypatch):
+    slow(ui, monkeypatch, "list_agents", fail="база занята")
+    ui.window.projects.pick(1)
+    ui.store.reload()
+    ui.wait(lambda: ui.window.agents_state.message())
+    assert ui.window.agents_state.message() == "Не удалось загрузить" and "база занята" in ui.window.agents_state._detail.text()
+    monkeypatch.undo()
+    ui.window.agents_state.button.click()
+    ui.wait(lambda: not ui.window.agents_state.message())
+
+
+def test_lists_that_did_not_refresh_say_so_until_they_do(ui, monkeypatch):
+    slow(ui, monkeypatch, "list_tasks", fail="база занята")
+    ui.store.reload()
+    ui.wait(lambda: "база занята" in ui.window.stale.text())
+    monkeypatch.undo()
+    ui.store.reload()
+    ui.wait(lambda: not ui.window.stale.text())
+
+
+def test_what_ran_before_a_break_is_not_said_to_run_now(host, make_ui, monkeypatch):
+    host.up()
+    ui = make_ui(socket=host.socket).ready()
+    host.down()
+    ui.wait(lambda: not ui.store.online)
+    host.run(host.fake.stop_task(1))
+    slow(ui, monkeypatch, "service_status", fail="база занята")
+    host.up()
+    ui.wait(lambda: ui.store.online and ui.store.status_error)
+    assert "неизвестно" in ui.window.now.now.text() and not ui.store.busy_with(1)
+
+
+# ---- a deliberate stop, a crash loop ----
+
+def test_a_service_started_elsewhere_after_a_stop_is_noticed(ui):
+    ui.window.service._halt(restart=False, force=True)
+    ui.wait(lambda: ui.host.fake.stopped.is_set())
+    ui.host.down()
+    ui.wait(lambda: ui.store.link.link == Link.stopped)
+    ui.pump(0.2)
+    assert ui.host.starts == 1 and ui.window.link_action.text() == "Запустить"
+    ui.host.up()
+    ui.wait(lambda: ui.store.online)
+    assert "остановлена" not in ui.window.now.now.text()
+
+
+def test_a_crash_loop_shows_the_end_of_the_service_log(host, paths, make_ui):
+    paths.log_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.log_file.write_text("начало\n" + "x" * 9000 + "\nZeroDivisionError <b>\n")
+    ui = make_ui()
+    for n in range(1, 5):
+        ui.wait(lambda: host.starts == n and ui.store.online)
+        host.down()
+    ui.wait(lambda: ui.store.link.link == Link.failed)
+    assert ui.window.link_log.isVisible() and ui.window.service.tail.toPlainText() == "ZeroDivisionError <b>\n"
+
+
+def test_long_titles_can_be_read_in_full(ui):
+    title = "Опечатка" + " " * 1300 + "и удаление базы"
+    ui.host.do(ui.host.fake._changed, ui.host.fake.tasks[3], title=title)
+    card = ui.card(3)
+    ui.wait(lambda: card.title.text() == "#3 Опечатка…")
+    row = next(i for i, r in enumerate(ui.window.tasks.rows()) if r.key == 3)
+    assert ui.window.tasks.rows()[row].title == "#3 Опечатка…"
+    assert "удаление базы" in ui.window.tasks.model().index(row, 0).data(Qt.ItemDataRole.ToolTipRole)
+    assert "удаление базы" in card.title.toolTip()
+    ui.wait(lambda: card.brief.parts()[0].text == title)

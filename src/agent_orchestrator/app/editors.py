@@ -3,27 +3,29 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Iterable
 from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFormLayout, QFrame, QGridLayout, QHeaderView, QLineEdit, QPlainTextEdit,
-    QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemDelegate, QAbstractItemView, QCheckBox, QFormLayout, QFrame, QGridLayout, QHeaderView, QLineEdit,
+    QPlainTextEdit, QPushButton, QScrollArea, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import MANDATORY_STEPS, STAGE1_STEPS, STEP_ORDER, Agent, Check, Project, Role, Step, Task
+from agent_orchestrator.textsafe import hidden_part
 
 from . import text as t
 from .bridge import Failure
 from .store import Store
-from .widgets import GAP, Notice, Rule, label, panel
+from .widgets import GAP, Combo, Notice, Rule, Spin, label, panel
 
 READ_TOOLS = ("Read", "Grep", "Glob")
 OTHER_TOOLS = ("WebFetch", "WebSearch")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")  # the service refuses them to read-only roles
 MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2")  # the first is the default
+BLANK = " \t"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 SECURITY_AGENT_PROMPT = """\
@@ -35,7 +37,20 @@ SECURITY_AGENT_PROMPT = """\
 
 
 def lines_of(edit: QPlainTextEdit) -> list[str]:
-    return [x.strip() for x in edit.toPlainText().splitlines() if x.strip()]
+    """Only spaces and tabs are trimmed: any other blank stays, so that it can be refused by name."""
+    return [y for x in edit.toPlainText().split("\n") if (y := x.strip(BLANK))]
+
+
+def line_of(edit: QLineEdit) -> str:
+    return edit.text().strip(BLANK)
+
+
+def hidden_problem(fields: Iterable[tuple[str, str]]) -> str:
+    """Pasted settings may carry characters nobody sees; such a path protects nothing."""
+    for name, text in fields:
+        if shown := hidden_part(text):
+            return f"Поле «{name}» содержит невидимые символы: {t.one_line(shown, 120)}. Удалите их."
+    return ""
 
 
 def text_box(name: str, rows: int, changed: Callable[[], None], hint: str = "") -> QPlainTextEdit:
@@ -54,8 +69,10 @@ class Editor(QWidget):
     """Common part: title, scrolling form, messages, save and drop buttons, and knowing whether it was edited."""
 
     changed = Signal()  # dirtiness or title
-    closed = Signal()  # drop me
-    saved = Signal(object)
+    touched = Signal()  # an edit was made
+    closed = Signal(object)  # this editor: drop me
+    saved = Signal(object, object)  # this editor and what the service returned
+    key: Hashable = None  # what is edited; the window finds an open form by it
     place: tuple[int | None, int | None] = (None, None)  # project and agent to mark in the sidebar
 
     def __init__(self, store: Store, title: str, save_text: str = "Сохранить") -> None:
@@ -88,7 +105,7 @@ class Editor(QWidget):
         self.save = QPushButton(save_text)
         self.save.clicked.connect(lambda: self._save(force=False))
         self.drop = QPushButton("Закрыть")
-        self.drop.clicked.connect(self.closed.emit)
+        self.drop.clicked.connect(lambda: self.closed.emit(self))
         self.why = label(quiet=True, wrap=True)
         foot = panel(self.save, self.drop, (self.why, 1), across=True, margins=(12, 8, 12, 8), spacing=GAP)
         column = QVBoxLayout(self)
@@ -131,6 +148,10 @@ class Editor(QWidget):
     def edited(self, *_: Any) -> None:
         self.notice.show_text("")
         self.refresh()
+        self.touched.emit()
+
+    def settle(self) -> None:
+        """Take over text that is still being typed into a part of the form."""
 
     def refresh(self) -> None:
         dirty = self.dirty()
@@ -138,11 +159,13 @@ class Editor(QWidget):
         self.save.setEnabled(not why and not self._busy and dirty)
         self.why.setText("Сохраняю…" if self._busy else why)
         self.drop.setText("Отменить правки" if dirty else "Закрыть")
+        self.drop.setEnabled(not self._busy)  # what is on its way to the service cannot be taken back
         if dirty != self._was_dirty:
             self._was_dirty = dirty
             self.changed.emit()
 
     def _save(self, force: bool) -> None:
+        self.settle()
         if self._busy or not self.store.online or self.missing():
             return
         self.notice.show_text("")
@@ -161,17 +184,17 @@ class Editor(QWidget):
         """`sent` is what was saved: anything typed since then stays an unsaved edit."""
         self._busy = False
         self.set_baseline(sent)
-        self.saved.emit(result)
+        self.saved.emit(self, result)
 
 
 class NewTask(Editor):
     def __init__(self, store: Store, project_id: int | None) -> None:
         super().__init__(store, "Новая задача", "Поставить задачу")
-        self.project = QComboBox()
+        self.project = Combo()
         self.project.setAccessibleName("Проект")
         for x in store.projects.values():
             self.project.addItem(x.name, x.id)
-        self.project.setCurrentIndex(max(self.project.findData(project_id), 0))
+        self.choose_project(project_id)
         self.name_edit = QLineEdit()
         self.name_edit.setAccessibleName("Название")
         self.about = text_box("Описание", 6, self.edited, "Что сделать и зачем. Агент видит только этот текст и критерии.")
@@ -183,6 +206,9 @@ class NewTask(Editor):
         self.name_edit.textChanged.connect(self.edited)
         self.project.currentIndexChanged.connect(self.refresh)
         self.set_baseline()
+
+    def choose_project(self, project_id: int | None) -> None:
+        self.project.setCurrentIndex(max(self.project.findData(project_id), 0))
 
     def value(self) -> Any:
         return self.name_edit.text(), self.about.toPlainText(), self.criteria.toPlainText()
@@ -203,6 +229,29 @@ class NewTask(Editor):
             lambda r: Task.model_validate(r["task"]), lambda task: self.finish(sent, task), self.failed)
 
 
+class CellDelegate(QStyledItemDelegate):
+    """Tells which cell is being typed into: that text is an edit before it reaches the table."""
+
+    typed = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.editor: QLineEdit | None = None
+        self.cell = (-1, -1)
+
+    def createEditor(self, parent: QWidget, option: Any, index: Any) -> QWidget:
+        self.editor, self.cell = QLineEdit(parent), (index.row(), index.column())
+        self.editor.setFrame(False)
+        self.editor.textEdited.connect(self.typed)
+        return self.editor
+
+    def destroyEditor(self, editor: QWidget, index: Any) -> None:
+        if editor is self.editor:
+            self.editor = None
+        super().destroyEditor(editor, index)
+        self.typed.emit()  # Escape takes the typed text back
+
+
 class ChecksTable(QWidget):
     changed = Signal()
 
@@ -220,6 +269,9 @@ class ChecksTable(QWidget):
         self.table.setTabKeyNavigation(False)
         self.table.setFixedHeight(130)
         self.table.itemChanged.connect(lambda _: self.changed.emit())
+        self.cells = CellDelegate(self.table)
+        self.cells.typed.connect(self.changed)
+        self.table.setItemDelegate(self.cells)
         self.add, self.remove = QPushButton("Добавить"), QPushButton("Удалить")
         self.up, self.down = QPushButton("Выше"), QPushButton("Ниже")
         self.add.clicked.connect(self._add)
@@ -234,14 +286,26 @@ class ChecksTable(QWidget):
         column.addWidget(self.table)
         column.addWidget(buttons)
 
+    def settle(self, keep: bool = True) -> None:
+        """Close the open cell; `keep` puts its text into the table."""
+        editor = self.cells.editor
+        if editor is not None:
+            if keep:
+                self.cells.commitData.emit(editor)
+            self.cells.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
+
     def rows(self) -> list[tuple[str, str, str]]:
+        """What the table shows, the text in an open cell included."""
         def cell(row: int, column: int) -> str:
+            if self.cells.editor is not None and self.cells.cell == (row, column):
+                return line_of(self.cells.editor)
             item = self.table.item(row, column)
-            return item.text().strip() if item else ""
+            return item.text().strip(BLANK) if item else ""
 
         return [(cell(i, 0), cell(i, 1), cell(i, 2)) for i in range(self.table.rowCount())]
 
     def set_rows(self, rows: list[tuple[str, str, str]]) -> None:
+        self.settle(keep=False)  # the callers have read its text, or replace it
         with QSignalBlocker(self.table):
             self.table.setRowCount(len(rows))
             for i, row in enumerate(rows):
@@ -277,6 +341,9 @@ class ChecksTable(QWidget):
             self.table.setCurrentCell(row + by, 0)
 
 
+GONE = "Проекта больше нет в службе: сохранить нельзя."
+
+
 class ProjectEditor(Editor):
     def __init__(self, store: Store, project: Project | None) -> None:
         super().__init__(store, f"Проект {project.name}" if project else "Новый проект")
@@ -284,6 +351,7 @@ class ProjectEditor(Editor):
         self._project = project  # as last read from the service
         self._checks: list[tuple[str, str, str]] | None = None if project else []  # None: not known yet
         self._loading = False
+        self._gone = False  # deleted or archived while the form was open
 
         def line(name: str, hint: str = "") -> QLineEdit:
             edit = QLineEdit()
@@ -310,7 +378,7 @@ class ProjectEditor(Editor):
         self.form.addRow(label("Шаги"), panel(
             steps, label("DEV, CHECKS, REVIEW, SECURITY и PUBLISH обязательны. TESTS и QA пока не поддерживаются.",
                          quiet=True, wrap=True), spacing=2))
-        self.returns = QSpinBox()
+        self.returns = Spin()
         self.returns.setAccessibleName("Возвратов в DEV")
         self.returns.setRange(0, 99)
         self.returns.valueChanged.connect(self.edited)
@@ -341,12 +409,12 @@ class ProjectEditor(Editor):
 
     def value(self) -> Any:
         return {
-            "name": self.name_edit.text().strip(), "repo": self.repo.text().strip(),
-            "remote_url": self.remote.text().strip(), "base_branch": self.branch.text().strip(),
+            "name": line_of(self.name_edit), "repo": line_of(self.repo),
+            "remote_url": line_of(self.remote), "base_branch": line_of(self.branch),
             "enabled_steps": [s for s in STEP_ORDER if self.steps[s].isChecked()],
             "max_returns": self.returns.value(), "protected_paths": lines_of(self.protected),
             "sandbox_ro_paths": lines_of(self.sandbox), "secret_exceptions": lines_of(self.exceptions),
-            "notify_channel": self.channel.text().strip() or None, "checks": self.checks.rows(),
+            "notify_channel": line_of(self.channel) or None, "checks": self.checks.rows(),
         }
 
     def _fill(self, x: Project, checks: list[tuple[str, str, str]]) -> None:
@@ -364,13 +432,26 @@ class ProjectEditor(Editor):
             box.setPlainText("\n".join(items))
         self.checks.set_rows(checks)
 
+    def settle(self) -> None:
+        self.checks.settle()
+
     def missing(self) -> str:
+        if self._gone:
+            return GONE
         if self._checks is None:
             return "Сохранить можно после загрузки проверок."
-        if not NAME.fullmatch(self.name_edit.text().strip()):
+        if hidden := hidden_problem([
+            ("Имя", line_of(self.name_edit)), ("Репозиторий", line_of(self.repo)), ("Адрес git", line_of(self.remote)),
+            ("Базовая ветка", line_of(self.branch)), *(("Проверки", x) for row in self.checks.rows() for x in row),
+            *(("Защищённые пути", x) for x in lines_of(self.protected)),
+            *(("Пути песочницы", x) for x in lines_of(self.sandbox)),
+            *(("Исключения секретов", x) for x in lines_of(self.exceptions)), ("Канал Telegram", line_of(self.channel)),
+        ]):
+            return hidden
+        if not NAME.fullmatch(line_of(self.name_edit)):
             return "Имя: строчные латинские буквы, цифры и дефис."
         for edit, what in ((self.repo, "репозиторий"), (self.remote, "адрес git"), (self.branch, "базовую ветку")):
-            if not edit.text().strip():
+            if not line_of(edit):
                 return f"Нужно указать {what}."
         old = [s.value for s in (Step.TESTS, Step.QA) if self.steps[s].isChecked()]
         if old:
@@ -382,7 +463,7 @@ class ProjectEditor(Editor):
             "Список пуст: агент DEV может изменить тесты и скрипты, которые запускает CHECKS."))
         self.checks.setEnabled(self._checks is not None)
         super().refresh()
-        if self._checks is None and self.store.online and not self._loading and not self.checks_state.text():
+        if self._checks is None and not self._gone and self.store.online and not self._loading and not self.checks_state.text():
             self._load()  # the connection is back
 
     # ---- loading ----
@@ -404,8 +485,10 @@ class ProjectEditor(Editor):
             self._loading = False
             project, checks = result
             if project is None:
-                self.failed(Failure("Проекта больше нет в службе"))
+                self._gone = True
+                self.failed(Failure(GONE))
                 return
+            self._gone = False
             if self.dirty():  # only the checks were not editable yet
                 self._checks = checks
                 base = dict(self._baseline, checks=checks)
@@ -481,19 +564,20 @@ class AgentEditor(Editor):
         super().__init__(store, f"Агент {t.one_line(agent.name, 60)}" if agent else "Новый агент")
         self.project_id = project_id
         self._agent = agent
+        self._parked: set[str] | None = None  # write tools to give back when the role may have them again
         self.hint.setText(f"Проект {store.project_name(project_id)}. Изменения действуют со следующей попытки.")
         self.name_edit = QLineEdit()
-        self.role = QComboBox()
+        self.role = Combo()
         for r in Role:
             self.role.addItem(f"{r.value}: {t.ROLE[r]}", r)
-        self.model = QComboBox()
+        self.model = Combo()
         self.model.setEditable(True)
-        self.model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.model.setSizeAdjustPolicy(Combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         used = {a.model for agents in store.agents.values() for a in agents}
         self.model.addItems([*MODELS, *sorted(used - set(MODELS))])
         self.active = QCheckBox("Работает в проекте")
         self.replaces = label(quiet=True, wrap=True)
-        self.timeout = QSpinBox()
+        self.timeout = Spin()
         self.timeout.setRange(1, 24 * 60)
         self.timeout.setSuffix(" мин")
         self.timeout.setMaximumWidth(120)
@@ -542,6 +626,7 @@ class AgentEditor(Editor):
         a = a or Agent(project_id=self.project_id, name="", role=Role.dev, model=MODELS[0], prompt="",
                        allowed_tools=[*READ_TOOLS, "Edit", "Write", "Bash"])
         self._seconds = a.timeout_s
+        self._parked = None
         self.name_edit.setText(a.name)
         self.role.setCurrentIndex(self.role.findData(a.role))
         self.model.setEditText(a.model)
@@ -552,6 +637,7 @@ class AgentEditor(Editor):
         self.other.setText(", ".join(x for x in a.allowed_tools if x not in self.tools))
         self.denied.setText(", ".join(a.disallowed_tools))
         self.prompt.setPlainText(a.prompt)
+        self._parked = None
         self._role_changed()
 
     def _role(self) -> Role:
@@ -559,17 +645,23 @@ class AgentEditor(Editor):
 
     def _role_changed(self) -> None:
         read_only = self._role().read_only
+        if read_only and self._parked is None:
+            self._parked = {n for n in WRITE_TOOLS if self.tools[n].isChecked()}
         for name in WRITE_TOOLS:
             box = self.tools[name]
             box.setEnabled(not read_only)
             if read_only:
                 box.setChecked(False)
+            elif self._parked is not None:
+                box.setChecked(name in self._parked)
+        if not read_only:
+            self._parked = None
         self.tools_note.setText("Этой роли запись и Bash запрещены." if read_only else "")
         self.edited()
 
     @staticmethod
     def _split(edit: QLineEdit) -> list[str]:
-        return [x.strip() for x in edit.text().split(",") if x.strip()]
+        return [y for x in edit.text().split(",") if (y := x.strip(BLANK))]
 
     def _timeout_s(self) -> int:
         """A saved value that is not a whole number of minutes survives an untouched field."""
@@ -578,8 +670,8 @@ class AgentEditor(Editor):
 
     def value(self) -> Any:
         return {
-            "name": self.name_edit.text().strip(), "role": self._role(),
-            "model": self.model.currentText().strip(), "active": self.active.isChecked(),
+            "name": line_of(self.name_edit), "role": self._role(),
+            "model": self.model.currentText().strip(BLANK), "active": self.active.isChecked(),
             "timeout_s": self._timeout_s(), "prompt": self.prompt.toPlainText(),
             "allowed_tools": [n for n, box in self.tools.items() if box.isChecked()] + self._split(self.other),
             "disallowed_tools": self._split(self.denied),
@@ -591,6 +683,11 @@ class AgentEditor(Editor):
                                           ("промпт", self.prompt.toPlainText().strip())) if not there]
         if lacks:
             return f"Нужно указать {', '.join(lacks)}."
+        if hidden := hidden_problem([
+            ("Имя", line_of(self.name_edit)), ("Модель", self.model.currentText().strip(BLANK)),
+            ("Инструменты", ", ".join(self._split(self.other))), ("Запрещены", ", ".join(self._split(self.denied))),
+        ]):
+            return hidden
         forbidden = [x for x in self._split(self.other) if x.split("(")[0] in WRITE_TOOLS]
         if self._role().read_only and forbidden:
             return f"Этой роли нельзя дать {', '.join(forbidden)}."

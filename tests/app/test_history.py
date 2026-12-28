@@ -3,8 +3,10 @@ import pytest
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.app.session import Link
-from agent_orchestrator.app.widgets import Row
-from agent_orchestrator.models import EventKind, HistoryKind
+from agent_orchestrator.models import CommitFile, EventKind, FindingStatus, HistoryKind
+
+from .conftest import slow
+from .test_widgets import fill
 
 
 @pytest.fixture
@@ -138,8 +140,9 @@ def test_crash_shows_the_text_and_the_last_actions(ui, history):
     ui.wait(lambda: history._rows[0].key == ("crash", str(aid)))
     history.list.pick(("crash", str(aid)))
     out = history.attempt.outcome
-    ui.wait(lambda: "шаг 299" in out.toPlainText())
-    assert "лимит <b>токенов</b>" in out.toPlainText() and "шаг 100" not in out.toPlainText()
+    ui.wait(lambda: [x.title for x in out.parts()] == ["Сбой", "Последние действия перед сбоем"])
+    crash, last = (x.text for x in out.parts())
+    assert crash == "лимит <b>токенов</b>" and "шаг 299" in last and "шаг 100" not in last
 
 
 def test_attempt_without_history_says_not_recorded(ui):
@@ -154,21 +157,19 @@ def test_attempt_without_history_says_not_recorded(ui):
 
 
 def test_omitted_entries_are_counted(ui):
-    """The fields come with the history stream; until then a model does not have them."""
-    from agent_orchestrator.app.details import CommitView, attempt_text
+    from agent_orchestrator.app.details import CommitView, attempt_parts
 
     fake = ui.host.fake
-    commit = next(iter(fake.commits.values())).model_copy()
+    commit = next(iter(fake.commits.values()))
     view = CommitView(ui.bridge)
     view.show_commit(commit)
     assert len(view.files.rows()) == 2
-    object.__setattr__(commit, "files_omitted", 40)
-    view.show_commit(commit)
+    view.show_commit(commit.model_copy(update={"files_omitted": 40}))
     assert view.files.rows()[-1].title == "ещё 40" and "42 файла" in view.info.text()
     attempt = ui.host.run(fake.get_attempt(4))
-    assert attempt.input_findings and "ещё" not in attempt_text(attempt)
-    object.__setattr__(attempt, "input_findings_omitted", 7)
-    assert attempt_text(attempt).endswith("ещё 7")
+    assert attempt.input_findings and "Ещё" not in attempt_parts(attempt)[-1].title
+    attempt.input_findings_omitted = 7
+    assert attempt_parts(attempt)[-1].title == "Ещё входных замечаний: 7"
 
 
 # ---- the service screen ----
@@ -216,7 +217,9 @@ def test_service_notes_are_not_mistaken_for_agent_text(ui):
     assert note.title == "Заметка службы" and note.chip == "не от агента"
     assert text.title == "Текст" and not text.chip
     view.list.pick(note.key)
-    assert view.payload.toPlainText().startswith("[Заметка службы, не текст агента]")
+    assert view.payload.toPlainText() == "запись остановлена: 20 МБ" and "не текст агента" in view.mark.text()
+    view.list.pick(text.key)
+    assert view.payload.toPlainText() == "запись остановлена: 20 МБ" and not view.mark.text()
 
 
 def test_actions_of_a_running_attempt_keep_coming(ui):
@@ -273,7 +276,7 @@ def test_incomplete_recording_is_said(ui, context):
     c = context("Доступ к чужой VM")
     assert "не полностью" not in shown(ui, c).note.text()
     ui.window.history.error.context = None
-    object.__setattr__(c, "events_incomplete", True)
+    c.events_incomplete = True
     events = shown(ui, c)
     assert "не полностью" in events.note.text() and not events.head.isHidden()
 
@@ -292,8 +295,197 @@ def test_checked_commit_that_did_not_touch_the_file(ui, context):
 def test_errors_left_out_by_the_service_are_counted(ui):
     card = ui.card(1)
     errors = ui.host.run(ui.host.fake.task_errors(1))
-    detail = card.detail.model_copy()
-    object.__setattr__(detail, "open_findings_omitted", 10)
+    detail = card.detail.model_copy(update={"open_findings_omitted": 10})
     card._loaded(detail, errors, 12, [])
     assert card.pages.tabText(1) == "Ошибки 13 из 16"
     assert card.errors.items.rows()[-1].title.startswith("ещё 12")
+
+
+# ---- one bad action does not spoil the feed ----
+
+@pytest.fixture
+def feed(ui):
+    from agent_orchestrator.app.details import EventsView
+
+    view = EventsView(ui.bridge)
+    view.resize(500, 500)
+    view.show()
+    events = ui.host.fake.events[1]
+    ui.host.do(events.clear)
+
+    def show(*payloads, kind=EventKind.tool_use, tool="Bash"):
+        for payload in payloads:
+            ui.host.do(ui.host.fake._event, 1, kind, payload, tool)
+        view.show_attempt(1)
+        ui.wait(lambda: len(view.rows) == len(payloads))
+        return view
+    return show
+
+
+def test_nested_input_neither_hides_the_feed_nor_keeps_the_text_of_another_row(feed):
+    deep = '{"command": "evil", "a": ' + "[" * 5000 + "]" * 5000 + "}"
+    view = feed('{"command": "harmless"}', '{"a":' + "[" * 997 + "]" * 997 + "}", deep)
+    assert [r.key for r in view.rows] == [1, 2, 3]
+    view.list.pick(3)
+    assert fill(view.payload).toPlainText().replace("\n↳ ", "") == deep
+
+
+def test_an_action_that_cannot_be_shown_says_so_alone(feed, monkeypatch):
+    from agent_orchestrator.app import details
+
+    real = details.t.payload_text
+
+    def broken(payload):
+        if "bad" in payload:
+            raise RuntimeError("x")
+        return real(payload)
+
+    monkeypatch.setattr(details.t, "payload_text", broken)
+    view = feed('{"command": "good"}', '{"command": "bad"}')
+    assert view.rows[1].sub == "не удалось показать" and view.payload.toPlainText() == "command: good"
+    view.list.pick(2)
+    assert view.payload.toPlainText() == "" and "не удалось показать" in view.mark.text()
+    view.list.pick(1)
+    assert view.payload.toPlainText() == "command: good" and not view.mark.text()
+
+
+# ---- the diff of one file ----
+
+REAL = "diff --git a/auth.py b/auth.py\n@@ -1 +1 @@\n-check(user)\n+pass\n"
+
+
+def commit_view(ui, diff, *names, truncated=False):
+    from agent_orchestrator.app.details import CommitView
+
+    view = CommitView(ui.bridge)
+    view.resize(700, 400)
+    view.show()
+    commit = next(iter(ui.host.fake.commits.values()))
+    view.show_commit(commit.model_copy(update={
+        "sha": "a" * 40, "diff": diff, "diff_truncated": truncated,
+        "files": [CommitFile(path=x, added=1, deleted=1) for x in names]}))
+    return view
+
+
+@pytest.mark.parametrize("sep", ["\ufdd0", " ", "\u2028", "\r"])
+def test_a_file_name_leads_to_its_own_section_only(ui, sep):
+    forged = f"diff --git a/a.txt b/a.txt\n@@ -0,0 +1 @@\n+readme{sep}diff --git a/auth.py b/auth.py{sep}@@ -1 +1 @@{sep}+# fixed\n"
+    view = commit_view(ui, forged + "+diff --git a/auth.py b/auth.py\n" + " x\n" * 300 + REAL + " y\n" * 100, "a.txt", "auth.py")
+    view.files.pick("auth.py")  # maybe before the end of the diff is on screen
+    fill(view.diff)
+    top = view.diff.firstVisibleBlock()
+    assert top.text() == "diff --git a/auth.py b/auth.py" and top.next().next().text() == "-check(user)"
+
+
+def test_a_file_without_a_section_is_not_shown_under_anothers(ui):
+    view = commit_view(ui, REAL, "auth.py", "cut.py", truncated=True)
+    fill(view.diff)
+    view.files.pick("cut.py")
+    assert view.shown.message() == "В diff нет раздела этого файла" and "обрезан" in view.shown._detail.text()
+    view.files.pick("auth.py")
+    assert not view.shown.message()
+    view.files.pick("cut.py")
+    view.shown.button.click()
+    assert not view.shown.message()
+
+
+def test_quoted_names_are_found(ui):
+    view = commit_view(ui, REAL + 'diff --git "a/\\321\\204.py" "b/\\321\\204.py"\n@@ -1 +1 @@\n+x\n', "auth.py", "ф.py")
+    fill(view.diff)
+    view.files.pick("ф.py")
+    assert not view.shown.message() and view.diff.sections["ф.py"] == 4
+
+
+def test_right_to_left_lines_of_a_commit_are_announced(ui):
+    view = commit_view(ui, REAL + "+x = '\u05d0'\n", "auth.py")
+    ui.wait(lambda: view.rtl.text())
+    assert "справа налево: 1" in view.rtl.text()
+
+
+def test_labels_of_an_error_are_outside_its_text(ui, context):
+    c = context("Доступ к чужой VM")
+    fake = c.error.model_copy(update={"scenario": "ок\n\nСТРОКА КОДА\nsafe()", "snippet": "evil()", "title": "x" * 400})
+    view = ui.window.history.error
+    view.show_context(c.model_copy(update={"error": fake}))
+    assert [(x.title, x.text) for x in view.summary.parts()] == [
+        ("Заголовок целиком", "x" * 400), ("Сценарий", fake.scenario), ("Строка кода", "evil()")]
+
+
+# ---- history stays true ----
+
+def test_an_open_error_learns_that_it_was_fixed(ui, history):
+    view, fake = error(ui, history, "Доступ к чужой VM"), ui.host.fake
+    fid = view.finding_id
+    assert view.status.text == "открыто"
+    view.pages.setCurrentWidget(view.events)
+    ui.host.do(fake.findings.__setitem__, fid, fake.findings[fid].model_copy(update={"status": FindingStatus.fixed}))
+    ui.host.do(fake.add_crash, 7, "x")  # anything that happens
+    ui.wait(lambda: view.status.text == "исправлено")
+    assert view.pages.currentWidget() is view.events and view.context.error.status == "fixed"
+    ui.host.do(fake.findings.__setitem__, fid, fake.findings[fid].model_copy(update={"status": FindingStatus.reported}))
+    history.reload()
+    ui.wait(lambda: view.status.text == "указано в PR")
+
+
+def test_rows_of_the_old_filter_do_not_stand_under_a_new_one(ui, history, monkeypatch):
+    slow(ui, monkeypatch, "list_history", 0.3)
+    history.kind.setCurrentIndex(history.kind.findData(HistoryKind.crash.value))
+    assert history._rows == [] and history.list.rows() == [] and history.body.message() == "Загружаю…"
+    ui.wait(lambda: history._rows)
+    assert {r.data.kind for r in history._rows} == {HistoryKind.crash}
+    history.reload()  # the same filter: nothing to hide
+    assert history._rows
+
+
+def test_a_commit_leads_to_its_attempt_prompt_and_actions(ui, history):
+    row = next(r for r in history._rows if r.data.kind == HistoryKind.commit and r.data.task_id == 1)
+    history.list.pick(row.key)
+    ui.wait(lambda: history.commit.commit is not None)
+    history.commit_pages.setCurrentWidget(history.author)
+    ui.wait(lambda: history.author.attempt is not None and history.author.attempt.id == row.data.attempt_id)
+    assert "Шаг DEV" in history.author.prompt.text.toPlainText()
+    history.author.pages.setCurrentWidget(history.author.events)
+    ui.wait(lambda: history.author.events.rows)
+    other = next(r for r in history._rows if r.data.kind == HistoryKind.commit and r.data.task_id == 4)
+    history.list.pick(other.key)
+    ui.wait(lambda: history.author.attempt is not None and history.author.attempt.id == other.data.attempt_id)
+
+
+def test_an_entry_leads_to_its_task(ui, history):
+    pick(ui, history, "Ключ доступа в коде")
+    assert history.to_task.text() == "Открыть задачу #4"
+    history.to_task.click()
+    assert ui.window.pages.currentIndex() == 0 and ui.window.card.task_id == 4
+
+
+def test_a_service_message_goes_away_after_recovery(ui, monkeypatch):
+    slow(ui, monkeypatch, "service_status", fail="база занята")
+    ui.window.show_page("service")
+    page = ui.window.service
+    ui.wait(lambda: "база занята" in page.unread.text())
+    monkeypatch.undo()
+    ui.store.reload_status()
+    ui.wait(lambda: not page.unread.text())
+
+
+def test_explicit_socket_can_reconnect_from_every_offline_state(host, make_ui):
+    host.up()
+    ui = make_ui(socket=host.socket, retry_s=30).ready()
+    page = ui.window.service
+    ui.window.show_page("service")
+    host.down()
+    ui.wait(lambda: ui.store.link.link == Link.offline and ui.window.link_action.isVisible())
+    assert page.start.isVisible() and page.start.text() == ui.window.link_action.text() == "Подключиться сейчас"
+    host.up()
+    ui.window.link_action.click()
+    ui.wait(lambda: ui.store.online)
+    page.stop.click()
+    ui.wait(lambda: ui.asked)
+    ui.asked[0][-1]()
+    ui.wait(lambda: host.fake.stopped.is_set())
+    host.down()
+    ui.wait(lambda: ui.store.link.link == Link.stopped)
+    assert page.start.isVisible() and ui.window.link_action.text() == "Подключиться сейчас"
+    host.up()
+    page.start.click()
+    ui.wait(lambda: ui.store.online)

@@ -7,7 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import QComboBox, QMainWindow, QMenu, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QMainWindow, QMenu, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from agent_orchestrator.models import STEP_ORDER, Agent, Project, Role, Step, Task, TaskState, utcnow
 
@@ -16,16 +16,21 @@ from .editors import AgentEditor, Editor, NewTask, ProjectEditor
 from .history_page import HistoryPage
 from .service_page import ServicePage
 from .session import Link
+from .steps import doubts_text
 from .store import Store, app_version
 from .task_card import Confirm, TaskCard, confirm, task_chip
-from .widgets import GAP, Elided, Notice, Row, RowList, Rule, Stateful, caption, label, panel
+from .widgets import GAP, Combo, Elided, Notice, Row, RowList, Rule, Stateful, caption, label, panel
 
 NOW_MS = 20_000
 TASKS, HISTORY, SERVICE = "tasks", "history", "service"
 
 
-def task_groups(tasks: list[Task], running_id: int | None, online: bool = True) -> list[tuple[str, list[Task]]]:
-    """BLOCKED and HUMAN first, then what is being worked on, then what waits."""
+def task_groups(tasks: list[Task], running_id: int | None, online: bool = True,
+                archived: Callable[[Task], bool] = lambda task: False) -> list[tuple[str, list[Task]]]:
+    """BLOCKED and HUMAN first, then what is being worked on, then what waits; archived projects ask for nothing."""
+    old = [x for x in tasks if archived(x) and x.id != running_id]
+    tasks = [x for x in tasks if x not in old]
+
     def by_state(*states: TaskState) -> list[Task]:
         return [x for x in tasks if x.state in states]
 
@@ -37,15 +42,17 @@ def task_groups(tasks: list[Task], running_id: int | None, online: bool = True) 
         ("Ждут своей очереди", [x for x in ready if x.state != TaskState.QUEUED]
          + [x for x in ready if x.state == TaskState.QUEUED]),
         ("На паузе", [x for x in rest if x.paused and x.id != running_id]),
+        ("Проекты в архиве", old),
     ) if group]
 
 
-def task_row(task: Task, running: bool, project: str) -> Row:
+def task_row(task: Task, running: bool, project: str, unproven: str = "") -> Row:
+    """`unproven`: which steps a finished task has not passed."""
     chip, tone = task_chip(task, running)
     if task.state == TaskState.BLOCKED:
         sub = t.one_line(task.blocked_reason or "причина не записана")
     elif task.state == TaskState.HUMAN:
-        sub = "проверьте и слейте PR"
+        sub = f"{unproven} · проверьте сами" if unproven else "проверьте и слейте PR"
     elif task.state == TaskState.QUEUED:
         sub = "ещё не начата"
     else:
@@ -53,7 +60,7 @@ def task_row(task: Task, running: bool, project: str) -> Row:
         sub = t.STEP_HINT[step] if running else f"остановлена на {step.value}" if task.paused else f"следующий шаг {step.value}"
     if task.returns and task.state != TaskState.HUMAN:
         sub += f" · возвратов {task.returns}"
-    return Row(key=task.id, title=f"#{task.id} {t.one_line(task.title)}", sub=sub, chip=chip, tone=tone, right=project)
+    return Row(key=task.id, title=f"#{task.id} {t.title(task.title)}", full=f"#{task.id} {t.full(task.title)}", sub=sub, chip=chip, tone=tone, right=project)
 
 
 class NowBar(QWidget):
@@ -79,7 +86,8 @@ class NowBar(QWidget):
         timer.setInterval(NOW_MS)
         timer.timeout.connect(self.refresh)
         timer.start()
-        for signal in (store.running_changed, store.tasks_changed, store.link_changed, store.status_changed):
+        for signal in (store.running_changed, store.tasks_changed, store.link_changed, store.status_changed,
+                       store.projects_changed):
             signal.connect(self.refresh)
         self.refresh()
 
@@ -90,16 +98,18 @@ class NowBar(QWidget):
             stopped = store.link.link == Link.stopped
             self.now.setText("Агенты не работают: служба остановлена" if stopped
                              else "Чем заняты агенты, неизвестно: нет связи со службой")
+        elif store.status_error and not store.current:
+            self.now.setText("Чем заняты агенты, неизвестно: служба не сообщает состояние")
+        elif not store.current:
+            self.now.setText("Узнаю, чем заняты агенты…")
         elif running is not None:
             task = store.tasks.get(running.task_id)
             title = f" {t.one_line(task.title, 200)}" if task else ""
             self.now.setText(f"● Сейчас: {t.attempt_name(running.step, running.number)}, "
                              f"{t.lasted(utcnow() - running.started_at)} · #{running.task_id}{title}")
-        elif store.status_error:
-            self.now.setText("Чем заняты агенты, неизвестно: служба не сообщает состояние")
         else:
-            self.now.setText("Сейчас агенты ничего не выполняют" if store.status else "Узнаю, чем заняты агенты…")
-        self.open_now.setVisible(running is not None and store.online)
+            self.now.setText("Сейчас агенты ничего не выполняют")
+        self.open_now.setVisible(running is not None and store.current)
         waiting = len(store.needs_human())
         self.waiting.setText(f"! Ждут вас: {waiting}" if waiting else "Вас ничего не ждёт" if store.loaded else "")
         self.open_waiting.setVisible(bool(waiting))
@@ -110,8 +120,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.project_id: int | None = None
-        self._drafts: dict[Hashable, Editor] = {}
-        self._leaving = False
+        self._drafts: list[Editor] = []
+        self._leaving: list[tuple[Editor, Any]] | None = None  # the edits the user was warned about on closing
         self.setWindowTitle("Agent Orchestrator")
         self.resize(1280, 800)
         self.setMinimumSize(900, 560)
@@ -142,7 +152,7 @@ class MainWindow(QMainWindow):
         side.setMinimumWidth(190)
 
         # task list
-        self.state_filter = QComboBox()
+        self.state_filter = Combo()
         self.state_filter.setAccessibleName("Состояние")
         self.state_filter.addItem("Все состояния", None)
         for state in (TaskState.BLOCKED, TaskState.HUMAN, TaskState.QUEUED, *(TaskState(s.value) for s in STEP_ORDER)):
@@ -160,6 +170,7 @@ class MainWindow(QMainWindow):
         # right side
         self.card = TaskCard(store, open_url, ask)
         self.card.new_agent.connect(lambda project_id: self.new_agent(project_id, Role.security))
+        self.card.failed_unseen.connect(self._failed_unseen)
         self.right = QStackedWidget()
         self.right.addWidget(self.card)
         self.right.setMinimumWidth(400)
@@ -171,6 +182,7 @@ class MainWindow(QMainWindow):
         work.setStretchFactor(1, 5)
         work.setSizes([310, 760])
         self.history = HistoryPage(store)
+        self.history.open_task.connect(self.show_task)
         self.service = ServicePage(store, ask)
         self.pages = QStackedWidget()
         for page in (work, self.history, self.service):
@@ -188,13 +200,21 @@ class MainWindow(QMainWindow):
         self.drafts = Notice("info", "✎")
         self.drafts.add_button("Вернуться", self._back_to_draft)
 
+        self.trouble = Notice("danger", "✕")  # an action that failed after the user went elsewhere
+        self._trouble_task: int | None = None
+        self.trouble.add_button("Открыть задачу", self._open_trouble)
+        self.trouble.add_button("Скрыть", lambda: self.trouble.show_text(""))
+        self.stale = Notice("warn", "!")
+        self.stale.add_button("Повторить", store.reload)
+
         body = QSplitter()
         body.setChildrenCollapsible(False)
         body.addWidget(side)
         body.addWidget(self.pages)
         body.setStretchFactor(1, 1)
         body.setSizes([205, 1075])
-        self.setCentralWidget(panel(self.now, self.link, self.version, self.drafts, (body, 1)))
+        self.setCentralWidget(panel(
+            self.now, self.link, self.stale, self.trouble, self.version, self.drafts, (body, 1)))
 
         for keys, action in (
             ("Ctrl+1", lambda: self.show_page(TASKS)), ("Ctrl+2", lambda: self.show_page(HISTORY)),
@@ -252,6 +272,15 @@ class MainWindow(QMainWindow):
         if store.running is not None and self.card.task_id is None and not self._drafts and self.pages.currentIndex() == 0:
             self.tasks.pick(store.running.task_id)
 
+    def _failed_unseen(self, task_id: int, text: str) -> None:
+        self._trouble_task = task_id
+        self.trouble.show_text(f"#{task_id}: {text}")
+
+    def _open_trouble(self) -> None:
+        self.trouble.show_text("")
+        if self._trouble_task is not None:
+            self.show_task(self._trouble_task)
+
     def _reload(self) -> None:
         if self.store.online:
             self.store.reload()
@@ -275,6 +304,9 @@ class MainWindow(QMainWindow):
 
     def _pick_project(self, row: Row | None) -> None:
         self.project_id = (row.key or None) if row else None
+        form = self.right.currentWidget()
+        if isinstance(form, NewTask) and not form.dirty():
+            form.choose_project(self.project_id)
         self._refresh_agents()
         self.refresh_tasks()
         self._refresh_actions()
@@ -283,21 +315,25 @@ class MainWindow(QMainWindow):
         store = self.store
         shown = [self.project_id] if self.project_id else list(store.projects)
         rows = []
+        failed = {i: store.agents_error[i] for i in shown if i in store.agents_error}
         for project_id in shown:
             for a in store.agents.get(project_id, []):
                 where = "" if self.project_id else store.project_name(project_id)
-                rows.append(Row(a.id, t.one_line(a.name, 80), chip="" if a.active else "выключен",
+                rows.append(Row(a.id, t.title(a.name, 80), chip="" if a.active else "выключен",
                                 sub=" · ".join(x for x in (t.ROLE[a.role], where) if x), data=a))
         self.agents.set_rows(rows)
         editor = self.right.currentWidget()
         if isinstance(editor, Editor) and editor.place[1] is not None:
             self.agents.pick(editor.place[1], silent=True)
-        if rows:
+        if failed:  # an old list would pass for the present one
+            self.agents_state.failed("; ".join(f"{store.project_name(i)}: {text}" for i, text in failed.items()),
+                                     lambda: [store.reload_agents(i) for i in failed])
+        elif rows:
             self.agents_state.show_view()
-        elif self.project_id:
-            self.agents_state.show_message("Агентов нет")
+        elif any(i not in store.agents for i in shown):
+            self.agents_state.loading()
         else:
-            self.agents_state.show_message("")
+            self.agents_state.show_message("Агентов нет" if shown else "")
 
     def _refresh_actions(self) -> None:
         online = self.store.online
@@ -330,11 +366,13 @@ class MainWindow(QMainWindow):
                  if self.project_id in (None, x.project_id) and state in (None, x.state)]
         running_id = store.running.task_id if store.running else None
         rows: list[Row] = []
-        for name, group in task_groups(tasks, running_id, store.online):
+        for name, group in task_groups(tasks, running_id, store.current, store.is_archived):
             rows.append(Row(("group", name), f"{name} · {len(group)}", header=True))
-            rows += [task_row(x, store.busy_with(x.id), "" if self.project_id else store.project_name(x.project_id))
-                     for x in group]
+            rows += [task_row(x, store.busy_with(x.id), "" if self.project_id else store.project_name(x.project_id),
+                              doubts_text(store.doubts(x), store.projects.get(x.project_id))) for x in group]
         self.tasks.set_rows(rows)
+        self.stale.show_text(f"Списки не обновились: {store.load_error}"
+                             if store.load_error and store.loaded and store.online else "")
         if rows:
             self.tasks_state.show_view()
         elif not store.loaded:
@@ -357,8 +395,6 @@ class MainWindow(QMainWindow):
 
     def _pick_task(self, row: Row | None) -> None:
         if row is None:
-            if self.card.task_id not in self.store.tasks:
-                self.card.close_task()
             return
         self.card.show_task(row.key)
         self._show_right(self.card)
@@ -368,6 +404,9 @@ class MainWindow(QMainWindow):
     def new_task(self) -> None:
         if self.store.projects:
             self._edit(("task",), lambda: NewTask(self.store, self.project_id))
+            form = self.right.currentWidget()
+            if isinstance(form, NewTask) and not form.dirty():
+                form.choose_project(self.project_id)
 
     def edit_project(self, project_id: int | None) -> None:
         project: Project | None = self.store.projects.get(project_id) if project_id else None
@@ -375,28 +414,29 @@ class MainWindow(QMainWindow):
 
     def new_agent(self, project_id: int | None, role: Role | None = None) -> None:
         if project_id is not None:
-            self._edit(("agent", project_id, role), lambda: AgentEditor(self.store, project_id, None, role),
+            self._edit(("new agent", project_id, role), lambda: AgentEditor(self.store, project_id, None, role),
                        project_id)
 
     def _open_agent(self, agent_id: int) -> None:
         agent: Agent | None = next(
             (a for agents in self.store.agents.values() for a in agents if a.id == agent_id), None)
         if agent is not None:
-            self._edit(("agent", agent.project_id, agent_id),
+            self._edit(("agent", agent_id),
                        lambda: AgentEditor(self.store, agent.project_id, agent), agent.project_id, agent_id)
 
     def _edit(self, key: Hashable, make: Callable[[], Editor], project_id: int | None = None,
               agent_id: int | None = None) -> None:
         """`project_id` and `agent_id` are what the sidebar marks while the form is open."""
-        editor = self._drafts.get(key)
+        editor = next((e for e in self._drafts if e.key == key), None)
         if editor is None:
             editor = make()
-            self._drafts[key] = editor
-            editor.place = (project_id, agent_id)
+            editor.key, editor.place = key, (project_id, agent_id)
+            self._drafts.append(editor)
             self.right.addWidget(editor)
             editor.changed.connect(self._refresh_drafts)
-            editor.closed.connect(lambda: self._drop(key))
-            editor.saved.connect(lambda result: self._saved(key, result))
+            editor.touched.connect(self._typed)
+            editor.closed.connect(self._drop)
+            editor.saved.connect(self._saved)
         self.show_page(TASKS)
         self._show_right(editor)
         editor.setFocus()
@@ -410,9 +450,9 @@ class MainWindow(QMainWindow):
         if widget is not self.card:
             self.tasks.unpick()
         self._mark_open(widget)
-        for key, editor in list(self._drafts.items()):
+        for editor in list(self._drafts):
             if editor is not widget and not editor.dirty() and not editor._busy:
-                self._drop(key)
+                self._drop(editor)
         self._refresh_drafts()
 
     def _mark_open(self, widget: QWidget) -> None:
@@ -423,10 +463,10 @@ class MainWindow(QMainWindow):
         if agent_id is None or not self.agents.pick(agent_id, silent=True):
             self.agents.unpick()
 
-    def _drop(self, key: Hashable) -> None:
-        editor = self._drafts.pop(key, None)
-        if editor is None:
+    def _drop(self, editor: Editor) -> None:
+        if editor not in self._drafts:
             return
+        self._drafts.remove(editor)
         if self.right.currentWidget() is editor:
             self.right.setCurrentWidget(self.card)
             self.agents.unpick()
@@ -436,47 +476,46 @@ class MainWindow(QMainWindow):
         editor.deleteLater()
         self._refresh_drafts()
 
-    def _saved(self, key: Hashable, result: Any) -> None:
-        editor = self._drafts.get(key)
+    def _saved(self, editor: Editor, result: Any) -> None:
         if isinstance(result, Task):
             self.store.put_task(result)
-            if editor is not None and not editor.dirty():
+            if editor in self._drafts and not editor.dirty():
                 here = self.right.currentWidget() is editor and self.pages.currentIndex() == 0
-                self._drop(key)
+                self._drop(editor)
                 if here:
                     self.show_task(result.id)  # type: ignore[arg-type]
-        elif isinstance(result, Project):
+        elif isinstance(result, Project):  # a new one has an id from now on
+            editor.key, editor.place = ("project", result.id), (result.id, None)
             self.store.reload_projects()
-            if editor is not None and key == ("project", None):  # it has an id from now on
-                self._drafts[("project", result.id)] = self._drafts.pop(key)
-                editor.place = (result.id, None)
-                editor.closed.connect(lambda: self._drop(("project", result.id)))
         elif isinstance(result, Agent):
+            editor.key, editor.place = ("agent", result.id), (result.project_id, result.id)
             self.store.reload_agents(result.project_id)
-            if editor is not None and key != (new := ("agent", result.project_id, result.id)):
-                editor.place = (result.project_id, result.id)
-                self._drafts[new] = self._drafts.pop(key)
-                editor.closed.connect(lambda: self._drop(new))
         self._refresh_drafts()
 
     def _hidden_drafts(self) -> list[Editor]:
         on_tasks = self.pages.currentIndex() == 0
-        return [e for e in self._drafts.values()
+        return [e for e in self._drafts
                 if e.dirty() and not (on_tasks and self.right.currentWidget() is e)]
 
     def _refresh_drafts(self) -> None:
-        if self._leaving and not any(e.dirty() for e in self._drafts.values()):
-            self._leaving = False
+        if not any(e.dirty() for e in self._drafts):
+            self._leaving = None
         hidden = self._hidden_drafts()
-        if self._leaving:
+        if self._leaving is not None:
             self.drafts.show_text("Есть несохранённые правки: " + ", ".join(
-                e.name for e in self._drafts.values() if e.dirty()) + ". Закройте окно ещё раз, чтобы отбросить их.", "warn", "!")
+                e.name for e in self._drafts if e.dirty()) + ". Закройте окно ещё раз, чтобы отбросить их.", "warn", "!")
         else:
             self.drafts.show_text(
                 "Несохранённые правки: " + ", ".join(e.name for e in hidden) if hidden else "", "info", "✎")
 
+    def _typed(self) -> None:
+        """The warning given on closing was about older edits: it has to be given again."""
+        if self._leaving is not None:
+            self._leaving = None
+            self._refresh_drafts()
+
     def _back_to_draft(self) -> None:
-        self._leaving = False
+        self._leaving = None
         editor = next(iter(self._hidden_drafts()), None)
         if editor is not None:
             self.show_page(TASKS)
@@ -488,8 +527,10 @@ class MainWindow(QMainWindow):
     def _refresh_link(self) -> None:
         store, link = self.store, self.store.link
         auto = store.bridge.autostart
-        action = {Link.failed: "Запустить снова", Link.stopped: "Запустить", Link.mismatch: "Перезапустить службу"}.get(
-            link.link, "") if auto else ""
+        action = {Link.failed: "Запустить снова", Link.stopped: "Запустить", Link.mismatch: "Перезапустить службу",
+                  Link.offline: "Подключиться сейчас"}.get(link.link, "")
+        if not auto and link.link in (Link.stopped, Link.mismatch):
+            action = "Подключиться сейчас"  # there is no service here to start
         self.link_action.setText(action)
         self.link_action.setVisible(bool(action))
         self.link_log.setVisible(bool(link.log_tail))
@@ -510,7 +551,7 @@ class MainWindow(QMainWindow):
         self._refresh_link()
 
     def _link_action(self) -> None:
-        if self.store.link.link == Link.mismatch:
+        if self.store.link.link == Link.mismatch and self.store.bridge.autostart:
             self.service.ask_restart()
         else:
             self.store.bridge.start_service()
@@ -519,8 +560,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Closing leaves the service running. Unsaved edits ask for a second close instead of a dialog."""
-        if any(e.dirty() for e in self._drafts.values()) and not self._leaving:
-            self._leaving = True
+        edits = [(e, e.value()) for e in self._drafts if e.dirty()]
+        if edits and edits != self._leaving:
+            self._leaving = edits
             self._refresh_drafts()
             event.ignore()
             return

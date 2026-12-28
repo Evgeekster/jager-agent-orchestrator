@@ -4,17 +4,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QComboBox, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import AttributionKind, HistoryItem, HistoryKind
 
 from . import text as t
 from .bridge import Failure
-from .details import AttemptView, CommitView, ErrorView, Requests
+from .details import AttemptView, CommitView, ErrorView, Requests, tabs
 from .store import Store
-from .widgets import GAP, Notice, Row, RowList, Stateful, panel
+from .widgets import GAP, Combo, Notice, Row, RowList, Stateful, panel
 
 NEWS_MS = 400
 
@@ -35,11 +35,13 @@ def history_row(i: HistoryItem) -> Row:
         tone = {"critical": "danger", "high": "danger", "medium": "warn"}.get(severity or "", "neutral")
         blamed = {AttributionKind.blame: f"внёс {who}" if who else "", AttributionKind.preexisting: "было до задачи"}
         sub = [t.place(i.file, i.line), blamed.get(i.attribution or AttributionKind.unknown, t.NO_CULPRIT), task]
-    return Row(key=(i.kind.value, i.ref), title=t.one_line(i.title) or kind, chip=chip, tone=tone,
+    return Row(key=(i.kind.value, i.ref), title=t.one_line(i.title) or kind, full=t.full(i.title), chip=chip, tone=tone,
                badge="безопасность" if i.security else "", right=t.when(i.ts), sub=" · ".join(x for x in sub if x), data=i)
 
 
 class HistoryPage(QWidget):
+    open_task = Signal(int)
+
     def __init__(self, store: Store) -> None:
         super().__init__()
         self._store = store
@@ -48,11 +50,12 @@ class HistoryPage(QWidget):
         self._loading = False
         self._stale = True
         self._rows: list[Row] = []
+        self._shown: dict[str, Any] | None = None  # the filters the rows were read with
 
-        def combo(name: str) -> QComboBox:
-            box = QComboBox()
+        def combo(name: str) -> Combo:
+            box = Combo()
             box.setAccessibleName(name)
-            box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            box.setSizeAdjustPolicy(Combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             box.setMinimumContentsLength(10)
             box.view().setTextElideMode(Qt.TextElideMode.ElideRight)
             return box
@@ -83,15 +86,23 @@ class HistoryPage(QWidget):
 
         bridge = store.bridge
         self.error, self.commit, self.attempt = ErrorView(bridge), CommitView(bridge), AttemptView(bridge)
+        self.author = AttemptView(bridge)  # the attempt that made the chosen commit
+        self.commit_pages = tabs((self.commit, "Diff"), (self.author, "Попытка"))
+        self.commit_pages.currentChanged.connect(self._load_author)
         self.empty = Stateful(QWidget())
         self.empty.show_message("Выберите запись", "Здесь появятся коммит, diff, промпт и действия агента.")
         self.detail = QStackedWidget()
-        for page in (self.empty, self.error, self.commit, self.attempt):
+        for page in (self.empty, self.error, self.commit_pages, self.attempt):
             self.detail.addWidget(page)
         split = QSplitter()
         split.setChildrenCollapsible(False)
         split.addWidget(self.body)
-        split.addWidget(self.detail)
+        self.to_task = QPushButton()
+        self.to_task.clicked.connect(self._open_task)
+        self.to_task.hide()
+        foot = panel(self.to_task, across=True, margins=(8, 4, 8, 6))
+        foot.layout().addStretch(1)  # type: ignore[union-attr]
+        split.addWidget(panel((self.detail, 1), foot))
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
         split.setSizes([380, 520])
@@ -117,7 +128,7 @@ class HistoryPage(QWidget):
 
     # ---- filters ----
 
-    def _choices(self, box: QComboBox, everything: str, items: list[tuple[str, Any]]) -> bool:
+    def _choices(self, box: Combo, everything: str, items: list[tuple[str, Any]]) -> bool:
         """Refill keeping the choice; True if the choice had to be dropped."""
         now = [(box.itemText(i), box.itemData(i)) for i in range(box.count())]
         want = [(everything, None), *items]
@@ -173,6 +184,7 @@ class HistoryPage(QWidget):
             self.reload()  # also applies a filter chosen while offline
         else:
             self._timer.start()
+            self._refresh_detail()
 
     def reload(self) -> None:
         if not self.isVisible():
@@ -191,6 +203,12 @@ class HistoryPage(QWidget):
         self._news.drop()
         self._cursor = None
         self._loading = True
+        filters = self._filters()
+        if filters != self._shown:  # rows of other filters must not stand under these
+            self._rows = []
+            self.list.set_rows([])
+            self.more.hide()
+        self._shown = filters
         if not self._rows:
             self.body.loading()
 
@@ -198,9 +216,10 @@ class HistoryPage(QWidget):
             self._rows = []
             self.list.verticalScrollBar().setValue(0)
             self._add(page)
+            self._refresh_detail()
 
         self._requests.begin(self._store.bridge.request(
-            self, p.HISTORY_LIST, self._filters(), p.HistoryPage.model_validate, ok, self._failed_first))
+            self, p.HISTORY_LIST, filters, p.HistoryPage.model_validate, ok, self._failed_first))
 
     def _failed_first(self, failure: Failure) -> None:
         self._loading = False
@@ -254,6 +273,7 @@ class HistoryPage(QWidget):
 
     def _look_for_news(self) -> None:
         """Offer new entries instead of moving the list under the reader."""
+        self._refresh_detail()
         if not self.isVisible() or not self._store.online or self._loading:
             return
 
@@ -272,16 +292,42 @@ class HistoryPage(QWidget):
     # ---- the chosen entry ----
 
     def _pick(self, row: Row | None) -> None:
+        self.to_task.setVisible(row is not None)
         if row is None:
             self.detail.setCurrentWidget(self.empty)
             return
         item: HistoryItem = row.data
+        self.to_task.setText(f"Открыть задачу #{item.task_id}")
+        self.to_task.setEnabled(item.task_id in self._store.tasks)
         if item.kind == HistoryKind.commit:
-            self.detail.setCurrentWidget(self.commit)
+            self.detail.setCurrentWidget(self.commit_pages)
             self.commit.load(item.ref)
+            self._load_author()
         elif item.kind == HistoryKind.finding:
             self.detail.setCurrentWidget(self.error)
             self.error.load(int(item.ref))
         else:
             self.detail.setCurrentWidget(self.attempt)
             self.attempt.load(int(item.ref))
+
+    def _load_author(self) -> None:
+        """How the commit came to be: the attempt with its prompt and actions, read once it is looked at."""
+        row = self.list.current()
+        if row is None or row.data.kind != HistoryKind.commit or self.commit_pages.currentWidget() is not self.author:
+            return
+        item: HistoryItem = row.data
+        if self.author.attempt is None or self.author.attempt.id != item.attempt_id:
+            self.author.load(item.attempt_id)
+
+    def _refresh_detail(self) -> None:
+        """A finding may have been fixed and an attempt finished since the detail was read."""
+        row = self.list.current()
+        if row is None or not self.isVisible() or not self._store.online:
+            return
+        item: HistoryItem = row.data
+        if item.kind == HistoryKind.finding:
+            self.error.load(int(item.ref), refresh=True)
+
+    def _open_task(self) -> None:
+        if (row := self.list.current()) is not None:
+            self.open_task.emit(row.data.task_id)
