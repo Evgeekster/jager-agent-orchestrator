@@ -292,6 +292,43 @@ def test_checked_commit_that_did_not_touch_the_file(ui, context):
         assert events.body._detail.text().startswith(want)
 
 
+def test_a_renamed_file_is_looked_up_by_its_old_name(ui, context, monkeypatch):
+    c = context("Доступ к чужой VM")
+    asked, real = [], ui.host.fake.read_events
+
+    async def read_events(*args, **kw):
+        asked.append((args, kw))
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(ui.host.fake, "read_events", read_events)
+    c.error.file, c.error.origin_file = "api/machines.py", "api/vms.py"
+    events = shown(ui, c)
+    ui.wait(lambda: events.rows)
+    assert {r.data.file for r in events.rows} == {"api/vms.py"} and "machines" not in str(asked)
+    assert "В этом коммите файл назывался api/vms.py." in events.note.text()
+    assert "api/vms.py" in events.only_file.text()
+
+
+def test_checked_commit_is_matched_by_the_old_name_and_by_a_path_inside_the_clone(ui, context):
+    c = context("tests")
+    ui.window.show_page("history")
+    for update in ({"file": "new.png", "origin_file": "docs/schema.png"}, {"file": "/elsewhere/docs/schema.png"}):
+        ui.window.history.error.context = None
+        events = shown(ui, c.model_copy(update={"error": c.error.model_copy(update=update)}))
+        ui.wait(lambda: events.body.message() == "Действий с этим файлом нет")
+        assert events.body._detail.text().startswith("Правки через Bash")
+
+
+def test_actions_are_called_the_agents_own_report(ui, context):
+    events = shown(ui, context("Доступ к чужой VM"))
+    ui.wait(lambda: events.rows)
+    said = "По отчёту самого агента, это не доказательство."
+    assert said in events.note.text() and events.head.isVisibleTo(events)
+    events.show_attempt(1)  # the whole feed of an attempt, reached without an error
+    ui.wait(lambda: events.rows)
+    assert said in events.note.text() and events.head.isVisibleTo(events)
+
+
 def test_errors_left_out_by_the_service_are_counted(ui):
     card = ui.card(1)
     errors = ui.host.run(ui.host.fake.task_errors(1))

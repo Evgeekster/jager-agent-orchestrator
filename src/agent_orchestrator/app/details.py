@@ -9,7 +9,7 @@ from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QCheckBox, QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget
 
 from agent_orchestrator.api import protocol as p
-from agent_orchestrator.history import SERVICE
+from agent_orchestrator.history import SERVICE, resolve_file
 from agent_orchestrator.models import (
     AttemptDetail, AttemptEvent, AttemptStatus, AttributionKind, CommitDetail, CommitFile, ErrorContext, ErrorReport, EventKind,
     Outcome, Step,
@@ -24,6 +24,7 @@ from .widgets import (
 NOT_RECORDED_WHY = "Попытка была до появления истории."
 PURGED_WHY = "Действия агента хранятся 30 дней; у старых попыток их не было вовсе."
 INCOMPLETE = "Действия этой попытки записаны не полностью: часть ленты отсутствует."
+CLAIM = "По отчёту самого агента, это не доказательство."  # with Bash an agent can write any line into this feed
 BASH_NOTE = "Правки через Bash не называют файл: они видны только в полной ленте."
 SERVICE_NOTE = "Заметка службы, не текст агента."
 CUT = "Обрезано при записи: показано только начало."
@@ -112,10 +113,11 @@ class EventsView(QWidget):
         self.body.show_message(title, detail)
 
     def show_attempt(self, attempt_id: int, file: str | None = None, running: bool = False,
-                     incomplete: bool = False, untouched: bool = False) -> None:
+                     incomplete: bool = False, untouched: bool = False, renamed: bool = False) -> None:
         """The whole feed, or with `file` the actions on it and a switch to the whole feed.
 
         `incomplete`: the recording has gaps. `untouched`: the attempt's commit is known not to change `file`.
+        `renamed`: `file` is the name it had in this attempt, not the one in the error.
         """
         self._untouched = untouched
         self._attempt_id, self._file, self._running = attempt_id, file, running
@@ -123,8 +125,10 @@ class EventsView(QWidget):
             self.only_file.setChecked(file is not None)
         self.only_file.setText(caption(f"Только {t.one_line(file, 80)}") if file else "")
         self.only_file.setVisible(file is not None)
-        self.note.setText("\n".join(x for x in (INCOMPLETE if incomplete else "", BASH_NOTE if file else "") if x))
-        self.head.setVisible(file is not None or incomplete)
+        old_name = f"В этом коммите файл назывался {t.one_line(file, 200)}." if file and renamed else ""
+        self.note.setText("\n".join(x for x in (
+            CLAIM, INCOMPLETE if incomplete else "", old_name, BASH_NOTE if file else "") if x))
+        self.head.show()
         self._restart()
 
     def set_running(self, running: bool) -> None:
@@ -582,11 +586,13 @@ class ErrorView(QWidget):
             self.events.show_message(t.NOT_RECORDED, PURGED_WHY)
         else:
             assert c.introduced_by.id is not None
+            file = c.error.origin_file or c.error.file
+            changed = [f.path for f in c.commit.files] if c.commit is not None else []
             untouched = (c.error.attribution == AttributionKind.checked_commit and c.commit is not None
                          and not c.commit.files_omitted
-                         and c.error.file not in [f.path for f in c.commit.files])
-            self.events.show_attempt(c.introduced_by.id, c.error.file, untouched=untouched,
-                                     incomplete=c.events_incomplete)
+                         and resolve_file(file or "", changed, c.error.task_id) not in changed)
+            self.events.show_attempt(c.introduced_by.id, file, untouched=untouched, incomplete=c.events_incomplete,
+                                     renamed=c.error.origin_file is not None)
 
 
 Loader = Callable[[Any], None]
