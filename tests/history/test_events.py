@@ -175,14 +175,31 @@ def test_a_hostile_line_does_not_blow_up_memory():
 
 # ---- matching a finding's file ----
 
-@pytest.mark.parametrize("path,known,want", [
-    ("api/vms.py", ["api/vms.py"], "api/vms.py"), ("./api//vms.py", ["api/vms.py"], "api/vms.py"),
-    ("/home/u/clone/api/vms.py", ["api/vms.py", "b.py"], "api/vms.py"), ("vms.py", ["api/vms.py"], None),
-    ("/c/api/vms.py", ["api/vms.py", "vms.py"], None), ("/c/xapi/vms.py", ["api/vms.py"], None),
-    ("new.py", ["old.py"], None), ("", ["a"], None), ("../a", ["a"], None),
+WEB = ["package.json", "web/package.json"]
+
+
+@pytest.mark.parametrize("path,known,complete,want", [
+    ("api/vms.py", ["api/vms.py"], True, "api/vms.py"), ("./api//vms.py", [], True, "api/vms.py"),
+    ("vms.py", ["api/vms.py"], True, "vms.py"),  # a relative name is exact: never another file
+    ("", ["a"], True, None), ("../a", ["a"], True, None),
+    # inside the clone of task 7 the rest of the path is exact, whatever the commit lists
+    ("/x/demo/task-7/api/vms.py", ["vms.py"], True, "api/vms.py"), ("/x/demo/task-7/api/vms.py", [], False, "api/vms.py"),
+    ("/x/demo/task-7", ["a"], True, None), ("/x/demo/task-77/vms.py", ["b.py"], True, None),
+    # elsewhere: the longest suffix, and only when every changed file is known
+    ("/clones/1/web/package.json", WEB, True, "web/package.json"), ("/clones/1/package.json", WEB, True, "package.json"),
+    ("/clones/1/web/package.json", WEB, False, None), ("/c/zapi/vms.py", ["vms.py"], False, None),
+    ("/c/xapi/vms.py", ["api/vms.py"], True, None), ("/c/a.py", [], True, None),
 ])
-def test_resolve_file(path, known, want):
-    assert resolve_file(path, known) == want
+def test_resolve_file(path, known, complete, want):
+    assert resolve_file(path, known, 7, complete=complete) == want
+
+
+def test_clone_directory_is_the_one_the_workspace_uses(config):
+    from agent_orchestrator.models import Project, Task
+    from agent_orchestrator.workspace.workspace import Workspace
+    task = Task(id=7, project_id=1, title="t", description="d", acceptance_criteria=["a"])
+    project = Project(name="demo", repo="r", remote_url="u")
+    assert Workspace(config).clone_path(project, task).name == ev.clone_dir(7)
 
 
 def test_odd_blocks_do_not_lose_the_good_ones():

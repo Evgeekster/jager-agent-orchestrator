@@ -477,9 +477,9 @@ class Database(HistoryStore):
             return
         self._exec(f"UPDATE findings SET status=? WHERE id IN ({_marks(len(ids))})", (status.value, *ids))
 
-    def _errors(self, where: str, params: Sequence[Any]) -> list[ErrorReport]:
-        """Newest first."""
-        rows = self._all(f"{_ERROR_SELECT} WHERE {where} ORDER BY f.id DESC", params)
+    def _errors(self, where: str, params: Sequence[Any], order: str = "f.id DESC") -> list[ErrorReport]:
+        """Newest first by default."""
+        rows = self._all(f"{_ERROR_SELECT} WHERE {where} ORDER BY {order}", params)
         return [ErrorReport.model_validate(dict(r)) for r in rows]
 
     def task_errors(self, task_id: int) -> list[ErrorReport]:

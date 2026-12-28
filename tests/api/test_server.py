@@ -161,6 +161,7 @@ async def test_task_errors_result_shape(server, sock):
     async with ApiClient(sock) as c:
         r = await c.call(p.TASK_ERRORS, task_id=1)
     e = r["errors"][0]
+    assert r["omitted"] == 0
     assert e["introduced_commit"] == "abcdef1234567" and e["introduced_agent_role"] == "dev"
 
 

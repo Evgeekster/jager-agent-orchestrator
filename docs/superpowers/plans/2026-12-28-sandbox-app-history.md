@@ -61,6 +61,7 @@ class HistoryItem: kind: HistoryKind; ref: str     # sha | finding id | attempt 
 class ErrorContext: error: ErrorReport; found_by: AttemptDetail; commit: CommitDetail | None
                     introduced_by: AttemptDetail | None; file_events: list[AttemptEvent]
                     events_recorded: bool          # False: purged or never recorded
+                    events_incomplete: bool = False   # recording stopped at its limit, or lines were not parsed
 class ServiceStatus: pid: int; version: str; protocol: int; started_at; running_task_id, running_attempt_id: int | None
                      problems: list[str]; missing_tokens: list[str]; env_path: str
 
@@ -84,7 +85,9 @@ error_context(finding_id) -> ErrorContext                                       
 service_status() -> ServiceStatus                                                    # service.status
 stop_service(force: bool) -> None   # service.stop; running step and not force -> invalid_state
 # Wire: request params have the names above. Replies: a model is returned as is (AttemptDetail, EventPage, CommitDetail,
-#   HistoryPage, ErrorContext, ServiceStatus); commit.list -> {"commits": [...]} oldest first; service.stop -> {}.
+#   HistoryPage, ErrorContext, ServiceStatus); commit.list -> {"commits": [...]} oldest first;
+#   task.errors -> {"errors": [...], "omitted": int}, most severe first; TaskDetail.open_findings_omitted: int = 0;
+#   service.stop -> {}.
 # Limits: attempt.events 100, max 500; history.list 50, max 200. from_seq is inclusive.
 #   read_events may return fewer than limit events to bound the reply size; only an empty page is the end so far.
 #   ErrorContext.file_events: the first ERROR_CONTEXT_MAX_EVENTS (100), the rest via attempt.events with file=.

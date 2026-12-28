@@ -20,6 +20,7 @@ from agent_orchestrator.api.protocol import (
     MAX_REPLY_BYTES,
     TASK_CHANGED,
     ApiError,
+    ErrorList,
     EventPage,
     HistoryPage,
     LogPage,
@@ -38,7 +39,6 @@ from agent_orchestrator.models import (
     Config,
     ErrorContext,
     ErrorReport,
-    FindingStatus,
     HistoryKind,
     OutboxMessage,
     Project,
@@ -248,8 +248,9 @@ class Service:
 
     async def get_task(self, task_id: int) -> TaskDetail:
         task = self._task(task_id)
-        errors = [e for e in self.db.task_errors(task_id) if e.status == FindingStatus.open]
-        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors)
+        errors, omitted = self.db.bounded_errors(task_id, open_only=True)
+        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors,
+                          open_findings_omitted=omitted)
 
     async def add_task(
         self, project_id: int, title: str, description: str, acceptance_criteria: list[str]
@@ -279,7 +280,10 @@ class Service:
 
     async def task_errors(self, task_id: int) -> list[ErrorReport]:
         self._task(task_id)
-        return self.db.task_errors(task_id)
+        found, omitted = self.db.bounded_errors(task_id)
+        errors = ErrorList(found)
+        errors.omitted = omitted
+        return errors
 
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage:
         attempt = self.db.get_attempt(attempt_id)

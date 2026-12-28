@@ -56,20 +56,25 @@ def repo_path(path: Any, root: str | None) -> str | None:
     return _clean(path)
 
 
-def resolve_file(path: str, known: Iterable[str]) -> str | None:
-    """Which of the repo-relative `known` files a finding means by `path`; None: no match, or more than one.
+def clone_dir(task_id: int) -> str:
+    """Name of the directory of a task's clone, see `Workspace.clone_path`."""
+    return f"task-{task_id}"
 
-    A reviewer may name a file by its absolute path in the clone.
+
+def resolve_file(path: str, changed: Iterable[str], task_id: int, *, complete: bool = True) -> str | None:
+    """The repo-relative name of the file a finding calls `path`; None rather than a guess at another file.
+
+    A relative path is exact, and so is one inside the task's clone. An absolute path from elsewhere is matched with
+    the files `changed` by the commit, the longest name first, but only if that list is `complete`.
     """
-    known = set(known)
-    relative = repo_path(path, None)
-    if relative is not None:
-        return relative if relative in known else None
     if not path.startswith("/"):
-        return None
+        return repo_path(path, None)
     path = posixpath.normpath(path)
-    matches = [k for k in known if path.endswith("/" + k)]
-    return matches[0] if len(matches) == 1 else None
+    _, inside, rest = path.partition(f"/{clone_dir(task_id)}/")
+    if inside:
+        return repo_path(rest, None)
+    matches = [f for f in changed if path.endswith("/" + f)] if complete else []
+    return max(matches, key=len, default=None)
 
 
 def _result_text(content: Any) -> str:

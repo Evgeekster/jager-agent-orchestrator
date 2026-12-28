@@ -101,3 +101,25 @@ async def test_thousands_of_input_findings_fit_the_wire(client, w):
     assert got["input_findings"] and len(got["input_findings"]) + got["input_findings_omitted"] == 1900
     ctx = await client.call(p.ERROR_CONTEXT, finding_id=fid)
     assert ctx["introduced_by"]["input_findings_omitted"] == got["input_findings_omitted"]
+
+
+async def test_thousands_of_findings_do_not_break_the_task_card(client, w):
+    path = "/".join(["\x01" * 250] * 16)
+    w.find(*(finding(f"f{i}", file=f"{path}/{i}") for i in range(2500)), step=Step.CHECKS)
+    errors = await client.call(p.TASK_ERRORS, task_id=w.task.id)
+    assert errors["errors"] and len(errors["errors"]) + errors["omitted"] == 2500
+    detail = await client.call(p.TASK_GET, task_id=w.task.id)
+    assert detail["open_findings"] and len(detail["open_findings"]) + detail["open_findings_omitted"] == 2500
+
+
+async def test_nothing_is_omitted_normally(client, w):
+    w.find(finding("a"))
+    assert (await client.call(p.TASK_ERRORS, task_id=w.task.id))["omitted"] == 0
+    assert (await client.call(p.TASK_GET, task_id=w.task.id))["open_findings_omitted"] == 0
+
+
+async def test_few_but_enormous_findings_fit_the_wire_too(client, w):
+    w.find(*(finding("f").model_copy(update={"scenario": "\x01" * h.TEXT_MAX_BYTES}) for _ in range(300)))
+    errors = await client.call(p.TASK_ERRORS, task_id=w.task.id)
+    assert 0 < len(errors["errors"]) == 300 - errors["omitted"]
+    assert (await client.call(p.TASK_GET, task_id=w.task.id))["open_findings_omitted"] == errors["omitted"]

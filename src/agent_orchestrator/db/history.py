@@ -9,7 +9,7 @@ import base64
 import binascii
 import json
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, TypeVar
@@ -31,6 +31,7 @@ from ..models import (
     FindingIn,
     HistoryItem,
     HistoryKind,
+    Severity,
 )
 
 DIFF_MAX_BYTES = 2 * 1024 * 1024
@@ -44,6 +45,8 @@ PROMPT_MAX_BYTES = 4 * 1024 * 1024
 PROMPT_MAX_WIRE_BYTES = 16 * 1024 * 1024  # as JSON; only a prompt full of control characters gets there
 INPUT_FINDINGS_MAX = 200
 INPUT_FINDINGS_MAX_BYTES = 4 * 1024 * 1024  # as JSON
+TASK_ERRORS_MAX = 500
+TASK_ERRORS_MAX_BYTES = 16 * 1024 * 1024  # as JSON
 FILES_MAX_BYTES = 1024 * 1024  # JSON of one commit's file list
 TEXT_MAX_BYTES = 64 * 1024  # summary, error, scenario
 TITLE_MAX_BYTES = 2000
@@ -108,6 +111,18 @@ def cut_marked(text: str, limit: int) -> str:
 
 def wire_size(model: BaseModel) -> int:
     return len(model.model_dump_json().encode("utf-8"))
+
+
+def _fitting(errors: Iterable[ErrorReport], max_bytes: int) -> list[ErrorReport]:
+    """The first of them that together take at most `max_bytes` of JSON."""
+    kept: list[ErrorReport] = []
+    size = 0
+    for e in errors:
+        size += wire_size(e)
+        if size > max_bytes:
+            break
+        kept.append(e)
+    return kept
 
 
 def _event_size(event: AttemptEvent) -> int:
@@ -213,13 +228,7 @@ class HistoryStore:
             e.finding_id: e
             for e in self._errors("f.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
         }
-        inputs: list[ErrorReport] = []
-        size = 0
-        for i in ids:
-            size += wire_size(found[i]) if i in found else 0
-            if size > INPUT_FINDINGS_MAX_BYTES:
-                break
-            inputs += [found[i]] if i in found else []
+        inputs = _fitting([found[i] for i in ids if i in found], INPUT_FINDINGS_MAX_BYTES)
         return AttemptDetail(**dict(attempt), prompt=r["prompt"], input_findings=inputs,
                              input_findings_omitted=len(recorded) - len(inputs))
 
@@ -229,7 +238,7 @@ class HistoryStore:
         state = self._event_state.get(attempt_id)
         if state is None:
             size, count, stopped = c.execute(
-                f"SELECT COALESCE(SUM({_EVENT_SIZE}), 0), COUNT(*), COALESCE(MAX(truncated=1 AND tool=?), 0)"
+                f"SELECT COALESCE(SUM({_EVENT_SIZE}), 0), COUNT(*), COALESCE(MAX(truncated=1 AND kind='text' AND tool=?), 0)"
                 " FROM attempt_events WHERE attempt_id=?",
                 (EVENT_OVERHEAD, SERVICE, attempt_id),
             ).fetchone()
@@ -283,14 +292,15 @@ class HistoryStore:
             payload=payload, truncated=truncated,
         )
 
-    def _attempt_file(self, attempt_id: int, name: str) -> str:
-        """The name under which the attempt knows the file that a finding calls `name`."""
-        row = self._one("SELECT files FROM commits WHERE attempt_id=?", (attempt_id,))
-        known = [f["path"] for f in json.loads(row["files"])] if row else []
-        if (found := resolve_file(name, known)) is not None:
-            return found
-        rows = self._all("SELECT DISTINCT file FROM attempt_events WHERE attempt_id=? AND file IS NOT NULL", (attempt_id,))
-        return resolve_file(name, [r["file"] for r in rows]) or name
+    def _attempt_file(self, attempt_id: int, name: str) -> str | None:
+        """The name under which the attempt's events have the file that a finding calls `name`."""
+        row = self._one(
+            "SELECT a.task_id, c.files, c.files_omitted FROM attempts a LEFT JOIN commits c ON c.attempt_id = a.id"
+            " WHERE a.id=?", (attempt_id,))
+        if row is None:
+            return None
+        changed = [f["path"] for f in json.loads(row["files"] or "[]")]
+        return resolve_file(name, changed, row["task_id"], complete=not row["files_omitted"])
 
     def read_events(
         self, attempt_id: int, from_seq: int, limit: int, file: str | None = None,
@@ -354,6 +364,15 @@ class HistoryStore:
 
     # ---- queries ----
 
+    def bounded_errors(self, task_id: int, open_only: bool = False) -> tuple[list[ErrorReport], int]:
+        """A task's errors for one reply, most severe first, then newest; and how many were left out."""
+        where = "f.task_id=?" + (" AND f.status='open'" if open_only else "")
+        total = self._one(f"SELECT COUNT(*) FROM findings f WHERE {where}", (task_id,))[0]
+        rank = " ".join(f"WHEN '{s.value}' THEN {i}" for i, s in enumerate(Severity))
+        found = self._errors(where, (task_id, TASK_ERRORS_MAX), order=f"CASE f.severity {rank} END, f.id DESC LIMIT ?")
+        errors = _fitting(found, TASK_ERRORS_MAX_BYTES)
+        return errors, total - len(errors)
+
     def list_history(
         self, project_id: int | None = None, task_id: int | None = None, agent: str | None = None,
         kind: HistoryKind | None = None, security: bool | None = None, cursor: str | None = None, limit: int = 50,
@@ -402,6 +421,9 @@ class HistoryStore:
         row = self._one("SELECT * FROM commits WHERE attempt_id=?", (by,))
         ctx.commit = self._commit(CommitDetail, row) if row else None
         ctx.events_recorded = self._one("SELECT 1 FROM attempt_events WHERE attempt_id=? LIMIT 1", (by,)) is not None
+        ctx.events_incomplete = self._one(
+            "SELECT 1 FROM attempt_events WHERE attempt_id=? AND kind='text' AND tool=? LIMIT 1", (by, SERVICE)
+        ) is not None
         room = min(EVENT_PAGE_MAX_BYTES, max_bytes - wire_size(ctx))
         if error.file and room > 0:
             events = self.read_events(by, 0, max_events, file=error.file, max_bytes=room)

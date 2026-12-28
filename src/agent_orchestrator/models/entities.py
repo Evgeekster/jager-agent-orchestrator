@@ -381,6 +381,7 @@ class ErrorContext(BaseModel):
     introduced_by: AttemptDetail | None = None
     file_events: list[AttemptEvent] = Field(default_factory=list)  # of introduced_by, touching error.file; capped
     events_recorded: bool = False  # False: purged or never recorded
+    events_incomplete: bool = False  # the recording stopped at its limit, or some lines could not be parsed
 
 
 class ServiceStatus(BaseModel):

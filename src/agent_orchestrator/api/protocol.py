@@ -47,7 +47,7 @@ TASK_ADD = "task.add"
 TASK_STOP = "task.stop"
 TASK_RESUME = "task.resume"
 TASK_RETRY = "task.retry"
-TASK_ERRORS = "task.errors"  # params: task_id -> {"errors": [ErrorReport, ...]}
+TASK_ERRORS = "task.errors"  # task_id -> {"errors": [ErrorReport, ...], "omitted": int}, most severe first
 LOG_READ = "log.read"
 SUBSCRIBE = "subscribe"
 ATTEMPT_GET = "attempt.get"  # attempt_id -> AttemptDetail
@@ -166,7 +166,14 @@ def decode(line: bytes | str) -> Message:
 class TaskDetail(BaseModel):
     task: Task
     attempts: list[Attempt] = Field(default_factory=list)
-    open_findings: list[ErrorReport] = Field(default_factory=list)
+    open_findings: list[ErrorReport] = Field(default_factory=list)  # most severe first
+    open_findings_omitted: int = 0  # left out to bound the reply
+
+
+class ErrorList(list[ErrorReport]):
+    """What `task_errors` returns when it had to leave some out to bound the reply; a plain list omits none."""
+
+    omitted: int = 0
 
 
 class LogPage(BaseModel):

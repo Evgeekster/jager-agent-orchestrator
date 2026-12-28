@@ -5,7 +5,7 @@ import json
 import pytest
 
 from agent_orchestrator.models import (
-    AttemptEventIn, Attribution, AttributionKind, CommitDetail, CommitFile, EventKind, FindingIn, HistoryKind, Outcome, Role,
+    AttemptEventIn, Attribution, AttributionKind, CommitDetail, CommitFile, EventKind, FindingIn, FindingStatus, HistoryKind, Outcome, Role,
     Severity, Step, StepResult, Task, TaskState, Transition,
 )
 
@@ -210,6 +210,63 @@ def test_absolute_path_of_the_clone_is_matched_with_the_commit(w, db):
     ctx = db.error_context(w.find(finding(kind=AttributionKind.blame, by=dev, file=f"/home/u/clones/1/{FILE}"))[0])
     assert [e.file for e in ctx.file_events] == [FILE]
     assert [e.file for e in db.read_events(dev, 0, 10, file=f"/home/u/clones/1/{FILE}")] == [FILE]  # and so does paging
+
+
+def attempt_with(w, files, events, omitted=0):
+    a = w.db.start_attempt(w.task.id, Step.DEV, w.agents[Role.dev])
+    w.db.append_events(a.id, [AttemptEventIn(kind=EventKind.tool_use, tool="Edit", file=f, payload=str(f)) for f in events])
+    w.finish(a, commit=None if files is None else CommitDetail(
+        sha=f"{a.id:040x}", parent="0" * 40, task_id=0, attempt_id=0, subject="s", agent_name="x", diff="d",
+        files=[CommitFile(path=f) for f in files], files_omitted=omitted))
+    return a.id
+
+
+@pytest.mark.parametrize("files,events,omitted,path,want", [
+    (["package.json", "web/package.json"], ["package.json", "web/package.json"], 0, "/clones/1/web/package.json",
+     ["web/package.json"]),
+    (["package.json", "web/package.json"], ["package.json"], 0, "/clones/1/web/package.json", []),  # web/ through Bash
+    (["vms.py"], ["vms.py", "zapi/vms.py"], 1, "/clone/zapi/vms.py", []),  # the real file fell off the list
+    (["vms.py"], ["vms.py", "zapi/vms.py"], 1, "zapi/vms.py", ["zapi/vms.py"]),
+    (["vms.py"], ["vms.py", "zapi/vms.py"], 1, "/x/demo/task-{task}/zapi/vms.py", ["zapi/vms.py"]),
+    (None, ["vms.py"], 0, "/clone/zapi/vms.py", []),  # no commit recorded: nothing to match with
+    (None, ["vms.py", "zapi/vms.py"], 0, "/x/demo/task-{task}/zapi/vms.py", ["zapi/vms.py"]),
+])
+def test_never_the_actions_of_another_file(w, db, files, events, omitted, path, want):
+    by = attempt_with(w, files, events, omitted)
+    path = path.format(task=w.task.id)
+    ctx = db.error_context(w.find(finding(kind=AttributionKind.blame, by=by, file=path))[0])
+    assert [e.payload for e in ctx.file_events] == want == [e.payload for e in db.read_events(by, 0, 9, file=path)]
+
+
+def test_context_says_when_the_recording_is_incomplete(w, db):
+    from agent_orchestrator.history import SERVICE, service_note
+
+    def incomplete(*events):
+        a = db.start_attempt(w.task.id, Step.DEV, w.agents[Role.dev])
+        db.append_events(a.id, events)
+        w.finish(a)
+        return db.error_context(w.find(finding(kind=AttributionKind.blame, by=a.id))[0]).events_incomplete
+
+    assert not incomplete(AttemptEventIn(kind=EventKind.tool_use, tool=SERVICE, payload="x"))
+    assert incomplete(service_note("строка не разобрана"))
+    db._event_cap_bytes = 250
+    assert incomplete(*[AttemptEventIn(kind=EventKind.text, payload="x")] * 5)
+
+
+# ---- a task's errors ----
+
+def test_task_errors_are_bounded_most_severe_first(w, db, monkeypatch):
+    from agent_orchestrator.db import history as h
+    monkeypatch.setattr(h, "TASK_ERRORS_MAX", 3)
+    order = [Severity.low, Severity.critical, Severity.medium, Severity.high, Severity.critical]
+    w.find(*(finding(str(i)).model_copy(update={"severity": s}) for i, s in enumerate(order)))
+    errors, omitted = db.bounded_errors(w.task.id)
+    assert titles(errors) == ["4", "1", "3"] and omitted == 2
+    db.set_findings_status([errors[0].finding_id], FindingStatus.fixed)
+    errors, omitted = db.bounded_errors(w.task.id, open_only=True)
+    assert titles(errors) == ["1", "3", "2"] and omitted == 1
+    monkeypatch.setattr(h, "TASK_ERRORS_MAX", 100)
+    assert titles(db.bounded_errors(w.task.id)[0]) == ["4", "1", "3", "2", "0"] and db.bounded_errors(999) == ([], 0)
 
 
 def test_a_renamed_file_is_not_guessed(w, db):

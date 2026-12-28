@@ -150,6 +150,13 @@ def test_every_stored_column_counts_towards_the_cap(tmp_path, column):
     db.close()
 
 
+def test_a_tool_named_like_the_service_does_not_stop_the_recording(db, dev):
+    forged = ev("y" * (h.EVENT_MAX_BYTES + 1), EventKind.tool_use, tool=SERVICE)
+    assert db.append_event(dev.id, forged).truncated
+    db._event_state.clear()
+    assert db.append_event(dev.id, ev("next")) is not None
+
+
 def test_events_per_attempt_are_bounded(db, dev, monkeypatch):
     monkeypatch.setattr(h, "EVENTS_MAX", 5)
     got = [db.append_event(dev.id, ev(str(i))) for i in range(8)]
