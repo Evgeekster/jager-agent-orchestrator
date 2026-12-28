@@ -1,5 +1,6 @@
 import asyncio
 import os
+import socket
 import stat
 
 import pytest
@@ -344,3 +345,19 @@ async def test_subscribe_rejects_unknown_events(server, sock):
         with pytest.raises(p.ApiError) as e:
             await c.call(p.SUBSCRIBE, events=["nope"])
     assert e.value.code == p.VALIDATION_ERROR
+
+
+@pytest.mark.parametrize("ticks", range(8))
+async def test_stop_does_not_hang_on_a_connection_being_accepted(sock, facade, bus, ticks):
+    """A client may connect at any moment of stop(): sweep the event loop turns between accept and handler."""
+    srv = ApiServer(sock, facade, bus)
+    await srv.start()
+    client = socket.socket(socket.AF_UNIX)
+    try:
+        client.connect(str(sock))  # completes in the listen backlog, before the loop accepts it
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        await asyncio.wait_for(srv.stop(), 2)
+    finally:
+        client.close()
+    assert not sock.exists()

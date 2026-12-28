@@ -123,6 +123,7 @@ class ApiServer:
         self.service_version = service_version
         self._server: asyncio.AbstractServer | None = None
         self._writers: set[asyncio.StreamWriter] = set()
+        self._closing = False
         self._handlers: dict[str, tuple[type[BaseModel], Callable[[Any], Awaitable[Any]]]] = {
             p.PROJECT_LIST: (_NoParams, self._project_list),
             p.PROJECT_SAVE: (_SaveProject, self._project_save),
@@ -149,6 +150,7 @@ class ApiServer:
         }
 
     async def start(self) -> None:
+        self._closing = False
         await self._remove_stale_socket()
         old_umask = os.umask(0o117)  # the socket is never even briefly wider than 0o660
         try:
@@ -160,6 +162,7 @@ class ApiServer:
         os.chmod(self.socket_path, SOCKET_MODE)
 
     async def stop(self) -> None:
+        self._closing = True  # a connection accepted but not handled yet is not in _writers: its handler must quit
         if self._server is not None:
             self._server.close()
         for w in list(self._writers):
@@ -188,6 +191,9 @@ class ApiServer:
     # --- connection handling -------------------------------------------------
 
     async def _handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._closing:
+            writer.transport.abort()
+            return
         self._writers.add(writer)
         sub = None
         pump: asyncio.Task[None] | None = None
