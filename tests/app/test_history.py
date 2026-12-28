@@ -217,3 +217,83 @@ def test_service_notes_are_not_mistaken_for_agent_text(ui):
     assert text.title == "Текст" and not text.chip
     view.list.pick(note.key)
     assert view.payload.toPlainText().startswith("[Заметка службы, не текст агента]")
+
+
+def test_actions_of_a_running_attempt_keep_coming(ui):
+    fake = ui.host.fake
+    running = fake.running_attempt().id
+    ui.host.do(fake.events[running].clear)
+    card = ui.card(1)
+    card.pages.setCurrentWidget(card.attempts)
+    view, events = card.attempt_view, card.attempt_view.events
+    ui.wait(lambda: view.attempt is not None and view.attempt.id == running)
+    view.pages.setCurrentWidget(events)
+    ui.wait(lambda: events.body.message() == "Действий пока нет")
+    ui.host.do(fake._event, running, EventKind.text, "первое")
+    events.body.button.click()
+    ui.wait(lambda: [r.sub for r in events.rows] == ["первое"] and events.more.text() == "Проверить новые")
+    ui.host.do(fake._event, running, EventKind.text, "второе")
+    events.more.click()
+    ui.wait(lambda: len(events.rows) == 2)
+    ui.host.do(fake._event, running, EventKind.text, "последнее")
+    ui.host.run(fake.stop_task(1))  # the attempt ends: the rest comes by itself
+    ui.wait(lambda: len(events.rows) == 3 and events.more.isHidden())
+
+
+def test_filter_chosen_offline_is_applied_after_reconnecting(host, make_ui):
+    host.up()
+    ui = make_ui(socket=host.socket).ready()
+    ui.window.show_page("history")
+    page = ui.window.history
+    ui.wait(lambda: page._rows)
+    host.down()
+    ui.wait(lambda: not ui.store.online)
+    page.security.setChecked(True)
+    assert "не применён" in page.problem.text() and len(page._rows) > 4
+    host.up()
+    ui.wait(lambda: len(page._rows) == 4 and not page.problem.text())
+
+
+@pytest.fixture
+def context(ui):
+    def get(title):
+        fid = next(f.id for f in ui.host.fake.findings.values() if f.title == title)
+        return ui.host.run(ui.host.fake.error_context(fid))
+    return get
+
+
+def shown(ui, context):
+    view = ui.window.history.error
+    view.show_context(context)
+    view.pages.setCurrentWidget(view.events)
+    return view.events
+
+
+def test_incomplete_recording_is_said(ui, context):
+    c = context("Доступ к чужой VM")
+    assert "не полностью" not in shown(ui, c).note.text()
+    ui.window.history.error.context = None
+    object.__setattr__(c, "events_incomplete", True)
+    events = shown(ui, c)
+    assert "не полностью" in events.note.text() and not events.head.isHidden()
+
+
+def test_checked_commit_that_did_not_touch_the_file(ui, context):
+    c = context("tests")
+    ui.window.show_page("history")
+    # the commit changed docs/schema.png without a named action (Bash): that must not be denied
+    for file, want in (("other.py", "Коммит не менял этот файл."), ("docs/schema.png", "Правки через Bash")):
+        ui.window.history.error.context = None
+        events = shown(ui, c.model_copy(update={"error": c.error.model_copy(update={"file": file})}))
+        ui.wait(lambda: events.body.message() == "Действий с этим файлом нет")
+        assert events.body._detail.text().startswith(want)
+
+
+def test_errors_left_out_by_the_service_are_counted(ui):
+    card = ui.card(1)
+    errors = ui.host.run(ui.host.fake.task_errors(1))
+    detail = card.detail.model_copy()
+    object.__setattr__(detail, "open_findings_omitted", 10)
+    card._loaded(detail, errors, 12, [])
+    assert card.pages.tabText(1) == "Ошибки 13 из 16"
+    assert card.errors.items.rows()[-1].title.startswith("ещё 12")

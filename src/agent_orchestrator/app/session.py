@@ -287,8 +287,11 @@ class Session:
                 await self.call(p.SERVICE_STOP, force=force)
             elif self.state.link == Link.mismatch:
                 await raw_stop(self.path, force)
-        except (ConnectionError, TimeoutError):
-            pass
+        except ConnectionError:
+            pass  # it went down before the reply arrived
+        except TimeoutError:
+            self._stopped = self._restarting = False  # still there: if it crashes later, it must be restarted
+            raise
         except p.ApiError as exc:
             self._stopped = self._restarting = False
             if exc.code == p.UNKNOWN_METHOD:

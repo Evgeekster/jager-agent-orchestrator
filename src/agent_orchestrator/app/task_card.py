@@ -18,7 +18,7 @@ from agent_orchestrator.models import (
 from . import text as t
 from . import theme
 from .bridge import Failure
-from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, severity_chip, tabs
+from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, omitted, severity_chip, tabs
 from .store import Store
 from .widgets import (
     GAP, Chip, Elided, LiveLog, Notice, Row, RowList, Stateful, TextView, caption, chip_size, label, paint_chip, panel,
@@ -210,11 +210,12 @@ class TaskLog(QWidget):
         chosen = self.choice.currentData()
         names = [f"{t.attempt_name(a.step, a.number)}, {t.attempt_result(a.status, a.outcome)[1]}" for a in attempts]
         self._latest = attempts[-1].id
-        self.choice.clear()
-        self.choice.addItem(f"Последняя: {names[-1]}", None)
-        for a, name in reversed(list(zip(attempts, names))):
-            self.choice.addItem(name, a.id)
-        self.choice.setCurrentIndex(max(self.choice.findData(chosen), 0) if chosen is not None else 0)
+        items = [(f"Последняя: {names[-1]}", None), *reversed([(name, a.id) for a, name in zip(attempts, names)])]
+        if items != [(self.choice.itemText(i), self.choice.itemData(i)) for i in range(self.choice.count())]:
+            self.choice.clear()
+            for name, attempt_id in items:
+                self.choice.addItem(name, attempt_id)
+            self.choice.setCurrentIndex(max(self.choice.findData(chosen), 0) if chosen is not None else 0)
         self._follow_choice()
 
     def _show_state(self) -> None:
@@ -361,12 +362,13 @@ class TaskCard(QWidget):
             return
         task_id = self.task_id
 
-        async def work(s: Any) -> tuple[p.TaskDetail, list[ErrorReport], list[CommitRecord] | Failure]:
+        async def work(s: Any) -> tuple[p.TaskDetail, list[ErrorReport], int, list[CommitRecord]]:
             detail = p.TaskDetail.model_validate(await s.call(p.TASK_GET, task_id=task_id))
-            errors = [ErrorReport.model_validate(x) for x in (await s.call(p.TASK_ERRORS, task_id=task_id))["errors"]]
+            reply = await s.call(p.TASK_ERRORS, task_id=task_id)
+            errors = [ErrorReport.model_validate(x) for x in reply["errors"]]
             commits = [CommitRecord.model_validate(x)
                        for x in (await s.call(p.COMMIT_LIST, task_id=task_id))["commits"]]
-            return detail, errors, commits
+            return detail, errors, reply.get("omitted", 0), commits
 
         self._requests.begin(self._store.bridge.run(self, work, lambda r: self._loaded(*r), self._failed))
 
@@ -380,15 +382,17 @@ class TaskCard(QWidget):
         self.body.show_view()
         self._load()
 
-    def _loaded(self, detail: p.TaskDetail, errors: list[ErrorReport], commits: list[CommitRecord]) -> None:
+    def _loaded(self, detail: p.TaskDetail, errors: list[ErrorReport], more: int,
+                commits: list[CommitRecord]) -> None:
         before, self.detail = self.detail, detail
         self._store.put_task(detail.task)
         self.body.show_view()
         errors.sort(key=lambda e: e.status != FindingStatus.open)
-        open_errors = sum(e.status == FindingStatus.open for e in errors)
-        self._counts(f"{open_errors} из {len(errors)}" if errors else "", len(commits), len(detail.attempts))
+        open_errors = len(detail.open_findings) + omitted(detail, "open_findings_omitted")
+        self._counts(f"{open_errors} из {len(errors) + more}" if errors else "", len(commits), len(detail.attempts))
         self.log.set_attempts(detail.attempts)
-        self.errors.set_rows([error_row(e) for e in errors])
+        self.errors.set_rows([error_row(e) for e in errors] + (
+            [Row(key="omitted", title=f"ещё {more}, менее важные", header=True)] if more else []))
         self.commits.set_rows([commit_row(c) for c in reversed(commits)])
         self.attempts.set_rows([attempt_row(a) for a in reversed(detail.attempts)])
         if before is not None:  # the chosen attempt or error may have changed under the reader

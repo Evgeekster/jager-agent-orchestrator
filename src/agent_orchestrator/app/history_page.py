@@ -169,8 +169,8 @@ class HistoryPage(QWidget):
         if not self._store.online:
             if not self._rows:
                 self.body.show_message("Нет связи со службой", "История загрузится после подключения.")
-        elif not self._rows:
-            self.reload()
+        elif self._stale or not self._rows:
+            self.reload()  # also applies a filter chosen while offline
         else:
             self._timer.start()
 

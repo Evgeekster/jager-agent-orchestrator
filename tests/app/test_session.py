@@ -183,3 +183,19 @@ async def test_last_events_finds_the_end(paths, host):
             found = await s.last_events(1, 5)
             assert [e.seq for e in found] == [e.seq for e in fake.events[1]][-5:]
         assert await s.last_events(2, 5) == []  # CHECKS records no events
+
+
+async def test_a_stop_that_times_out_is_reported_and_leaves_restarting_on(paths, host, monkeypatch):
+    from agent_orchestrator.app import session
+
+    async def hang(force):
+        await asyncio.sleep(0.5)
+
+    async with running(paths, launch=host.launch) as s:
+        await until(lambda: s.state.link == Link.online)
+        monkeypatch.setattr(host.fake, "stop_service", hang)
+        monkeypatch.setattr(session, "CALL_TIMEOUT_S", 0.1)
+        with pytest.raises(TimeoutError):
+            await s.stop(force=True)
+        await asyncio.to_thread(host.down)
+        await until(lambda: host.starts == 2 and s.state.link == Link.online)

@@ -63,6 +63,13 @@ class Host:
         if server is not None:
             self.run(server.stop())
 
+    @staticmethod
+    async def _cancel_rest() -> None:
+        rest = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in rest:
+            task.cancel()
+        await asyncio.gather(*rest, return_exceptions=True)
+
     async def launch(self, paths) -> Path:
         """Stands in for ensure_running."""
         if self.server is None:
@@ -71,6 +78,7 @@ class Host:
 
     def close(self) -> None:
         self.down()
+        self.run(self._cancel_rest())
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join(5)
         self.loop.close()

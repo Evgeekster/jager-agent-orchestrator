@@ -369,3 +369,23 @@ def test_live_rows_keep_selection_and_scroll(qapp):
     assert [r.key for r in box.rows()] == [60, *range(51), *range(70, 100)]
     box.set_rows(rows[:10])
     assert box.current() is None and picked == [None]
+
+
+def test_an_idle_card_does_not_keep_asking_the_service(ui, monkeypatch):
+    fake, calls = ui.host.fake, []
+    real = fake.get_task
+
+    async def get_task(task_id):
+        calls.append(task_id)
+        return await real(task_id)
+
+    monkeypatch.setattr(fake, "get_task", get_task)
+    ui.card(3)
+    ui.pump(0.5)
+    calls.clear()
+    ui.pump(1.0)
+    assert calls == []
+    ui.host.do(fake._changed, fake.tasks[3], cost_usd=1.0)
+    ui.wait(lambda: calls)
+    ui.pump(0.6)
+    assert len(calls) == 1

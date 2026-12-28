@@ -154,6 +154,8 @@ class Store(QObject):
         old = self.tasks.get(task.id)
         if old is not None and old.updated_at > task.updated_at:
             return  # an answer that was overtaken by an event
+        if old == task:
+            return  # telling about it would make the card, which reports what it read, read again forever
         self.tasks[task.id] = task
         self.tasks_changed.emit()
         self.task_changed.emit(task.id)

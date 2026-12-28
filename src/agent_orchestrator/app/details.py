@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QCheckBox, QPushButton, QSplitter, QTabWidget, QVB
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import (
-    AttemptDetail, AttemptEvent, AttributionKind, CommitDetail, CommitFile, ErrorContext, ErrorReport, EventKind,
+    AttemptDetail, AttemptEvent, AttemptStatus, AttributionKind, CommitDetail, CommitFile, ErrorContext, ErrorReport, EventKind,
     Outcome, Step,
 )
 
@@ -22,6 +22,7 @@ from .widgets import (
 
 NOT_RECORDED_WHY = "Попытка была до появления истории."
 PURGED_WHY = "Действия агента хранятся 30 дней; у старых попыток их не было вовсе."
+INCOMPLETE = "Действия этой попытки записаны не полностью: часть ленты отсутствует."
 BASH_NOTE = "Правки через Bash не называют файл: они видны только в полной ленте."
 TAIL = 30
 
@@ -71,6 +72,9 @@ class EventsView(QWidget):
         self._next = 0
         self._loading = False
         self._ended = False
+        self._running = False  # the attempt may still add actions
+        self._again = False
+        self._untouched = False
         self.rows: list[Row] = []
         self.only_file = QCheckBox()
         self.only_file.toggled.connect(self._refilter)
@@ -78,7 +82,7 @@ class EventsView(QWidget):
         self.list = RowList("Действия агента")
         self.payload = TextView("Содержимое действия", wrap=True)
         self.more = QPushButton("Показать ещё")
-        self.more.clicked.connect(self._load)
+        self.more.clicked.connect(self._check_new)
         self.list.picked.connect(self._pick)
         self.list.verticalScrollBar().valueChanged.connect(self._near_end)
         split = QSplitter(Qt.Orientation.Vertical)
@@ -100,22 +104,39 @@ class EventsView(QWidget):
         self.head.hide()
         self.body.show_message(title, detail)
 
-    def show_attempt(self, attempt_id: int, file: str | None = None) -> None:
-        """The whole feed, or with `file` the actions on it and a switch to the whole feed."""
-        self._attempt_id, self._file = attempt_id, file
+    def show_attempt(self, attempt_id: int, file: str | None = None, running: bool = False,
+                     incomplete: bool = False, untouched: bool = False) -> None:
+        """The whole feed, or with `file` the actions on it and a switch to the whole feed.
+
+        `incomplete`: the recording has gaps. `untouched`: the attempt's commit is known not to change `file`.
+        """
+        self._untouched = untouched
+        self._attempt_id, self._file, self._running = attempt_id, file, running
         with QSignalBlocker(self.only_file):
             self.only_file.setChecked(file is not None)
         self.only_file.setText(caption(f"Только {t.one_line(file, 80)}") if file else "")
-        self.note.setText(BASH_NOTE)
-        self.head.setVisible(file is not None)
+        self.only_file.setVisible(file is not None)
+        self.note.setText("\n".join(x for x in (INCOMPLETE if incomplete else "", BASH_NOTE if file else "") if x))
+        self.head.setVisible(file is not None or incomplete)
         self._restart()
+
+    def set_running(self, running: bool) -> None:
+        """Once the attempt is over, fetch what it added since the last read."""
+        if self._attempt_id is not None and running != self._running:
+            self._running = running
+            self._check_new()
+
+    def _check_new(self) -> None:
+        self._ended = False
+        self._again = self._loading  # the answer on its way may be older than this request
+        self._load()
 
     def _refilter(self) -> None:
         if self._attempt_id is not None:
             self._restart()
 
     def _restart(self) -> None:
-        self._next, self._loading, self._ended = 0, False, False
+        self._next, self._loading, self._ended, self._again = 0, False, False, False
         self.rows = []
         self.list.set_rows([])
         self.payload.reset()
@@ -142,21 +163,28 @@ class EventsView(QWidget):
         self._loading = False
         self._next = page.next_seq
         self._ended = not page.events
-        self.more.setText("Показать ещё")
-        self.more.setVisible(not self._ended)
+        self.more.setText("Проверить новые" if self._ended else "Показать ещё")
+        self.more.setVisible(not self._ended or self._running)
         self.rows += [event_row(e) for e in page.events]
         if not self.rows:
             if self._file and self.only_file.isChecked():
-                self.body.show_message("Действий с этим файлом нет", BASH_NOTE, "Вся лента попытки",
-                                       lambda: self.only_file.setChecked(False))
+                self.body.show_message(
+                    "Действий с этим файлом нет", "Коммит не менял этот файл." if self._untouched else BASH_NOTE, "Вся лента попытки",
+                    lambda: self.only_file.setChecked(False))
+            elif self._running:
+                self.body.show_message("Действий пока нет", "Попытка ещё идёт.", "Проверить новые", self._check_new)
             else:
                 self.body.show_message(t.NOT_RECORDED, PURGED_WHY)
+            if self._again:
+                self._check_new()
             return
         self.list.set_rows(self.rows)
         self.body.show_view()
         if self.list.current() is None:
             self.list.pick(self.rows[0].key)
-        if not self._ended and len(page.events) < p.EVENTS_READ_DEFAULT_LIMIT:
+        if self._again:
+            self._check_new()
+        elif not self._ended and len(page.events) < p.EVENTS_READ_DEFAULT_LIMIT:
             self._load()  # a short page is usually the last one: find out now instead of offering more
 
     def _near_end(self) -> None:
@@ -393,14 +421,20 @@ class AttemptView(QWidget):
 
     def _lazy(self) -> None:
         a = self.attempt
-        if a is None or self.pages.currentWidget() is not self.events or self._events_for == a.id:
+        if a is None:
+            return
+        running = a.status == AttemptStatus.running
+        if self._events_for == a.id:
+            self.events.set_running(running)
+            return
+        if self.pages.currentWidget() is not self.events:
             return
         self._events_for = a.id
         if a.agent_snapshot is None:
             self.events.show_message("Действий нет", "На этом шаге агента нет: работает сама служба.")
         else:
             assert a.id is not None
-            self.events.show_attempt(a.id)
+            self.events.show_attempt(a.id, running=running)
 
 
 class ErrorView(QWidget):
@@ -504,7 +538,11 @@ class ErrorView(QWidget):
             self.events.show_message(t.NOT_RECORDED, PURGED_WHY)
         else:
             assert c.introduced_by.id is not None
-            self.events.show_attempt(c.introduced_by.id, c.error.file)
+            untouched = (c.error.attribution == AttributionKind.checked_commit and c.commit is not None
+                         and not omitted(c.commit, "files_omitted")
+                         and c.error.file not in [f.path for f in c.commit.files])
+            self.events.show_attempt(c.introduced_by.id, c.error.file, untouched=untouched,
+                                     incomplete=bool(omitted(c, "events_incomplete")))
 
 
 Loader = Callable[[Any], None]
