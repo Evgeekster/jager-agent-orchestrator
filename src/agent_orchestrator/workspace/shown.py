@@ -112,7 +112,9 @@ def not_shown(text: str, git: DiffLedger, numstat: bytes, sizes: dict[str, int])
     if listed.keys() != added.keys():
         return f"{min(listed.keys() ^ added.keys())}: git называет другие файлы"
     for name, count in listed.items():
-        if count is not None and count != added[name]:  # None: binary for git, for its content or by an attribute
+        # None: binary for git, for its content or by an attribute. A file that became a symlink is twice in the diff,
+        # as deleted and as new, but --numstat compares the two; both parts have been looked at above.
+        if count is not None and names.count(name) == 1 and count != added[name]:
             return f"{name}: git насчитал другое число добавленных строк"
     return None
 

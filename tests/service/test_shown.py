@@ -82,6 +82,16 @@ def content(rnd, tag):
     return b"\n".join(lines) + (b"" if rnd.random() < 0.3 else b"\n")
 
 
+def rewritten(rnd):
+    """Much text goes, something comes in between, and a line with a NUL near the end goes as well."""
+    keep = [b"keep %d" % i for i in range(rnd.randint(8, 20))]
+    gone = [b"gone %d of the old text" % i for i in range(rnd.randint(20, 80))]
+    at = rnd.randrange(len(keep) - 1)
+    tail = rnd.choice([b"\x7fELF\0payload", b"tail \0", b"\0"])
+    return (b"\n".join([*gone, *keep, tail]) + b"\n",
+            b"\n".join([*keep[:at], b"added in between %d" % rnd.randrange(999), *keep[at:], b"text"]) + b"\n")
+
+
 def edited(rnd, old):
     lines = old.split(b"\n")
     for _ in range(rnd.randint(1, 4)):
@@ -106,6 +116,8 @@ def random_change(rnd, tree):
         return sh(tree, "git", "rev-parse", "HEAD").strip()
 
     files = {n: content(rnd, b"o") if rnd.random() < 0.7 else None for n in NAMES}
+    swap = {"b b/c.txt": rewritten(rnd)} if rnd.random() < 0.4 else {}
+    files |= {n: old for n, (old, _) in swap.items()}
     for n, data in files.items():
         put(n, data)
     if rnd.random() < 0.3:
@@ -117,6 +129,8 @@ def random_change(rnd, tree):
         after[n] = data if kind < 0.2 else None if kind < 0.3 else content(rnd, b"n") if data is None or kind < 0.6 else edited(rnd, data)
     if files["a.txt"] is not None and rnd.random() < 0.3:  # a rename
         after["a.txt"], after["z"] = None, files["a.txt"]
+    if "b b/c.txt" in swap:
+        after["b b/c.txt"] = swap["b b/c.txt"][1]
     for n, data in after.items():
         put(n, data)
         if data is not None and rnd.random() < 0.2:
@@ -126,6 +140,21 @@ def random_change(rnd, tree):
         (tree / "z").symlink_to("a.txt")
         after["z"] = b"a.txt"
     return old, commit(), {n: (files[n], after[n]) for n in NAMES}
+
+
+@pytest.mark.parametrize("back", [False, True])
+@pytest.mark.parametrize("text", ["a.txt", "a.txt\n", "two\nlines\n"])
+async def test_a_file_that_becomes_a_symlink_passes_the_gate(workspace, project, task, clone, text, back):  # noqa: F811
+    tree, shas = clone.path, []
+    for link in ([True, False] if back else [False, True]):
+        (tree / "l").unlink(missing_ok=True)
+        (tree / "l").symlink_to("a.txt") if link else (tree / "l").write_text(text)
+        sh(tree, "git", "add", "-A")
+        sh(tree, "git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", "x")
+        shas.append(sh(tree, "git", "rev-parse", "HEAD").strip())
+    task.base_commit = shas[0]
+    got = await workspace.rendered_diff(project, task, *shas)
+    assert await workspace.not_shown(project, task, *shas, got.text) is None
 
 
 def shown_text(raw: bytes) -> str:

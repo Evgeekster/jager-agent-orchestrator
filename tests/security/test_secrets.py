@@ -87,7 +87,7 @@ def test_a_key_with_a_placeholder_word_in_its_lines_is_a_key():
 
 def test_more_placeholders_stay_quiet():
     lines = ["AKI" + "AI44QH8DHBEXAMPLE", "xox" + "b-your-slack-bot-token-here", "gh" + "p_" + "your_token_here".replace("_", "") * 3,
-             "sk-" + "ant-your-api-key-goes-here", "xox" + "b-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx", "https://u:$PASS@h/", "https://u:{pw}@h/",
+             "sk-" + "ant-your-api-key-goes-here", "xox" + "b-xxxxxxxxxxxx-xxxxxxxxxxxx-xxxxxxxx", "https://u:$PASS@h/", "https://u:$password@h/", "https://u:$db_pass@h/", "https://u:{pw}@h/",
              "https://u:${DB_PASS2}@h/", "https://u:{self.db_password}@h/", "https://u:{quote(password)}@h/", "https://u:{{password}}@h/",
              "https://u:changeme@h/", "https://u:Qw3rty9@[::1]:80/", "https://u:Qw3rty9@db.example.org/", "gl" + "pat-<your-token>"]
     assert scan_diff(diff("a", *lines), [], []) == []
