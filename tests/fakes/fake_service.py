@@ -17,6 +17,7 @@ from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.protocol import ApiError, EventPage, HistoryPage, LogPage, ServiceFacade, TaskDetail
 from agent_orchestrator.api.server import ApiServer
 from agent_orchestrator.engine.events import EventBus
+from agent_orchestrator.history import SERVICE
 from agent_orchestrator.models import (
     STAGE1_STEPS, STEP_ORDER, Agent, AgentSnapshot, Attempt, AttemptDetail, AttemptEvent, AttemptStatus, Attribution,
     AttributionKind, Check, CommitDetail, CommitFile, CommitRecord, ErrorContext, ErrorReport, EventKind, Finding,
@@ -431,7 +432,8 @@ class FakeService(ServiceFacade):
 
     async def task_errors(self, task_id: int) -> list[ErrorReport]:
         self._get(self.tasks, task_id, "task")
-        return [self._error(f) for f in reversed(self.findings.values()) if f.task_id == task_id]
+        found = [self._error(f) for f in reversed(self.findings.values()) if f.task_id == task_id]
+        return sorted(found, key=lambda e: list(Severity).index(e.severity))  # stable: newest first within one severity
 
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage:
         attempt = self._get(self.attempts, attempt_id, "attempt")
@@ -516,6 +518,7 @@ class FakeService(ServiceFacade):
             introduced_by=await self.get_attempt(by) if by is not None else None,
             file_events=[e for e in events if f.file and e.file == f.file][:p.ERROR_CONTEXT_MAX_EVENTS],
             events_recorded=bool(events),
+            events_incomplete=any(e.kind == EventKind.text and e.tool == SERVICE for e in events),
         )
 
     # ---- ServiceFacade: service ----

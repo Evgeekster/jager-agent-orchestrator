@@ -66,12 +66,6 @@ async def assert_not_implemented(*calls):
         assert e.value.code == p.INTERNAL
 
 
-async def test_history_methods_are_not_implemented_yet(svc):  # stream 3 deletes this test
-    await assert_not_implemented(
-        svc.get_attempt(1), svc.read_events(1, 0, 10), svc.list_commits(1), svc.get_commit("abcdef0"),
-        svc.list_history(), svc.error_context(1))
-
-
 async def test_service_control_is_not_implemented_yet(svc):  # stream 2 deletes this test
     await assert_not_implemented(svc.service_status(), svc.stop_service(False))
 

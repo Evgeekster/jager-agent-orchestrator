@@ -352,7 +352,8 @@ class ApiServer:
         return {"task": await self.facade.retry_task(a.task_id)}
 
     async def _task_errors(self, a: _TaskId) -> Any:
-        return {"errors": await self.facade.task_errors(a.task_id)}
+        errors = await self.facade.task_errors(a.task_id)
+        return {"errors": errors, "omitted": getattr(errors, "omitted", 0)}
 
     async def _log_read(self, a: _ReadLog) -> Any:
         return await self.facade.read_log(a.attempt_id, a.from_seq, a.limit)

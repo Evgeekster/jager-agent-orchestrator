@@ -7,6 +7,7 @@ import contextlib
 import grp
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -14,9 +15,12 @@ from datetime import datetime, timezone
 import httpx
 
 from agent_orchestrator.api.protocol import (
+    ERROR_CONTEXT_MAX_EVENTS,
     HISTORY_DEFAULT_LIMIT,
+    MAX_REPLY_BYTES,
     TASK_CHANGED,
     ApiError,
+    ErrorList,
     EventPage,
     HistoryPage,
     LogPage,
@@ -35,7 +39,6 @@ from agent_orchestrator.models import (
     Config,
     ErrorContext,
     ErrorReport,
-    FindingStatus,
     HistoryKind,
     OutboxMessage,
     Project,
@@ -245,8 +248,9 @@ class Service:
 
     async def get_task(self, task_id: int) -> TaskDetail:
         task = self._task(task_id)
-        errors = [e for e in self.db.task_errors(task_id) if e.status == FindingStatus.open]
-        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors)
+        errors, omitted = self.db.bounded_errors(task_id, open_only=True)
+        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors,
+                          open_findings_omitted=omitted)
 
     async def add_task(
         self, project_id: int, title: str, description: str, acceptance_criteria: list[str]
@@ -276,7 +280,10 @@ class Service:
 
     async def task_errors(self, task_id: int) -> list[ErrorReport]:
         self._task(task_id)
-        return self.db.task_errors(task_id)
+        found, omitted = self.db.bounded_errors(task_id)
+        errors = ErrorList(found)
+        errors.omitted = omitted
+        return errors
 
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage:
         attempt = self.db.get_attempt(attempt_id)
@@ -286,29 +293,53 @@ class Service:
         next_seq = lines[-1].seq + 1 if lines else from_seq
         return LogPage(lines=lines, next_seq=next_seq, attempt_status=attempt.status)
 
-    # History (stream 3) and service control (stream 2) replace these stubs.
+    # ---- history ----
 
     async def get_attempt(self, attempt_id: int) -> AttemptDetail:
-        raise _not_yet("attempt.get")
+        attempt = self.db.attempt_detail(attempt_id)
+        if attempt is None:
+            raise ApiError("not_found", f"attempt {attempt_id} not found")
+        return attempt
 
     async def read_events(self, attempt_id: int, from_seq: int, limit: int, file: str | None = None) -> EventPage:
-        raise _not_yet("attempt.events")
+        if self.db.get_attempt(attempt_id) is None:
+            raise ApiError("not_found", f"attempt {attempt_id} not found")
+        events = self.db.read_events(attempt_id, from_seq, limit, file)
+        return EventPage(events=events, next_seq=events[-1].seq + 1 if events else from_seq)
 
     async def list_commits(self, task_id: int) -> list[CommitRecord]:
-        raise _not_yet("commit.list")
+        self._task(task_id)
+        return self.db.list_commits(task_id)
 
     async def get_commit(self, sha: str) -> CommitDetail:
-        raise _not_yet("commit.get")
+        if not re.fullmatch(r"[0-9a-f]{7,64}", sha):
+            raise ApiError("validation_error", "нужно не меньше 7 знаков SHA")
+        found = self.db.find_commits(sha)
+        if not found:
+            raise ApiError("not_found", f"commit {sha} not found")
+        if len(found) > 1:
+            raise ApiError("validation_error", f"SHA {sha} неоднозначен")
+        return found[0]
 
     async def list_history(
         self, project_id: int | None = None, task_id: int | None = None, agent: str | None = None,
         kind: HistoryKind | None = None, security: bool | None = None, cursor: str | None = None,
         limit: int = HISTORY_DEFAULT_LIMIT,
     ) -> HistoryPage:
-        raise _not_yet("history.list")
+        try:
+            items, next_cursor = self.db.list_history(project_id, task_id, agent, kind, security, cursor, limit)
+        except ValueError as e:
+            raise ApiError("validation_error", str(e)) from None
+        return HistoryPage(items=items, next_cursor=next_cursor)
 
     async def error_context(self, finding_id: int) -> ErrorContext:
-        raise _not_yet("error.context")
+        room = MAX_REPLY_BYTES - 1024 * 1024  # the rest is the envelope
+        context = self.db.error_context(finding_id, ERROR_CONTEXT_MAX_EVENTS, room)
+        if context is None:
+            raise ApiError("not_found", f"finding {finding_id} not found")
+        return context
+
+    # Service control: stream 2 replaces these stubs.
 
     async def service_status(self) -> ServiceStatus:
         raise _not_yet("service.status")
