@@ -1,0 +1,62 @@
+"""Prompts for the dev and reviewer agents, and the reviewer's structured-output schema."""
+
+from __future__ import annotations
+
+from agent_orchestrator.models import Finding, FindingStatus, Severity, Task
+
+FINDINGS_SCHEMA: dict = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["findings"],
+    "properties": {
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["severity", "title", "scenario"],
+                "properties": {
+                    "severity": {"type": "string", "enum": [s.value for s in Severity]},
+                    "title": {"type": "string"},
+                    "scenario": {"type": "string", "description": "What goes wrong, concretely."},
+                    "file": {"type": "string"},
+                    "line": {"type": "integer"},
+                },
+            },
+        }
+    },
+}
+
+
+def _task_block(task: Task) -> str:
+    criteria = "\n".join(f"- {c}" for c in task.acceptance_criteria)
+    return f"# Task: {task.title}\n\n{task.description}\n\n## Acceptance criteria\n{criteria}\n"
+
+
+def _location(f: Finding) -> str:
+    if not f.file:
+        return ""
+    return f" ({f.file}:{f.line})" if f.line else f" ({f.file})"
+
+
+def build_dev_prompt(task: Task, open_findings: list[Finding]) -> str:
+    parts = [_task_block(task)]
+    blocking = [f for f in open_findings if f.status is FindingStatus.open and f.severity.blocking]
+    if blocking:
+        lines = [f"- [{f.severity.value}] {f.title}{_location(f)}: {f.scenario}" for f in blocking]
+        parts.append("## Review findings\nFix these before anything else:\n" + "\n".join(lines) + "\n")
+    parts.append(
+        "## Rules\nImplement the task in the working tree. Do NOT run git commit or otherwise "
+        "commit anything: the service commits your changes after you finish."
+    )
+    return "\n".join(parts)
+
+
+def build_review_prompt(task: Task, diff: str) -> str:
+    return (
+        _task_block(task)
+        + "\n## Diff under review\n```diff\n" + diff + "\n```\n\n"
+        "## Rules\nReview only this diff against the task and its acceptance criteria. "
+        "Report real defects as findings with severity critical, high, medium or low; "
+        "return an empty list if there are none. You cannot modify files."
+    )
