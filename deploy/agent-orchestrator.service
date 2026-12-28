@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent Orchestrator
+After=network-online.target
+Wants=network-online.target
+# Crash notification: create agent-orchestrator-failed@.service (e.g. a oneshot that curls the Telegram
+# Bot API using the same env file) and uncomment the line below.
+# OnFailure=agent-orchestrator-failed@%n.service
+
+[Service]
+Type=simple
+User=orchestrator
+Group=orchestrator
+RuntimeDirectory=agent-orchestrator
+RuntimeDirectoryMode=0750
+EnvironmentFile=/etc/agent-orchestrator/env
+ExecStart=/opt/agent-orchestrator/.venv/bin/agent-orchestrator serve --config /etc/agent-orchestrator/config.toml
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

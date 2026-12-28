@@ -10,6 +10,7 @@ dependencies = [
 
 [project.scripts]
 ao = "agent_orchestrator.cli.main:main"
+agent-orchestrator = "agent_orchestrator.service.__main__:main"
 
 [dependency-groups]
 dev = [

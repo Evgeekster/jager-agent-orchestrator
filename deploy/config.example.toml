@@ -1,0 +1,18 @@
+# /etc/agent-orchestrator/config.toml
+db_path = "/var/lib/agent-orchestrator/state.db"
+socket_path = "/run/agent-orchestrator/api.sock"
+clone_root = "/home/agent/clones"
+mirror_root = "/var/lib/agent-orchestrator/mirrors"
+
+# Everything an agent runs (claude, git in the clone, project checks) goes through this prefix.
+run_as = ["sudo", "-n", "-u", "agent"]
+
+claude_bin = "/usr/local/bin/claude"  # absolute path: it must match the sudoers rule
+git_bin = "/usr/bin/git"
+
+log_cap_bytes = 5242880
+log_retention_days = 30
+client_queue_max = 1000
+poll_interval_s = 1.0
+
+# Secrets are NOT set here: AO_GITHUB_TOKEN and AO_TELEGRAM_TOKEN live in /etc/agent-orchestrator/env.

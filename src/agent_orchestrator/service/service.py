@@ -1,0 +1,270 @@
+"""The running service: wires db, engine, executors, API and notifications; implements ServiceFacade."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import grp
+import logging
+import os
+import sqlite3
+from collections.abc import Callable
+from datetime import datetime, timezone
+
+import httpx
+
+from agent_orchestrator.api.protocol import TASK_CHANGED, ApiError, LogPage, TaskDetail
+from agent_orchestrator.api.server import ApiServer
+from agent_orchestrator.db import Database
+from agent_orchestrator.engine import Engine, EventBus
+from agent_orchestrator.models import (
+    STAGE1_STEPS,
+    Agent,
+    Check,
+    Config,
+    ErrorReport,
+    FindingStatus,
+    OutboxMessage,
+    Project,
+    Step,
+    Task,
+    TaskState,
+)
+from agent_orchestrator.notify.outbox import OutboxDispatcher
+from agent_orchestrator.notify.telegram import TelegramNotifier
+from agent_orchestrator.notify.base import Notifier
+from agent_orchestrator.publish import GitHubHost
+from agent_orchestrator.runner.base import AgentRunner
+from agent_orchestrator.runner.claude import ClaudeCodeRunner
+from agent_orchestrator.workspace.git import GitError
+from agent_orchestrator.workspace.githost import GitHost
+from agent_orchestrator.workspace.workspace import Workspace
+
+from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor
+
+log = logging.getLogger(__name__)
+
+SOCKET_GROUP = "orchestrator-ui"
+OUTBOX_INTERVAL_S = 5.0
+PURGE_INTERVAL_S = 24 * 3600.0
+STOP_WAIT_S = 30.0
+
+GitHostFactory = Callable[[], GitHost | None]
+NotifierFactory = Callable[[Project], Notifier | None]
+
+
+class Service:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        runner: AgentRunner | None = None,
+        githost_factory: GitHostFactory | None = None,
+        notifier_factory: NotifierFactory | None = None,
+    ) -> None:
+        self.config = config
+        self.db = Database(config.db_path)
+        self.bus = EventBus(queue_size=config.client_queue_max)
+        self.workspace = Workspace(config)
+        self.runner = runner or ClaudeCodeRunner(config)
+        self.outbox_interval_s = OUTBOX_INTERVAL_S
+        self._http: httpx.AsyncClient | None = None
+        self._githost_factory = githost_factory or self._default_githost
+        self._notifier_factory = notifier_factory or self._default_notifier
+        self.executors = {
+            Step.DEV: DevExecutor(self.db, self.workspace, self.runner),
+            Step.CHECKS: ChecksExecutor(self.db, self.workspace),
+            Step.REVIEW: ReviewExecutor(self.db, self.workspace, self.runner),
+            Step.PUBLISH: PublishExecutor(self.db, self.workspace, self._githost_factory),
+        }
+        self.engine = Engine(
+            self.db, self.executors, self.bus,
+            poll_interval=config.poll_interval_s, on_recover=self._on_recover,
+        )
+        self.api = ApiServer(config.socket_path, self, self.bus)
+        self.outbox = OutboxDispatcher(self.db, self._notifier_for)
+
+    # ---- collaborators ----
+
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=30.0)
+        return self._http
+
+    def _default_githost(self) -> GitHost | None:
+        token = self.config.github_token()
+        return GitHubHost(token, self._client()) if token else None
+
+    def _default_notifier(self, project: Project) -> Notifier | None:
+        token = self.config.telegram_token()
+        if not token or not project.notify_channel:
+            return None
+        return TelegramNotifier(token, project.notify_channel, self._client())
+
+    def _notifier_for(self, msg: OutboxMessage) -> Notifier | None:
+        task = self.db.get_task(msg.task_id) if msg.task_id is not None else None
+        project = self.db.get_project(task.project_id) if task else None
+        return self._notifier_factory(project) if project else None
+
+    async def _on_recover(self, task: Task) -> None:
+        """A killed step may have left the clone half-edited: put it back on the task's last good commit."""
+        project = self.db.get_project(task.project_id)
+        sha = task.head_commit or task.base_commit
+        if project is None or sha is None or not self.workspace.clone_path(project, task).exists():
+            return
+        try:
+            await self.workspace.reset_to(project, task, sha)
+        except GitError as e:
+            log.warning("could not reset the clone of task %s on recovery: %s", task.id, e)
+
+    # ---- lifecycle ----
+
+    async def run(self, stop: asyncio.Event) -> None:
+        self.db.migrate()
+        await self.engine.recover()
+        await self.api.start()
+        self._apply_socket_group()
+        engine = asyncio.create_task(self.engine.run_forever(stop), name="engine")
+        side = [
+            asyncio.create_task(self._outbox_loop(stop), name="outbox"),
+            asyncio.create_task(self._purge_loop(stop), name="purge"),
+        ]
+        try:
+            await stop.wait()
+        finally:
+            engine.cancel()  # interrupts a running attempt; the task keeps its state and the step re-runs
+            for t in side:
+                t.cancel()
+            await asyncio.gather(engine, *side, return_exceptions=True)
+            await self.api.stop()
+            if self._http is not None:
+                await self._http.aclose()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _apply_socket_group(self) -> None:
+        try:
+            gid = grp.getgrnam(SOCKET_GROUP).gr_gid
+        except KeyError:
+            log.info("group %s does not exist; socket keeps its owner group", SOCKET_GROUP)
+            return
+        try:
+            os.chown(self.config.socket_path, -1, gid)
+        except OSError as e:
+            log.warning("could not set socket group %s: %s", SOCKET_GROUP, e)
+
+    async def _outbox_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                await self.outbox.run_once()
+            except Exception:
+                log.exception("outbox dispatch failed")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), self.outbox_interval_s)
+
+    async def _purge_loop(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            try:
+                self.db.purge_logs(datetime.now(timezone.utc), self.config.log_retention_days)
+            except Exception:
+                log.exception("log purge failed")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), PURGE_INTERVAL_S)
+
+    # ---- ServiceFacade ----
+
+    async def list_projects(self) -> list[Project]:
+        return self.db.list_projects()
+
+    async def save_project(self, project: Project, checks: list[Check]) -> Project:
+        try:
+            project = Project.model_validate(project.model_dump())  # re-run the step validators
+        except ValueError as e:
+            raise ApiError("validation_error", str(e)) from None
+        unsupported = [s.value for s in project.enabled_steps if s not in STAGE1_STEPS]
+        if unsupported:
+            raise ApiError("validation_error", f"шаги пока не поддерживаются: {unsupported}")
+        if project.id is not None and self.db.get_project(project.id) is None:
+            raise ApiError("not_found", f"project {project.id} not found")
+        try:
+            saved = self.db.save_project(project)
+            self.db.save_checks(saved.id, [c.model_copy(update={"project_id": saved.id}) for c in checks])  # type: ignore[arg-type]
+        except sqlite3.IntegrityError as e:
+            raise ApiError("validation_error", f"проект не сохранён: {e}") from None
+        return saved
+
+    async def archive_project(self, project_id: int) -> None:
+        self._project(project_id)
+        self.db.archive_project(project_id)
+
+    async def list_agents(self, project_id: int) -> list[Agent]:
+        self._project(project_id)
+        return self.db.list_agents(project_id)
+
+    async def save_agent(self, agent: Agent) -> Agent:
+        self._project(agent.project_id)
+        try:
+            return self.db.save_agent(agent)
+        except sqlite3.IntegrityError as e:
+            raise ApiError("validation_error", f"агент не сохранён: {e}") from None
+
+    async def list_tasks(self, project_id: int | None = None, state: TaskState | None = None) -> list[Task]:
+        return self.db.list_tasks(project_id, state)
+
+    async def get_task(self, task_id: int) -> TaskDetail:
+        task = self._task(task_id)
+        errors = [e for e in self.db.task_errors(task_id) if e.status == FindingStatus.open]
+        return TaskDetail(task=task, attempts=self.db.list_attempts(task_id), open_findings=errors)
+
+    async def add_task(
+        self, project_id: int, title: str, description: str, acceptance_criteria: list[str]
+    ) -> Task:
+        project = self._project(project_id)
+        if project.archived:
+            raise ApiError("invalid_state", f"project {project.name} is archived")
+        criteria = [c.strip() for c in acceptance_criteria if c.strip()]
+        if not criteria:
+            raise ApiError("validation_error", "нужен хотя бы один критерий приёмки")
+        if not title.strip():
+            raise ApiError("validation_error", "нужен заголовок задачи")
+        task = self.db.add_task(
+            Task(project_id=project_id, title=title.strip(), description=description, acceptance_criteria=criteria)
+        )
+        self.bus.publish(TASK_CHANGED, task)
+        return task
+
+    async def stop_task(self, task_id: int) -> Task:
+        return await self.engine.stop_task(task_id)
+
+    async def resume_task(self, task_id: int) -> Task:
+        return await self.engine.resume_task(task_id)
+
+    async def retry_task(self, task_id: int) -> Task:
+        return await self.engine.retry_task(task_id)
+
+    async def task_errors(self, task_id: int) -> list[ErrorReport]:
+        self._task(task_id)
+        return self.db.task_errors(task_id)
+
+    async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage:
+        attempt = self.db.get_attempt(attempt_id)
+        if attempt is None:
+            raise ApiError("not_found", f"attempt {attempt_id} not found")
+        lines = self.db.read_log(attempt_id, from_seq, limit)
+        next_seq = lines[-1].seq + 1 if lines else from_seq
+        return LogPage(lines=lines, next_seq=next_seq, attempt_status=attempt.status)
+
+    # ---- lookups ----
+
+    def _project(self, project_id: int) -> Project:
+        project = self.db.get_project(project_id)
+        if project is None:
+            raise ApiError("not_found", f"project {project_id} not found")
+        return project
+
+    def _task(self, task_id: int) -> Task:
+        task = self.db.get_task(task_id)
+        if task is None:
+            raise ApiError("not_found", f"task {task_id} not found")
+        return task
