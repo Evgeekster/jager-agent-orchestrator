@@ -1,0 +1,111 @@
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    repo TEXT NOT NULL,
+    remote_url TEXT NOT NULL,
+    base_branch TEXT NOT NULL DEFAULT 'main',
+    enabled_steps TEXT NOT NULL,           -- JSON list
+    protected_paths TEXT NOT NULL,         -- JSON list
+    max_returns INTEGER NOT NULL DEFAULT 3,
+    notify_channel TEXT,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    timeout_s INTEGER NOT NULL DEFAULT 600
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    cli TEXT NOT NULL DEFAULT 'claude',
+    model TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    allowed_tools TEXT NOT NULL,           -- JSON list
+    disallowed_tools TEXT NOT NULL DEFAULT '[]',
+    timeout_s INTEGER NOT NULL DEFAULT 1800,
+    active INTEGER NOT NULL DEFAULT 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agents_one_active_per_role
+    ON agents(project_id, role) WHERE active = 1;
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    acceptance_criteria TEXT NOT NULL,     -- JSON list
+    state TEXT NOT NULL DEFAULT 'QUEUED',
+    paused INTEGER NOT NULL DEFAULT 0,
+    returns INTEGER NOT NULL DEFAULT 0,
+    crashes INTEGER NOT NULL DEFAULT 0,
+    branch TEXT,
+    base_commit TEXT,
+    head_commit TEXT,
+    pr_url TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    blocked_reason TEXT,
+    blocked_step TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    agent_id INTEGER REFERENCES agents(id),
+    step TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    outcome TEXT,
+    summary TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    agent_snapshot TEXT,                   -- JSON object
+    UNIQUE (task_id, step, number)
+);
+
+CREATE TABLE IF NOT EXISTS logs (
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    seq INTEGER NOT NULL,
+    ts TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (attempt_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    attempt_id INTEGER NOT NULL REFERENCES attempts(id),
+    severity TEXT NOT NULL,
+    file TEXT,
+    line INTEGER,
+    scenario TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open'
+);
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER REFERENCES tasks(id),
+    event TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+);

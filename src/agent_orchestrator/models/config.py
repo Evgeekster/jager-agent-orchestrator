@@ -1,0 +1,44 @@
+"""Service configuration. Secrets come from the environment, never from fields."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+
+class Config(BaseModel):
+    db_path: Path
+    socket_path: Path
+    clone_root: Path
+    mirror_root: Path
+    run_as: list[str] = Field(default_factory=list)
+    claude_bin: str = "claude"
+    git_bin: str = "git"
+    log_cap_bytes: int = 5 * 1024 * 1024
+    log_retention_days: int = 30
+    client_queue_max: int = 1000
+    poll_interval_s: float = 1.0
+
+    @classmethod
+    def load(cls, path: str | Path) -> Config:
+        with open(path, "rb") as f:
+            return cls(**tomllib.load(f))
+
+    @classmethod
+    def production_defaults(cls) -> Config:
+        return cls(
+            db_path=Path("/var/lib/agent-orchestrator/state.db"),
+            socket_path=Path("/run/agent-orchestrator/api.sock"),
+            clone_root=Path("/home/agent/clones"),
+            mirror_root=Path("/var/lib/agent-orchestrator/mirrors"),
+            run_as=["sudo", "-n", "-u", "agent"],
+        )
+
+    def github_token(self) -> str | None:
+        return os.environ.get("GITHUB_TOKEN")
+
+    def telegram_token(self) -> str | None:
+        return os.environ.get("TELEGRAM_BOT_TOKEN")
