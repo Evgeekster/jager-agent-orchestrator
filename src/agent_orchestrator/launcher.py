@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import socket as sockets
+import struct
 import subprocess
 import sys
 import time
@@ -13,7 +15,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from agent_orchestrator.models import Config
-from agent_orchestrator.paths import Paths
+from agent_orchestrator.paths import Paths, socket_problem
 
 EXIT_LOCKED = 3  # `serve` found another instance holding the lock
 POLL_S = 0.05
@@ -35,11 +37,14 @@ class LaunchError(RuntimeError):
 def service_socket(paths: Paths) -> Path:
     """Where the service of `paths` listens: its config may say otherwise."""
     try:
-        return Config.load(paths.config_file, paths).socket_path
+        socket = Config.load(paths.config_file, paths).socket_path
     except FileNotFoundError:
-        return paths.socket
+        socket = paths.socket
     except (OSError, ValueError) as e:  # ValidationError and TOMLDecodeError are ValueErrors
         raise LaunchError(f"конфиг {paths.config_file} не загружен: {config_problem(e)}") from None
+    if (problem := socket_problem(socket)) is not None:
+        raise LaunchError(problem)
+    return socket
 
 
 def config_problem(error: Exception) -> str:
@@ -60,6 +65,23 @@ async def answers(socket: Path) -> bool:
                 writer.close()
     except (OSError, ValueError, TimeoutError):
         return False
+
+
+def _listener(socket: Path) -> int | None:
+    """Pid of the process listening there."""
+    try:
+        with sockets.socket(sockets.AF_UNIX) as s:
+            s.connect(str(socket))
+            return struct.unpack("3i", s.getsockopt(sockets.SOL_SOCKET, sockets.SO_PEERCRED, 12))[0]
+    except OSError:
+        return None
+
+
+def _drop_loser(child: subprocess.Popen, socket: Path) -> None:
+    """Somebody else's service answers. Ours may still be starting: once the other one stops, it would take the
+    lock and bring back a service the user has just stopped."""
+    if child.poll() is None and _listener(socket) not in (None, child.pid):
+        child.terminate()
 
 
 def _environment(paths: Paths) -> dict[str, str]:
@@ -121,6 +143,7 @@ async def ensure_running(paths: Paths, timeout_s: float = 10) -> Path:
     respawn_at: float | None = None
     while time.monotonic() < deadline:
         if await answers(socket):
+            _drop_loser(child, socket)
             return socket
         code = child.poll()
         if code is not None:

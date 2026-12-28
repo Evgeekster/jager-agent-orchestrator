@@ -60,14 +60,35 @@ def remote_url_problem(url: str) -> str | None:
 
 
 class GitError(RuntimeError):
-    pass
+    offline = False
+
+
+class GitOffline(GitError):
+    """The remote cannot be reached: worth another try later."""
+
+    offline = True
+
+
+_UNREACHABLE = re.compile(
+    r"unable to access '[^']*': (?:Could not resolve|Couldn't connect|Failed to connect|Connection (?:timed out|refused)|"
+    r"Operation timed out|Network is unreachable|No route to host|Recv failure|SSL connection timeout)"
+)
+
+
+def shown(argv: Sequence[str]) -> str:
+    """The command as an error names it: without the options that every call has."""
+    words, rest = [argv[0].rpartition("/")[2]], list(argv[1:])
+    while len(rest) > 1 and rest[0] in ("-c", "-C"):
+        del rest[:2]
+    return " ".join([*words, *rest[:5]])
 
 
 @dataclass(frozen=True)
 class GitResult:
     code: int
-    out: str
+    out: str  # a byte that is no UTF-8 becomes \\xNN: two names must never look the same
     err: str
+    raw: bytes = b""  # `out` before decoding
 
 
 _URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
@@ -116,10 +137,10 @@ def result_of(
     check: bool = True, redact: Callable[[str], str] = lambda text: text,
 ) -> GitResult:
     """Decode what a finished git process said; with `check` a non-zero exit code raises GitError."""
-    result = GitResult(code, (out or b"").decode(errors="replace"), (err or b"").decode(errors="replace"))
+    result = GitResult(code, (out or b"").decode(errors="backslashreplace"), (err or b"").decode(errors="backslashreplace"), out or b"")
     if check and result.code != 0:
         detail = redact(scrub(result.err.strip() or result.out.strip(), secrets))[-ERROR_MAX:]
-        raise GitError(redact(scrub(f"{' '.join(argv[:6])} failed with exit code {result.code}: {detail}", secrets)))
+        raise GitError(redact(scrub(f"{shown(argv)} failed with exit code {result.code}: {detail}", secrets)))
     return result
 
 
@@ -147,4 +168,9 @@ async def run(
             raise
     except OSError as e:
         raise GitError(scrub(f"cannot run {argv[0]}: {e}", secrets)) from None
-    return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check, redact=redact)
+    try:
+        return result_of(argv, proc.returncode, out, err, secrets=secrets, check=check, redact=redact)
+    except GitError as e:
+        if _UNREACHABLE.search((err or b"").decode(errors="replace")):
+            raise GitOffline(f"нет связи с удалённым репозиторием: {e}") from None
+        raise

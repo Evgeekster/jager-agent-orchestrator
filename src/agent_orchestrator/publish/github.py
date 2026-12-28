@@ -14,7 +14,11 @@ MESSAGE_MAX = 500
 
 
 class GitHostError(RuntimeError):
-    pass
+    offline = False
+
+
+class GitHostUnreachable(GitHostError):
+    offline = True
 
 
 class GitHubHost:
@@ -31,6 +35,8 @@ class GitHubHost:
         }
         try:
             resp = await self._client.request(method, f"{API}{path}", headers=headers, **kwargs)
+        except httpx.TransportError as e:
+            raise GitHostUnreachable(f"нет связи с GitHub ({method} {path}): {type(e).__name__}") from None
         except httpx.HTTPError as e:
             raise GitHostError(f"GitHub {method} {path} failed: {type(e).__name__}") from None
         if resp.status_code >= 400:

@@ -33,6 +33,7 @@ REAP_TIMEOUT_S = 10.0
 ERROR_MAX = 2000
 SLIRP_NET = "10.0.2.0/24"
 # Everything that is not globally routable: the author's machine and network, and what could lead there.
+USERNS_SWITCH = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
 BLOCKED = (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
     "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
@@ -105,6 +106,18 @@ async def _network_setup() -> list[list[str]]:
         commands.append(["ip", "rule", "add", "pref", str(10 + i), "to", DNS, "ipproto", proto, "dport", "53", "lookup", "main"])
     commands.append(["ip", "rule", "add", "pref", "12", "to", SLIRP_NET, "unreachable"])
     return commands
+
+
+def userns_problem() -> str | None:
+    """Ubuntu's switch that takes user namespaces from ordinary programs. Only an administrator can change it."""
+    try:
+        if USERNS_SWITCH.read_text().strip() != "1":
+            return None
+    except OSError:
+        return None
+    return ("Ядро запрещает обычным программам пространства имён (kernel.apparmor_restrict_unprivileged_userns=1, "
+            "так настроена Ubuntu с версии 23.10), а песочница без них не работает. Изменить это может только "
+            "администратор, см. «Если песочница не запускается» в deploy/README.md")
 
 
 async def _readable(fd: int, timeout: float) -> bool:
@@ -307,7 +320,10 @@ class BwrapSandbox:
             if process is not None:
                 await process.close()
                 detail = await _error_text(process.proc)
-            raise SandboxError(f"песочница не запустилась: {e}" + (f": {detail}" if detail else "")) from None
+            hint = userns_problem()
+            raise SandboxError(
+                f"песочница не запустилась: {e}" + (f": {detail}" if detail else "") + (f". {hint}" if hint else "")
+            ) from None
         except BaseException:
             if process is not None:
                 await process.close()

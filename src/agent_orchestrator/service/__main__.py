@@ -9,13 +9,15 @@ import logging
 import os
 import shutil
 import signal
+import sqlite3
 import sys
 import threading
 from pathlib import Path
 
+from agent_orchestrator.db.migrations import SchemaError
 from agent_orchestrator.launcher import EXIT_LOCKED, config_problem
 from agent_orchestrator.models import Config
-from agent_orchestrator.paths import Paths
+from agent_orchestrator.paths import Paths, socket_problem
 from agent_orchestrator.sandbox.runner import missing_programs
 from agent_orchestrator.security.redact import RedactingFormatter, Redactor
 
@@ -53,6 +55,7 @@ def check_config(path: str | None) -> int:
         for name, value in (("claude_bin", config.claude_bin), ("git_bin", config.git_bin))
         if shutil.which(value) is None
     ] + [f"не найдена программа песочницы: {name}" for name in missing_programs()]
+    problems += [x for x in [socket_problem(config.socket_path)] if x]
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
@@ -61,7 +64,7 @@ def check_config(path: str | None) -> int:
     print(f"  db: {config.db_path}\n  socket: {config.socket_path}")
     print(f"  clones: {config.clone_root}\n  mirrors: {config.mirror_root}")
     print(f"  токен Claude: {'задан' if config.claude_token() else 'НЕ задан (агенты не смогут работать)'}")
-    print(f"  токен GitHub: {'задан' if config.github_token() else 'НЕ задан (PUBLISH будет падать)'}")
+    print(f"  токен GitHub: {'задан' if config.github_token() else 'НЕ задан (задачи не начнутся)'}")
     print(f"  токен Telegram: {'задан' if config.telegram_token() else 'не задан (уведомлений не будет)'}")
     return 0
 
@@ -107,6 +110,17 @@ async def _serve(config: Config, env_file: Path) -> None:
         service.close()
 
 
+def _startup_problem(error: Exception, config: Config) -> str:
+    if isinstance(error, sqlite3.OperationalError):
+        return f"база {config.db_path} не открывается: {error}"
+    if isinstance(error, sqlite3.DatabaseError):
+        return (f"файл базы {config.db_path} повреждён: {error}. Переместите его в другое место, и сервис начнёт "
+                "с пустой базой; проекты и история останутся в старом файле")
+    if isinstance(error, OSError):
+        return f"сервис не запустился: {error.strerror or error}" + (f": {error.filename}" if error.filename else "")
+    return f"сервис не запустился: {error}"
+
+
 def _private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)  # umask 077
 
@@ -126,6 +140,9 @@ def serve(path: str | None) -> int:
     handler.setFormatter(RedactingFormatter(Redactor(config.tokens()), "%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines carry request URLs (Telegram token)
+    if (problem := socket_problem(config.socket_path)) is not None:
+        print(problem, file=sys.stderr)
+        return 1
     try:
         for d in (config.db_path.parent, config.mirror_root, config.clone_root, config.socket_path.parent):
             _private_dir(d)
@@ -139,6 +156,9 @@ def serve(path: str | None) -> int:
             print("сервис уже запущен", file=sys.stderr)
             return EXIT_LOCKED
         asyncio.run(_serve(config, env_file))
+    except (OSError, sqlite3.DatabaseError, SchemaError) as e:  # something for the user to put right
+        print(_startup_problem(e, config), file=sys.stderr)
+        return 1
     except Exception:  # through the log: the default traceback would not be redacted
         log.exception("the service failed")
         return 1

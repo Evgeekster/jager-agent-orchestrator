@@ -1,5 +1,6 @@
 import base64
 import json
+import random
 import time
 from urllib.parse import quote
 
@@ -40,8 +41,8 @@ def test_known_formats(name):
     for text in (f"x = '{key}'", json.dumps({"k": key})):
         got = Redactor([]).redact(text)
         assert "***" in got
-        for part in key.replace("\n", "\\n").split("\\n") if name == "PEM" else [key]:
-            assert part not in got
+        hidden = [keys.PEM_HEAD, *keys.PEM_BODY] if name == "PEM" else [keys.URL_PASSWORD if name == "URL" else key]
+        assert not any(part in got for part in hidden)
     assert json.loads(Redactor([]).redact(json.dumps({"a": key, "b": "kept"})))["b"] == "kept"
 
 
@@ -110,3 +111,50 @@ def test_a_key_header_followed_by_spaces_does_not_hang():
     import sys
 
     subprocess.run([sys.executable, "-c", PROBE], check=True, timeout=10)  # a stuck regex cannot be interrupted
+
+
+FILES = ["diff --git a/{0} b/{0}", "index 1111111..2222222 100644", "--- a/{0}", "+++ b/{0}"]
+LINES = ["x = 1", "", "    return", "pass", "os.system('evil')", "}", "abcd", keys.PEM_HEAD, keys.PEM_TAIL, *keys.PEM_BODY,
+         keys.PEM_TAIL + " evil()", keys.PEM_HEAD + keys.PEM_BODY[0] + keys.PEM_TAIL + "; evil()", f"k = '{keys.GITHUB}'",
+         "\\n".join([keys.PEM_HEAD, *keys.PEM_BODY]), TOKEN, keys.URL, "--- a/x", "+++ b/x", "@@ -1 +1 @@", "diff --git a/x b/x"]
+
+
+def random_diff(rnd):
+    out = []
+    for n in range(rnd.randint(1, 4)):
+        out += [x.format(f"f{n}.py") for x in FILES]
+        for _ in range(rnd.randint(1, 3)):
+            body = [rnd.choice("+- ") + rnd.choice(LINES) for _ in range(rnd.randint(1, 12))]
+            old, new = sum(b[0] in "- " for b in body), sum(b[0] in "+ " for b in body)
+            out += [f"@@ -1,{old} +1,{new} @@ def f():", *body]
+    return "\n".join(out) + "\n"
+
+
+def shape(diff):
+    return [ln if ln.startswith(("diff --git", "index", "@@")) else ln[:1] for ln in diff.split("\n")]
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_a_redacted_diff_keeps_files_hunks_lines_and_signs(r, seed):
+    text = random_diff(random.Random(seed))
+    got = r.redact(text)
+    assert shape(got) == shape(text)
+    assert r.redact(got) == got  # the store redacts again
+    assert got.count("evil") == text.count("evil") and got.count("return") == text.count("return")
+    assert TOKEN not in got and keys.GITHUB not in got and keys.URL_PASSWORD not in got
+
+
+def test_an_end_line_planted_in_another_file_hides_nothing():
+    text = "\n".join([
+        *[x.format("docs.md") for x in FILES], "@@ -1,2 +1,2 @@", " " + keys.PEM_HEAD, "-old", "+new",
+        *[x.format("m.py") for x in FILES], "@@ -0,0 +1,2 @@", "+import os", "+os.system('evil')",
+        *[x.format("z.md") for x in FILES], "@@ -0,0 +1 @@", "+" + keys.PEM_TAIL + " after()", "",
+    ])
+    assert Redactor([]).redact(text) == text.replace(keys.PEM_HEAD, "***")
+
+
+@pytest.mark.parametrize("prefix", ["", "+", "-", " ", "    12→", "12:", "  "])
+def test_a_key_is_masked_however_its_lines_are_prefixed(prefix):
+    text = "\n".join(prefix + x for x in keys.PEM.split("\n"))
+    got = Redactor([]).redact(text)
+    assert not any(b in got for b in keys.PEM_BODY) and got.split("\n")[1] == prefix + "***"

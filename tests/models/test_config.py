@@ -36,7 +36,7 @@ def test_run_as_gets_a_hint(tmp_path):
 
     f = tmp_path / "c.toml"
     f.write_text('run_as = ["x"]\n')
-    with pytest.raises(ValueError, match="run_as больше не поддерживается"):
+    with pytest.raises(ValueError, match="run_as больше не поддерживается.*db_path, socket_path, clone_root, mirror_root"):
         Config.load(f)
 
 

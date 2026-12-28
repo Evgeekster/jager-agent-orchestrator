@@ -417,6 +417,8 @@ class StepResult(BaseModel):
     error: str | None = None
     commit: CommitDetail | None = None  # DEV only: stored together with the attempt
     block_reason: str | None = None  # set: the task goes to BLOCKED at once
+    blocked_step: Step | None = None  # with block_reason: where a retry goes on, if not at DEV
+    offline: bool = False  # a crash for want of a network: tried again later, not counted
 
 
 class Transition(BaseModel):

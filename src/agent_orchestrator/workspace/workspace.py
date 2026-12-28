@@ -6,12 +6,17 @@ tree but not `.git`, so the clone's configuration, hooks, refs and objects are t
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import BaseModel
 
+from agent_orchestrator.db.history import DIFF_MAX_BYTES
+from agent_orchestrator.diffs import Binary, DiffRenderer, RenderedDiff
 from agent_orchestrator.models import (
     AgentSnapshot,
     Attempt,
@@ -24,17 +29,20 @@ from agent_orchestrator.models import (
 )
 
 from agent_orchestrator.security.redact import Redactor
-from agent_orchestrator.security.secrets import SecretHit, scan_diff
-from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec
+from agent_orchestrator.security.secrets import OWN_TOKEN, OwnTokenSearch, SecretHit, SecretScanner
+from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxProcess, SandboxSpec
 
 from . import git
 from .worktree import nested_repositories, remove_tree
 
 BASE_COMMIT_KEY = "ao.baseCommit"
 GITLINK = "160000"
+_NOT_A_NAME = re.compile(r"\\x[0-9a-f]{2}")  # how a name that is no UTF-8 is written; no way back from there
 # What a reviewer or the history sees: no attribute or driver may hide a change.
 DIFF = ("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty")
 STREAM_LIMIT = 2**20
+CHUNK = 2**20
+HISTORY_DIFF_BYTES = DIFF_MAX_BYTES + 64 * 1024  # more than is kept: a token at the cut must be recognisable
 GUIDANCE = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md")  # the first one counts, as for Claude itself
 GUIDANCE_MAX_BYTES = 64 * 1024
 
@@ -46,7 +54,42 @@ class SecretsFound(Exception):
         self.hits = hits
         places = ", ".join(f"{h.file}:{h.line} ({h.kind})" for h in hits[:10])
         more = f" и ещё {len(hits) - 10}" if len(hits) > 10 else ""
-        super().__init__(f"в изменениях найдены секреты, коммит не создан: {places}{more}")
+        text = f"в изменениях найдены секреты, коммит не создан: {places}{more}"
+        if files := list(dict.fromkeys(h.file for h in hits if h.kind != OWN_TOKEN and h.line)):
+            named = ", ".join(f'"{f}"' for f in files[:3]) + ("" if len(files) <= 3 else ", …")
+            text += (f". Если это не настоящие секреты, добавьте {named} в исключения проекта: secret_exceptions "
+                     "в файле проекта, затем ao project save")
+        super().__init__(text)
+
+
+class TreeRefused(git.GitError):
+    """The working tree holds something no commit is made of; the next DEV attempt can fix it."""
+
+
+class _Reader(Protocol):
+    def feed(self, data: bytes) -> None: ...
+
+    def close(self) -> None: ...
+
+
+@contextlib.contextmanager
+def _input(data: bytes | None) -> Iterator[int]:
+    if data is None:
+        yield asyncio.subprocess.DEVNULL
+        return
+    fd = os.memfd_create("ao-input", os.MFD_CLOEXEC)
+    try:
+        with open(fd, "wb", closefd=False) as f:
+            f.write(data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _printable(path: str) -> str:
+    """A file name as the kernel gave it may hold bytes that are no text."""
+    return os.fsencode(path).decode(errors="backslashreplace")
 
 
 class CloneInfo(BaseModel):
@@ -92,28 +135,54 @@ class Workspace:
             redact=self.redactor.redact,
         )
 
-    async def _clone_git(
-        self, clone: Path, *args: str, check: bool = True, ro_binds: tuple[Path, ...] = (), stdout: int | None = None
-    ) -> git.GitResult:
-        """One git command inside the clone's sandbox; `stdout` may be a descriptor to write to instead."""
-        argv = [self.config.git_bin, *git.HARDENED, *args]
+    async def _start(
+        self, clone: Path, argv: Sequence[str], stdin: int, stdout: int, ro_binds: tuple[Path, ...] = ()
+    ) -> SandboxProcess:
         spec = SandboxSpec(
-            profile=Profile.git, clone=clone, argv=argv, env=dict(git.CLEAN_ENV), ro_binds=list(ro_binds)
+            profile=Profile.git, clone=clone, argv=list(argv), env=dict(git.CLEAN_ENV), ro_binds=list(ro_binds)
         )
-        pipe = asyncio.subprocess.PIPE
         try:
-            process = await self.sandbox.start(
-                spec, stdin=asyncio.subprocess.DEVNULL, stdout=pipe if stdout is None else stdout, stderr=pipe,
-                limit=STREAM_LIMIT,
+            return await self.sandbox.start(
+                spec, stdin=stdin, stdout=stdout, stderr=asyncio.subprocess.PIPE, limit=STREAM_LIMIT
             )
         except SandboxError as e:
             raise git.GitError(str(e)) from None
+
+    async def _clone_run(
+        self, clone: Path, argv: Sequence[str], *, check: bool = True, ro_binds: tuple[Path, ...] = (),
+        stdout: int | None = None, data: bytes | None = None,
+    ) -> git.GitResult:
+        """One command inside the clone's sandbox; `stdout` may be a descriptor to write to, `data` is its input."""
+        with _input(data) as stdin:
+            process = await self._start(clone, argv, stdin, asyncio.subprocess.PIPE if stdout is None else stdout, ro_binds)
         try:
             out, err = await process.proc.communicate()
         finally:
             await process.close()
-        return git.result_of([self.config.git_bin, *args], process.proc.returncode, out, err,  # type: ignore[arg-type]
+        return git.result_of(argv, process.proc.returncode, out, err,  # type: ignore[arg-type]
                              check=check, redact=self.redactor.redact)
+
+    async def _clone_git(
+        self, clone: Path, *args: str, check: bool = True, ro_binds: tuple[Path, ...] = (), stdout: int | None = None,
+        data: bytes | None = None,
+    ) -> git.GitResult:
+        return await self._clone_run(clone, [self.config.git_bin, *git.HARDENED, *args], check=check, ro_binds=ro_binds,
+                                     stdout=stdout, data=data)
+
+    async def _feed(self, clone: Path, reader: _Reader, *args: str) -> None:
+        """Hand the output of a git command to `reader` as it arrives: there may be more than fits into memory."""
+        argv = [self.config.git_bin, *git.HARDENED, *args]
+        process = await self._start(clone, argv, asyncio.subprocess.DEVNULL, asyncio.subprocess.PIPE)
+        errors = asyncio.create_task(process.proc.stderr.read())  # type: ignore[union-attr]
+        try:
+            while chunk := await process.proc.stdout.read(CHUNK):  # type: ignore[union-attr]
+                await asyncio.to_thread(reader.feed, chunk)
+            await asyncio.to_thread(reader.close)
+            code, err = await process.proc.wait(), await errors
+        finally:
+            errors.cancel()
+            await process.close()
+        git.result_of(argv, code, b"", err, redact=self.redactor.redact)
 
     # --- mirror ------------------------------------------------------------------------
     async def sync_mirror(self, project: Project) -> Path:
@@ -195,22 +264,58 @@ class Workspace:
 
     async def _no_nested_repositories(self, clone: Path) -> None:
         """git would run inside a nested repository with that repository's own, agent-written configuration,
-        and would commit it as an opaque link: refuse before any git command sees the tree."""
+        and would commit it as an opaque link: refuse before any git command looks at the tree."""
         if nested := await asyncio.to_thread(nested_repositories, clone):
-            raise git.GitError(f"агент создал вложенный git-репозиторий, такие изменения не принимаются: {', '.join(nested[:5])}")
+            names = ", ".join(map(_printable, nested[:5]))
+            raise TreeRefused(f"вложенный git-репозиторий не принимается, удалите его каталог .git: {names}")
+
+    async def _drop_ignored_repositories(self, clone: Path) -> None:
+        """Build tools leave checkouts in ignored directories. Those cannot reach the commit, but `add` would
+        still look into them: remove their `.git`. The walk follows no symlink, so every path is really inside
+        the clone, and the sandbox has nothing else to delete from."""
+        nested = await asyncio.to_thread(nested_repositories, clone)
+        if not nested:
+            return
+        listed = await self._clone_git(clone, "check-ignore", "-z", "--stdin", check=False,
+                                       data=b"".join(os.fsencode(n) + b"\0" for n in nested))
+        if listed.code not in (0, 1):  # 1: none of them
+            raise git.GitError(f"не удалось проверить вложенные репозитории: {listed.err.strip()}")
+        ignored = set(listed.raw.split(b"\0"))
+        paths = [f"./{n}/.git" for n in nested if os.fsencode(n) in ignored]
+        for i in range(0, len(paths), 100):
+            await self._clone_run(clone, ["/bin/rm", "-rf", "--", *paths[i:i + 100]])
 
     async def _stage(self, clone: Path, task: Task, base: str) -> None:
         """Index = exactly the working tree, on the task branch at `base`."""
+        await self._drop_ignored_repositories(clone)
         await self._no_nested_repositories(clone)
         await self._on_task_branch(clone, task, base)
         for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):  # never a second parent
             await self._clone_git(clone, "update-ref", "-d", state, check=False)
         await self._clone_git(clone, "read-tree", base)  # fresh index: no hidden assume-unchanged entries
-        await self._clone_git(clone, "add", "-A")
+        added = await self._clone_git(clone, "add", "-A", check=False)
+        if added.code != 0:
+            raise TreeRefused(f"git не принял рабочую папку: {self.redactor.redact(added.err.strip())[-git.ERROR_MAX:]}")
         raw = (await self._clone_git(clone, "diff", "--cached", "--raw", "--no-renames", "-z", base)).out.split("\0")
         for meta, path in zip(raw[::2], raw[1::2]):
             if meta.split()[1] == GITLINK:
-                raise git.GitError(f"агент изменил подмодуль, такие изменения не принимаются: {path}")
+                raise TreeRefused(f"изменение подмодуля не принимается, верните прежний: {path}")
+
+    async def _new_secrets(self, project: Project, clone: Path, base: str) -> list[SecretHit]:
+        """In the staged change. A value that the base commit holds already is no news: it is published."""
+        scanner = SecretScanner(self.redactor.values, project.secret_exceptions)
+        await self._feed(clone, scanner, *DIFF, "--cached", "--text", "-U0", base)
+        if not (values := {v for h in scanner.hits for v in h.values}):
+            return scanner.hits
+        found = await self._clone_git(  # the values go through stdin: a command line is no place for them
+            clone, "grep", "--no-color", "-a", "-h", "-o", "-F", "-f", "-", base, check=False,
+            data="\n".join(sorted(values, key=len, reverse=True)).encode(),
+        )
+        if found.code not in (0, 1):
+            raise git.GitError(f"не удалось проверить базовый коммит: {self.redactor.redact(found.err.strip())}")
+        lines = set(found.out.split("\n"))
+        old = {v for v in values if v in lines or any(v in ln for ln in lines)}
+        return [h for h in scanner.hits if h.kind == OWN_TOKEN or not old.issuperset(h.values)]
 
     async def checkpoint(
         self, project: Project, task: Task, attempt: Attempt, snapshot: AgentSnapshot, base: str
@@ -223,8 +328,7 @@ class Workspace:
         await self._stage(clone, task, base)
         if (await self._clone_git(clone, "diff", "--cached", "--quiet", base, check=False)).code == 0:
             return base
-        staged = (await self._clone_git(clone, *DIFF, "--cached", "--text", "-U0", base)).out
-        if hits := await asyncio.to_thread(scan_diff, staged, self.redactor.values, project.secret_exceptions):
+        if hits := await self._new_secrets(project, clone, base):
             raise SecretsFound(hits)
         title = self.redactor.redact(" ".join(task.title.split()))
         email = re.sub(r"[^A-Za-z0-9._-]+", "-", snapshot.name) + "@agent-orchestrator.local"
@@ -265,17 +369,39 @@ class Workspace:
             await self._clone_git(clone, "add", "-A", "-N")  # make new files visible to `git diff`
         return (await self._clone_git(clone, *DIFF, *options, base, *([rev] if rev else []), "--")).out
 
+    async def rendered_diff(self, project: Project, task: Task, old: str, new: str, limit: int | None = None) -> RenderedDiff:
+        """old..new for a reader. `--text`: a file marked binary (or `-diff`) in .gitattributes must not hide its
+        changes; the content alone decides, and then the reader is told what is not shown."""
+        clone, renderer = self.clone_path(project, task), DiffRenderer(limit)
+        await self._feed(clone, renderer, *DIFF, "--text", old, new, "--")
+        blobs = sorted({p.blob for p in renderer.parts if isinstance(p, Binary) and set(p.blob) != {"0"}})
+        known: dict[str, list[str]] = {}  # abbreviated name -> [full name, type, size]
+        if blobs:
+            listed = await self._clone_git(clone, "cat-file", "--batch-check", data="\n".join(blobs).encode() + b"\n")
+            known = dict(zip(blobs, (row.split() for row in listed.out.splitlines())))
+
+        def text(part: str | Binary) -> str:
+            if isinstance(part, str):
+                return part
+            if part.blob not in known:
+                return "[binary file deleted, its content is not shown]\n"
+            return (f"[binary file, its content is NOT SHOWN: {known[part.blob][-1]} bytes, git blob {known[part.blob][0]}. "
+                    "Source code, scripts and configuration are never binary: such a file is a finding]\n")
+
+        return RenderedDiff("".join(map(text, renderer.parts)), renderer.size, renderer.largest)
+
     async def diff(self, project: Project, task: Task, rev: str | None = None) -> str:
-        """`--text`: a file marked binary (or `-diff`) in .gitattributes must not hide its changes."""
-        return await self._diff(project, task, rev, "--text")
+        if rev is None:
+            return await self._diff(project, task, None, "--text")
+        return (await self.rendered_diff(project, task, self._base(task), rev)).text
 
     async def changed_files(self, project: Project, task: Task, rev: str | None = None) -> list[str]:
         out = await self._diff(project, task, rev, "--name-only", "-z")
         return sorted(p for p in out.split("\0") if p)
 
     async def commit_diff(self, project: Project, task: Task, parent: str, sha: str) -> str:
-        """For the history: the whole change of one DEV commit. The caller redacts and truncates."""
-        return (await self._clone_git(self.clone_path(project, task), *DIFF, "--text", parent, sha, "--")).out
+        """For the history: the change of one DEV commit, a little more than is kept. The caller redacts and truncates."""
+        return (await self.rendered_diff(project, task, parent, sha, HISTORY_DIFF_BYTES)).text
 
     async def branch_commits(self, project: Project, task: Task, rev: str) -> list[tuple[str, str]]:
         """(parent, sha) of every commit publishing `rev` would add to the base, oldest first."""
@@ -285,20 +411,40 @@ class Workspace:
         return [(row.split()[1], row.split()[0]) for row in out.splitlines()]
 
     async def commit_files(self, project: Project, task: Task, parent: str, sha: str) -> list[CommitFile]:
-        """For the history: files of one DEV commit with their line counts (None: binary)."""
-        out = (await self._clone_git(self.clone_path(project, task), *DIFF, "--numstat", "-z", parent, sha, "--")).out
+        """For the history: files of one DEV commit and how many lines of each `commit_diff` shows (None: binary)."""
+        clone, renderer = self.clone_path(project, task), DiffRenderer(0)
+        await self._feed(clone, renderer, *DIFF, "--text", parent, sha, "--")
+        names = (await self._clone_git(clone, *DIFF, "--name-only", "-z", parent, sha, "--")).out
         files = []
-        for row in out.split("\0"):
-            if row:
-                added, deleted, path = row.split("\t", 2)
-                files.append(CommitFile(
-                    path=path, added=None if added == "-" else int(added), deleted=None if deleted == "-" else int(deleted)
-                ))
+        for path in filter(None, names.split("\0")):  # git's own --numstat has no numbers for what attributes call binary
+            hidden, (added, deleted) = renderer.hidden.get(path), renderer.lines.get(path, (0, 0))
+            files.append(CommitFile(path=path, added=None if hidden == "all" else added, deleted=None if hidden else deleted))
         return files
 
     # --- attribution -------------------------------------------------------------------
     async def commit_subject(self, project: Project, task: Task, sha: str) -> str:
         return (await self._clone_git(self.clone_path(project, task), "log", "-1", "--format=%s", sha)).out.strip()
+
+    async def _blame_line(self, clone: Path, rev: str, file: str, line: int) -> list[str]:
+        if _NOT_A_NAME.search(file):  # git would take it literally and might find another file
+            return [""]
+        res = await self._clone_git(clone, "blame", "--porcelain", "-L", f"{line},{line}", rev, "--", file, check=False)
+        return res.out.split("\n") if res.code == 0 else [""]
+
+    async def raw_line(self, project: Project, task: Task, rev: str, file: str, line: int) -> str | None:
+        """`file:line` at `rev`, not redacted: only to find it elsewhere, never to store or show."""
+        lines = await self._blame_line(self.clone_path(project, task), rev, file, line)
+        return next((ln[1:] for ln in lines if ln.startswith("\t")), None)
+
+    async def holds_own_token(self, project: Project, task: Task, rev: str, file: str) -> bool:
+        if _NOT_A_NAME.search(file):  # cannot be looked up: assume the worst
+            return True
+        search = OwnTokenSearch(self.redactor.values)
+        try:
+            await self._feed(self.clone_path(project, task), search, "cat-file", "blob", f"{rev}:{file}")
+        except git.GitError:  # no such file there
+            return False
+        return search.found
 
     async def blame(
         self, project: Project, task: Task, rev: str, file: str, line: int, attempts: Mapping[str, int]
@@ -309,9 +455,8 @@ class Workspace:
         if not task.base_commit or line < 1 or not file or rev.startswith("-"):
             return unknown
         clone = self.clone_path(project, task)
-        res = await self._clone_git(clone, "blame", "--porcelain", "-L", f"{line},{line}", rev, "--", file, check=False)
-        lines = res.out.split("\n")
-        header = lines[0].split() if res.code == 0 and lines else []
+        lines = await self._blame_line(clone, rev, file, line)
+        header = lines[0].split()
         if not header or not re.fullmatch(r"[0-9a-f]{40,64}", header[0]) or set(header[0]) == {"0"}:
             return unknown
         sha = header[0]
@@ -354,6 +499,8 @@ class Workspace:
         return got
 
     async def push_branch(self, project: Project, task: Task) -> None:
+        if (problem := git.remote_url_problem(project.remote_url)) is not None:  # saved by an older version
+            raise git.GitError(problem)
         ref = f"refs/heads/{branch_name(task)}"
         token = self.config.github_token()
         with git.credentials(project.remote_url, token) as env:

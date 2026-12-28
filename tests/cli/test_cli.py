@@ -94,6 +94,20 @@ async def test_task_show_and_control(ao, facade):
         assert code == 0 and "#2" in out and facade.calls[-1][0] == call
 
 
+async def test_task_show_tells_why_attempts_crashed():
+    from agent_orchestrator.api.protocol import TaskDetail
+    from agent_orchestrator.cli.main import render_task_detail
+    from agent_orchestrator.models import Attempt, Outcome, Step, Task
+
+    task = Task(id=1, project_id=1, title="t", description="d", acceptance_criteria=["c"])
+    attempts = [Attempt(id=i, task_id=1, step=Step.DEV, number=i, outcome=Outcome.crash, error=f"why {i}\nmore" + "x" * 5000)
+                for i in range(1, 8)] + [Attempt(id=8, task_id=1, step=Step.DEV, number=8, outcome=Outcome.ok)]
+    detail = TaskDetail(task=task, attempts=attempts, open_findings=[], open_findings_omitted=0)
+    out = render_task_detail(detail.model_dump(mode="json"))
+    assert "DEV#7: why 7 more" in out and "why 2" not in out and "2 earlier" in out and len(out) < 5000
+    assert "Failures" not in render_task_detail(detail.model_copy(update={"attempts": attempts[-1:]}).model_dump(mode="json"))
+
+
 async def test_task_errors_table_and_details(ao, facade):
     facade.errors = [
         make_error(),

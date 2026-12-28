@@ -16,8 +16,14 @@ def _open_dir(path: str) -> None:
         os.chmod(path, stat.S_IMODE(mode) | 0o700)
 
 
+def _open_file(path: str) -> None:
+    info = os.lstat(path)
+    if stat.S_ISREG(info.st_mode) and not info.st_mode & stat.S_IRUSR:
+        os.chmod(path, stat.S_IMODE(info.st_mode) | 0o600)
+
+
 def nested_repositories(clone: Path) -> list[str]:
-    """Relative paths of every `.git` below the clone's own; makes all directories accessible on the way."""
+    """Directories below the clone that hold a `.git`, relative to it; makes everything readable on the way."""
 
     def fail(error: OSError) -> None:
         raise GitError(f"не удалось прочитать рабочую папку: {error}")
@@ -32,6 +38,8 @@ def nested_repositories(clone: Path) -> list[str]:
             found.append(os.path.relpath(root, clone))
         for name in dirs:
             _open_dir(os.path.join(root, name))
+        for name in files:
+            _open_file(os.path.join(root, name))
     return sorted(found)
 
 

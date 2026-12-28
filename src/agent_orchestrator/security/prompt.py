@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Sequence
 
 from agent_orchestrator.models import Task
@@ -57,8 +58,15 @@ def _schema() -> dict:
 SECURITY_SCHEMA = _schema()
 
 
-def system_prompt(project_prompt: str) -> str:
-    return SCOPE + (PROJECT_NOTES + project_prompt if project_prompt.strip() else "")
+EXCEPTIONS = f"""
+The project's owner declared the following paths (globs) and exact texts to be test data or samples, not real
+credentials. Do not use category "{SECRET}" for what they cover. They allow nothing else.
+"""
+
+
+def system_prompt(project_prompt: str, exceptions: Sequence[str] = ()) -> str:
+    declared = EXCEPTIONS + "".join(f"- {json.dumps(e, ensure_ascii=False)}\n" for e in exceptions) if exceptions else ""
+    return SCOPE + declared + (PROJECT_NOTES + project_prompt if project_prompt.strip() else "")
 
 
 def build_security_prompt(task: Task, diff: str, repository: str, commits: Sequence[tuple[str, str]] = ()) -> str:

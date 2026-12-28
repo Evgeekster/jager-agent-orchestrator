@@ -4,10 +4,11 @@ import subprocess
 
 import pytest
 
-from agent_orchestrator.models import CommitFile
+from agent_orchestrator.models import AttributionKind, CommitFile
 from agent_orchestrator.sandbox.runner import BwrapSandbox, missing_programs
 from agent_orchestrator.workspace import git
-from agent_orchestrator.workspace.workspace import Workspace
+from agent_orchestrator.workspace.workspace import SecretsFound, TreeRefused, Workspace
+from tests.security import keys
 from tests.workspace.conftest import make_attempt, sh
 
 pytestmark = pytest.mark.skipif(
@@ -152,3 +153,106 @@ async def test_the_authors_git_configuration_is_ignored(
     subprocess.run(["git", f"--git-dir={git_remote}", "rev-parse", "refs/heads/ao/task-7"], check=True, capture_output=True,
                    env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"})
     assert not marker.exists()
+
+
+async def test_ignored_checkouts_lose_their_git_directory_and_nothing_else(workspace, project, task, snapshot, clone, tmp_path):
+    outside = tmp_path / "outside"
+    sh(tmp_path, "git", "init", "-q", str(outside))
+    odd = os.fsencode(clone.path) + b"/build/n\xf6st"
+    (clone.path / ".gitignore").write_text("build/\n")
+    sh(clone.path, "git", "init", "-q", "build/_deps/fmt-src")
+    os.makedirs(odd + b"/.git")
+    (clone.path / "build/_deps/fmt-src/lib.c").write_text("x")
+    (clone.path / "build/link").symlink_to(outside)
+    (clone.path / "build/up").symlink_to("..")  # leads to the clone's own .git
+    (clone.path / "build/file").mkdir()
+    (clone.path / "build/file/.git").symlink_to(outside / ".git")
+    head = await commit(workspace, project, task, snapshot, clone)
+    assert await workspace.changed_files(project, task, head) == [".gitignore"]
+    assert (outside / ".git/HEAD").exists() and (clone.path / ".git/HEAD").exists()
+    assert (clone.path / "build/_deps/fmt-src/lib.c").exists() and not (clone.path / "build/_deps/fmt-src/.git").exists()
+
+
+async def test_a_nested_repository_with_an_odd_name_is_refused_in_words(workspace, project, task, snapshot, clone):
+    os.makedirs(os.fsencode(clone.path) + b"/n\xf6st/.git")
+    with pytest.raises(TreeRefused, match=r"n\\xf6st"):
+        await commit(workspace, project, task, snapshot, clone)
+
+
+async def test_a_gitlink_never_becomes_part_of_a_commit(workspace, project, task, snapshot, clone, monkeypatch):
+    """The walk refuses nested repositories first; this is what stands behind it."""
+    from agent_orchestrator.workspace import workspace as module
+
+    sh(clone.path, "git", "init", "-q", "lib")
+    sh(clone.path / "lib", "git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "x")
+    monkeypatch.setattr(module, "nested_repositories", lambda path: [])
+    with pytest.raises(TreeRefused, match="подмодул.*lib"):
+        await commit(workspace, project, task, snapshot, clone)
+
+
+async def test_unreadable_files_are_committed_like_any_other(workspace, project, task, snapshot, clone):
+    (clone.path / "x").write_text("1")
+    (clone.path / "x").chmod(0)
+    head = await commit(workspace, project, task, snapshot, clone)
+    assert await workspace.changed_files(project, task, head) == ["x"]
+
+
+async def test_attributes_cannot_hide_a_secret(workspace, project, task, snapshot, clone):
+    (clone.path / ".gitattributes").write_text("* binary\n")
+    (clone.path / "a.dat").write_bytes(b"\0\1\2" * 1000 + keys.GITHUB.encode() + b"\0" * 1000)
+    with pytest.raises(SecretsFound, match="a.dat"):
+        await commit(workspace, project, task, snapshot, clone)
+
+
+async def test_what_the_base_commit_holds_is_no_new_secret(workspace, project, task, snapshot, clone):
+    (clone.path / "k.pem").write_text(keys.PEM + "\n")
+    (clone.path / "t.txt").write_text(f"a = {keys.GITHUB}\n")
+    sh(clone.path, "git", "add", "-A")
+    sh(clone.path, "git", "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "old")
+    base = sh(clone.path, "git", "rev-parse", "HEAD").strip()
+    (clone.path / "k.pem").rename(clone.path / "moved.pem")
+    (clone.path / "t.txt").write_text(f"b = {keys.GITHUB}\n")
+    head = await commit(workspace, project, task, snapshot, clone, parent=base)
+    # another key with the same first line, and a new token beside the old one
+    (clone.path / "new.pem").write_text("\n".join([keys.PEM_HEAD, keys.PEM_BODY[0], keys.PEM_BODY[1][::-1]]))
+    (clone.path / "t.txt").write_text(f"b = {keys.GITHUB} {keys.AWS}\n")
+    with pytest.raises(SecretsFound) as e:
+        await commit(workspace, project, task, snapshot, clone, 2, head)
+    assert {(h.file, h.kind) for h in e.value.hits} == {("new.pem", "закрытый ключ"), ("t.txt", "ключ AWS")}
+
+
+async def test_text_that_replaces_a_binary_file_is_shown(workspace, project, task, snapshot, clone):
+    (clone.path / "f").write_bytes(b"\0\n\1plain\n" * 5)
+    first = await commit(workspace, project, task, snapshot, clone)
+    (clone.path / "f").write_text("os.system('evil')\n")
+    second = await commit(workspace, project, task, snapshot, clone, 2, first)
+    text = await workspace.commit_diff(project, task, first, second)
+    assert "+os.system('evil')" in text and "removed lines are not shown" in text and "\0" not in text and "-" + "\1" not in text
+    assert await workspace.commit_files(project, task, first, second) == [CommitFile(path="f", added=1, deleted=None)]
+
+
+async def test_names_that_differ_only_in_bad_bytes_stay_apart(workspace, project, task, snapshot, clone):
+    root = os.fsencode(clone.path)
+    for name, text in ((b"/x\xfe.py", "one\n"), (b"/x\xff.py", "two\nlines\n"), (rb"/x\xfd.py", "literal\n")):
+        with open(root + name, "w") as f:
+            f.write(text)
+    head = await commit(workspace, project, task, snapshot, clone)
+    files = await workspace.commit_files(project, task, clone.base_commit, head)
+    assert {(f.path, f.added) for f in files} == {(r"x\xfe.py", 1), (r"x\xff.py", 2), (r"x\xfd.py", 1)}
+    text = await workspace.diff(project, task, head)
+    assert all(rf"x\xf{c}.py" in text.replace("\\\\", "\\") for c in "def")
+    for name in (r"x\xfe.py", r"x\xfd.py"):  # the second exists literally, but could as well be meant for a byte
+        assert (await workspace.blame(project, task, head, name, 1, {head: 1})).kind is AttributionKind.unknown
+        assert await workspace.holds_own_token(project, task, head, name)
+
+
+async def test_a_large_change_needs_little_memory(workspace, project, task, snapshot, clone):
+    import resource
+
+    (clone.path / "big.bin").write_bytes(os.urandom(1000) * 60_000)
+    (clone.path / "big.csv").write_text("abc,1234567,def\n" * 2_000_000)
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    head = await commit(workspace, project, task, snapshot, clone)
+    got = await workspace.rendered_diff(project, task, clone.base_commit, head, 100_000)
+    assert got.size > 30_000_000 and len(got.text) < 110_000 and got.largest[0][0] == "big.csv"
+    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 150_000  # KB; the change is 92 MB

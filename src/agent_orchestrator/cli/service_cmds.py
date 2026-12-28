@@ -18,10 +18,10 @@ from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import ApiClient, ConnectionLost, ProtocolMismatch
 from agent_orchestrator.launcher import answers, config_problem, service_socket
 from agent_orchestrator.models import Config
-from agent_orchestrator.paths import Paths
+from agent_orchestrator.paths import Paths, socket_problem
 from agent_orchestrator.runner.claude import CLAUDE_TOKEN, find_claude
 from agent_orchestrator.sandbox.base import Profile, SandboxError, SandboxSpec, sandbox_failure
-from agent_orchestrator.sandbox.runner import BwrapSandbox
+from agent_orchestrator.sandbox.runner import BwrapSandbox, userns_problem
 from agent_orchestrator.service.env_file import TOKENS, EnvFileError, read_env_file
 
 from .common import CliError, call_service, emit
@@ -47,6 +47,7 @@ log_cap_bytes = 5242880
 log_retention_days = 30
 client_queue_max = 1000
 poll_interval_s = 1.0
+review_max_bytes = 300000  # a larger change is not reviewed: the task stops and says so
 
 # Tokens are NOT set here: they live in the `env` file next to this one (mode 0600).
 '''
@@ -157,6 +158,8 @@ async def _sandbox_checks(config: Config) -> list[Check]:
             clone, Profile.dev, ["/bin/sh", "-c", 'touch probe && [ ! -e "$1/.ssh" ] && [ ! -e "$1/.config" ]', "sh", home], []
         )
         checks = [Check("песочница", works, "" if works else detail or "домашняя папка видна или клон не записывается")]
+        if not works and (hint := userns_problem()) is not None and hint not in checks[0].detail:
+            checks[0].detail += f". {hint}"
         if not works:
             return checks  # the rest would only repeat it
         online, detail = await _in_sandbox(clone, Profile.dev, ["/bin/bash", "-c", NETWORK_PROBE], [])
@@ -172,6 +175,19 @@ async def _sandbox_checks(config: Config) -> list[Check]:
         return checks
 
 
+def _place_checks(config: Config) -> list[Check]:
+    """Creates nothing: a directory that does not exist yet is judged by its nearest existing parent."""
+    bad = []
+    for path in dict.fromkeys([config.db_path.parent, config.mirror_root, config.clone_root, config.socket_path.parent]):
+        there = next(p for p in (path, *path.parents) if p.exists())
+        if not there.is_dir() or not os.access(there, os.W_OK | os.X_OK):
+            bad.append(f"нет записи в {path}" if there == path else f"нельзя создать {path}: нет записи в {there}")
+    checks = [Check("каталоги", not bad, "; ".join(bad))]
+    if (problem := socket_problem(config.socket_path)) is not None:
+        checks.append(Check("сокет", False, problem))
+    return checks
+
+
 def doctor(args: argparse.Namespace) -> int:
     """Looks and reports; creates nothing outside a temporary directory and starts no service."""
     paths = Paths.from_env()
@@ -184,6 +200,7 @@ def doctor(args: argparse.Namespace) -> int:
         checks.append(Check("конфиг", True, "файла нет, действуют значения по умолчанию"))
     except (OSError, ValueError) as e:
         checks.append(Check("конфиг", False, f"{paths.config_file}: {config_problem(e)}"))
+    checks += _place_checks(config)
     checks += asyncio.run(_sandbox_checks(config))
     try:
         values = read_env_file(paths.env_file)

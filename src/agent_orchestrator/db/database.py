@@ -315,11 +315,11 @@ class Database(HistoryStore):
         sql += " ORDER BY CASE WHEN state IN ('BLOCKED','HUMAN') THEN 0 ELSE 1 END, id"
         return [self._task(r) for r in self._all(sql, params)]
 
-    def next_runnable_task(self) -> Task | None:
+    def next_runnable_task(self, exclude: Sequence[int] = ()) -> Task | None:
         r = self._one(
             "SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id"
             " WHERE t.paused=0 AND t.state NOT IN ('HUMAN','BLOCKED') AND p.archived=0"
-            " ORDER BY t.id LIMIT 1"
+            f" AND t.id NOT IN ({_marks(len(exclude))}) ORDER BY t.id LIMIT 1", tuple(exclude)
         )
         return self._task(r) if r else None
 
@@ -477,6 +477,24 @@ class Database(HistoryStore):
         if not ids:
             return
         self._exec(f"UPDATE findings SET status=? WHERE id IN ({_marks(len(ids))})", (status.value, *ids))
+
+    def hide_line(self, task_id: int, line: str) -> None:
+        """Mask one line of code in the stored diffs and prompts of a task, whatever its sign. Logs and recorded
+        actions are not searched: there it can be inside any text."""
+        line = self._redact(line)
+        if len(line.strip()) < 4:  # says nothing, and is everywhere
+            return
+
+        def hidden(text: str) -> str:
+            return "\n".join(ln[:1] + "***" if ln[1:] == line else ln for ln in text.split("\n"))
+
+        with self._tx() as c:
+            for table, column in (("commits", "diff"), ("attempts", "prompt")):
+                rows = c.execute(
+                    f"SELECT rowid, {column} FROM {table} WHERE task_id=? AND instr({column}, ?)", (task_id, line)
+                ).fetchall()
+                for rowid, text in rows:
+                    c.execute(f"UPDATE {table} SET {column}=? WHERE rowid=?", (hidden(text), rowid))
 
     def _errors(self, where: str, params: Sequence[Any], order: str = "f.id DESC") -> list[ErrorReport]:
         """Newest first by default."""

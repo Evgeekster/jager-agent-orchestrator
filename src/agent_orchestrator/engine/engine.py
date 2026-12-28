@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -23,6 +24,7 @@ from agent_orchestrator.models import (
     StepResult,
     Task,
     TaskState,
+    Transition,
     decide,
     first_step,
     retry_blocked,
@@ -40,6 +42,8 @@ AGENTLESS_TIMEOUT_S = 1800
 # The runner enforces the agent's own timeout and reports it (with the cost so far); the engine's
 # step timeout is only a backstop, so it must fire later.
 AGENT_TIMEOUT_MARGIN_S = 60.0
+OFFLINE_DELAYS_S = (30, 60, 120, 300, 600)  # the last one repeats
+REASON_ERROR_MAX = 500
 ROLE_FOR_STEP: dict[Step, Role | None] = {
     Step.DEV: Role.dev,
     Step.REVIEW: Role.reviewer,
@@ -53,6 +57,13 @@ ROLE_FOR_STEP: dict[Step, Role | None] = {
 
 def role_for(step: Step) -> Role | None:
     return ROLE_FOR_STEP[step]
+
+
+def _tell_why(transition: Transition, result: StepResult) -> None:
+    if transition.new_state == TaskState.BLOCKED and result.outcome != Outcome.fail and result.error:
+        error = " ".join(result.error.split())
+        cut = error[:REASON_ERROR_MAX] + ("…" if len(error) > REASON_ERROR_MAX else "")
+        transition.blocked_reason = f"{transition.blocked_reason}: {cut}"
 
 
 @dataclass
@@ -87,6 +98,7 @@ class Engine:
         self.redactor = redactor or Redactor([])
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
+        self._waiting: dict[int, tuple[float, int]] = {}  # task id -> (not before, tries without a network)
 
     @property
     def running(self) -> tuple[int, int] | None:
@@ -98,7 +110,8 @@ class Engine:
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
-                task = self.db.next_runnable_task()
+                now = time.monotonic()
+                task = self.db.next_runnable_task([i for i, (until, _) in self._waiting.items() if until > now])
                 if task is not None:
                     await self.run_one_step(task)
                     continue
@@ -153,6 +166,7 @@ class Engine:
             transition = decide(
                 task, Step(task.state.value), result.outcome, project.enabled_steps, project.max_returns
             )
+            _tell_why(transition, result)
             return self.db.finish_step(attempt.id, result, transition, {})
         except Exception:
             log.exception("could not finish attempt %s as a crash; interrupting it", attempt.id)
@@ -180,7 +194,8 @@ class Engine:
             await on_line(LogStream.system, error)
             reason = f"{error}: добавьте его в проект и повторите задачу"  # trying again by itself cannot help
             result = StepResult(outcome=Outcome.crash, error=error, block_reason=reason)
-            return self._finish(task, project, attempt, result, blocked_step=step)
+            result.blocked_step = step
+            return self._finish(task, project, attempt, result)
 
         recorder = EventRecorder(self.db, attempt.id)
         ctx = StepContext(
@@ -212,6 +227,14 @@ class Engine:
                 self._publish_task(task)
                 return task
             cancelled = await recorder.close()
+            if result.offline and result.block_reason is None:
+                tries = self._waiting.get(task.id, (0.0, 0))[1]
+                delay = OFFLINE_DELAYS_S[min(tries, len(OFFLINE_DELAYS_S) - 1)]
+                self._waiting[task.id] = (time.monotonic() + delay, tries + 1)
+                result.error = f"{result.error}. Попытка не считается, следующая через {delay} с"
+                await on_line(LogStream.system, result.error)
+            else:
+                self._waiting.pop(task.id, None)
             task = self._finish(task, project, attempt, result)
             if cancelled:  # only now: the executor has already acted on its result
                 raise asyncio.CancelledError
@@ -230,12 +253,13 @@ class Engine:
         except TimeoutError:
             return StepResult(outcome=Outcome.crash, error=f"таймаут шага {step.value} ({timeout:g} с)")
         except Exception as exc:
-            log.exception("step %s crashed", step)
-            return StepResult(outcome=Outcome.crash, error=f"{type(exc).__name__}: {exc}")
+            offline = getattr(exc, "offline", False)
+            if not offline:
+                log.exception("step %s crashed", step)
+            error = f"{type(exc).__name__}: {exc}".encode("utf-8", "replace").decode()  # file names may be no text
+            return StepResult(outcome=Outcome.crash, error=error, offline=offline)
 
-    def _finish(
-        self, task: Task, project, attempt: Attempt, result: StepResult, blocked_step: Step | None = None
-    ) -> Task:
+    def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
         step = Step(task.state.value)
         result = self.redactor.model(result)  # everything a step says is stored from here
         if result.head_commit and step != Step.DEV and result.head_commit != task.head_commit:
@@ -247,8 +271,13 @@ class Engine:
             task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings,
             result.block_reason,
         )
-        if blocked_step is not None:  # where a retry goes on; a block normally means a new DEV round
-            transition.blocked_step = blocked_step
+        if result.block_reason is not None:
+            if result.blocked_step is not None:  # where a retry goes on; a block normally means a new DEV round
+                transition.blocked_step = result.blocked_step
+        elif result.offline:  # nobody's fault: the same step again, later
+            transition = Transition(new_state=task.state, returns=task.returns, crashes=task.crashes)
+        else:
+            _tell_why(transition, result)
         updates = {}
         if result.head_commit and step == Step.DEV:  # only DEV moves the head
             updates["head_commit"] = result.head_commit
@@ -271,6 +300,7 @@ class Engine:
         task = self._get(task_id)
         if task.state in (TaskState.HUMAN, TaskState.BLOCKED):
             raise ApiError("invalid_state", f"cannot stop a task in {task.state}")
+        self._waiting.pop(task_id, None)
         self.db.update_task(task_id, paused=True)
         running = self._running
         if running is not None and running.task_id == task_id:
@@ -294,6 +324,10 @@ class Engine:
         if task.state != TaskState.BLOCKED:
             raise ApiError("invalid_state", f"task {task_id} is {task.state}, not BLOCKED")
         t = retry_blocked(task)
+        self._waiting.pop(task_id, None)
+        if task.tainted:  # what was found in the abandoned branch is neither work for DEV nor news for the PR
+            stale = [f.id for f in self.db.list_findings(task_id, FindingStatus.open) if f.id is not None]
+            self.db.set_findings_status(stale, FindingStatus.fixed)
         # a secret in the branch history cannot be fixed by another commit: start again from the base commit
         clean = {"head_commit": None, "tainted": False} if task.tainted else {}
         task = self.db.update_task(

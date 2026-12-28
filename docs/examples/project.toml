@@ -10,6 +10,10 @@ enabled_steps = ["DEV", "CHECKS", "REVIEW", "SECURITY", "PUBLISH"]
 protected_paths = [".github/", "Makefile"]  # globs; "dir/" is everything inside
 max_returns = 3
 # sandbox_ro_paths = ["~/.local/bin/uv"]  # tools outside /usr, visible to agents and checks read-only
+# sandbox_ro_paths = ["~/.nvm/versions/node/v22.21.0"]  # node and npm: a directory with a `bin` puts it into PATH
+# What the secret scan should let through: a path, a glob (`*` also matches "/") or the exact text found.
+# Private keys only by path; the service's own tokens never. After a change: ao project save <this file>
+# secret_exceptions = ["tests/fixtures/*", "AKIA0123456789ABCDEF"]
 # notify_channel = "-1001234567890"
 
 # Checks run in the listed order after DEV.

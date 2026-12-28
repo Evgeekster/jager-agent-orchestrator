@@ -202,7 +202,7 @@ async def test_stop_is_refused_while_a_step_runs_unless_forced(cfg, sandbox, git
     from tests.service.conftest import setup_project
 
     fake_claude_env("slow", FAKE_CLAUDE_SLEEP="60")
-    service = Service(cfg, sandbox=sandbox, notifier_factory=lambda project: None)
+    service = Service(cfg, sandbox=sandbox, githost_factory=object, notifier_factory=lambda project: None)
     stop = asyncio.Event()
     run = asyncio.create_task(service.run(stop))
     try:
@@ -256,3 +256,38 @@ async def test_version_is_that_of_the_installed_package(paths):
     await ensure_running(paths)
     async with ApiClient(paths.socket) as c:
         assert c.service_version == version("agent-orchestrator") == (await c.call(p.SERVICE_STATUS))["version"]
+
+
+async def test_a_loser_of_the_race_does_not_start_later(paths, monkeypatch):
+    """It was slow to start and somebody else's service answered: it must not take the lock once that one stops."""
+    socket = await ensure_running(paths)
+    slow = subprocess.Popen(["sleep", "60"])
+    launcher._children.append(slow)
+    launcher._drop_loser(slow, socket)
+    assert slow.wait(5) == -signal.SIGTERM
+    winner = launcher._children[0]
+    launcher._drop_loser(winner, socket)
+    assert winner.poll() is None and (await status(socket))["pid"] == winner.pid
+
+
+@pytest.mark.parametrize("damage,told", [("garbage", "повреждён"), ("schema", "схему 99"), ("directory", "не открывается")])
+async def test_a_database_that_cannot_be_used_is_told_in_words(paths, damage, told):
+    paths.state_dir.mkdir(parents=True)
+    if damage == "garbage":
+        paths.db.write_bytes(b"garbage" * 1000)
+    elif damage == "directory":
+        paths.db.mkdir()
+    else:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(paths.db)) as c:
+            c.executescript("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO meta VALUES ('schema_version', '99')")
+    with pytest.raises(LaunchError) as e:
+        await ensure_running(paths)
+    assert told in e.value.log_tail and "Traceback" not in e.value.log_tail and len(e.value.log_tail.splitlines()) == 1
+
+
+async def test_a_socket_path_the_kernel_refuses_is_told_in_words(tmp_path):
+    long = Paths.from_env({"HOME": str(tmp_path / ("x" * 100))})
+    with pytest.raises(LaunchError, match="слишком длинный.*socket_path"):
+        await ensure_running(long)

@@ -8,6 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_DIR = "agent-orchestrator"
+SOCKET_PATH_MAX = 107  # bytes, a limit of the kernel
+
+
+def socket_problem(path: Path) -> str | None:
+    size = len(os.fsencode(path))
+    if size <= SOCKET_PATH_MAX:
+        return None
+    return (f"путь к сокету слишком длинный ({size} байт, можно {SOCKET_PATH_MAX}): {path}. "
+            "Укажите короткий socket_path в config.toml или задайте XDG_RUNTIME_DIR")
 
 
 @dataclass(frozen=True)

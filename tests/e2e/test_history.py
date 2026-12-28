@@ -92,7 +92,7 @@ async def test_a_killed_service_and_a_tainted_retry(harness, git_remote):
     assert after[-1]["tool"] == "orchestrator" and "внезапно" in after[-1]["payload"]
     (security,) = steps(d, "SECURITY")
     prompt = (await harness.call(p.ATTEMPT_GET, attempt_id=security["id"]))["prompt"]
-    assert "independent security reviewer" in prompt and "Look for vulnerabilities." in prompt and "+change" in prompt
+    assert "independent security reviewer" in prompt and "Look for vulnerabilities." in prompt and "+***" in prompt and "+change" not in prompt
 
     await harness.ao("task", "retry", str(tid))
     d = await harness.wait_state(tid, "HUMAN")

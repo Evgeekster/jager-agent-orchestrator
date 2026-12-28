@@ -65,7 +65,7 @@ from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
 
 from .env_file import TOKENS
-from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor, SecurityExecutor
+from .executors import NO_GITHUB_TOKEN, ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor, SecurityExecutor
 from .fake_githost import FileGitHost
 
 log = logging.getLogger(__name__)
@@ -74,6 +74,16 @@ OUTBOX_INTERVAL_S = 5.0
 PURGE_INTERVAL_S = 24 * 3600.0
 SOCKET_CHECK_S = 1.0
 STOP_DELAY_S = 0.2  # lets the reply to service.stop reach the client
+
+_NOT_STORED = (sqlite3.IntegrityError, OverflowError)  # the second: a number that does not fit
+
+
+def _not_stored(what: str, error: Exception) -> ApiError:
+    """The text of SQLite is for the log: it names tables, not what to do."""
+    log.warning("%s was not saved: %s", what, error)
+    hint = "слишком большое число" if isinstance(error, OverflowError) else "значения противоречат уже сохранённым"
+    return ApiError("validation_error", f"{what} не сохранён: {hint}")
+
 
 GitHostFactory = Callable[[], GitHost | None]
 NotifierFactory = Callable[[Project], Notifier | None]
@@ -107,11 +117,11 @@ class Service:
         self._githost_factory = githost_factory or self._default_githost
         self._notifier_factory = notifier_factory or self._default_notifier
         self.executors = {
-            Step.DEV: DevExecutor(self.db, self.workspace, self.runner),
+            Step.DEV: DevExecutor(self.db, self.workspace, self.runner, self._cannot_publish),
             Step.CHECKS: ChecksExecutor(self.db, self.workspace),
-            Step.REVIEW: ReviewExecutor(self.db, self.workspace, self.runner),
-            Step.SECURITY: SecurityExecutor(self.db, self.workspace, self.runner),
-            Step.PUBLISH: PublishExecutor(self.db, self.workspace, self._githost_factory),
+            Step.REVIEW: ReviewExecutor(self.db, self.workspace, self.runner, self._cannot_publish),
+            Step.SECURITY: SecurityExecutor(self.db, self.workspace, self.runner, self._cannot_publish),
+            Step.PUBLISH: PublishExecutor(self.db, self.workspace, self._githost_factory, self._cannot_publish),
         }
         self.engine = Engine(
             self.db, self.executors, self.bus,
@@ -135,6 +145,14 @@ class Service:
             return FileGitHost(self.config.fake_githost_path)
         token = self.config.github_token()
         return GitHubHost(token, self._client(), self.redactor.redact) if token else None
+
+    def _cannot_publish(self, project: Project) -> str | None:
+        if (problem := remote_url_problem(project.remote_url)) is not None:  # saved by an older version
+            return f"{problem}. Исправьте проект и повторите задачу"
+        if self._githost_factory() is None:
+            return (f"{NO_GITHUB_TOKEN}: впишите AO_GITHUB_TOKEN в {self.env_file}, выполните ao service stop "
+                    "и повторите задачу")
+        return None
 
     def _default_notifier(self, project: Project) -> Notifier | None:
         token = self.config.telegram_token()
@@ -251,8 +269,12 @@ class Service:
             checks = [self.redactor.known_model(c) for c in checks]
             saved = self.db.save_project(project)
             self.db.save_checks(saved.id, [c.model_copy(update={"project_id": saved.id}) for c in checks])  # type: ignore[arg-type]
-        except sqlite3.IntegrityError as e:
-            raise ApiError("validation_error", f"проект не сохранён: {e}") from None
+        except _NOT_STORED as e:
+            same = next((p for p in self.db.list_projects(include_archived=True) if p.name == project.name), None)
+            if same is not None and same.id != project.id:
+                where = " в архиве" if same.archived else ""
+                raise ApiError("validation_error", f"проект с именем {project.name} уже есть{where}") from None
+            raise _not_stored("проект", e) from None
         return saved
 
     async def archive_project(self, project_id: int) -> None:
@@ -271,8 +293,8 @@ class Service:
         self._project(agent.project_id)
         try:
             return self.db.save_agent(self.redactor.known_model(agent))
-        except sqlite3.IntegrityError as e:
-            raise ApiError("validation_error", f"агент не сохранён: {e}") from None
+        except _NOT_STORED as e:
+            raise _not_stored("агент", e) from None
 
     async def list_tasks(self, project_id: int | None = None, state: TaskState | None = None) -> list[Task]:
         return self.db.list_tasks(project_id, state)

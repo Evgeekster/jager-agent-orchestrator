@@ -131,19 +131,29 @@ async def test_minor_findings_go_into_the_pr_and_become_reported(svc, git_remote
     assert [f.status for f in svc.db.list_findings(task.id)] == [FindingStatus.reported]
 
 
-async def test_publish_without_github_token_crashes_clearly(cfg, sandbox, git_remote, fake_claude_env, monkeypatch):
-    monkeypatch.delenv("AO_GITHUB_TOKEN", raising=False)
-    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none")
-    s = Service(cfg, sandbox=sandbox)
-    s.db.migrate()
-    try:
-        project = await setup_project(s, git_remote)
-        task = await step_until(s, (await add(s, project)).id, states=(TaskState.PUBLISH,))
-        await s.engine.run_one_step(task)
-        att = s.db.list_attempts(task.id)[-1]
-        assert att.step == Step.PUBLISH and att.outcome == Outcome.crash and "нет токена GitHub" in att.error
-    finally:
-        s.db.close()
+@pytest.mark.parametrize("step", [TaskState.DEV, TaskState.REVIEW, TaskState.SECURITY, TaskState.PUBLISH])
+async def test_a_missing_github_token_stops_the_task_before_anything_is_paid(svc, git_remote, fake_claude_env, githost, step):
+    state = fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none,findings_none")
+    project = await setup_project(svc, git_remote)
+    task = await step_until(svc, (await add(svc, project)).id, states=(step,))
+    asked, spent = len((state / "argv.jsonl").read_text().splitlines()) if step != TaskState.DEV else 0, task.cost_usd
+    svc._githost_factory = lambda: None
+    task = await svc.engine.run_one_step(task)
+    assert (task.state, task.blocked_step.value, task.crashes) == (TaskState.BLOCKED, step.value, 0)
+    assert "нет токена GitHub" in task.blocked_reason and str(svc.env_file) in task.blocked_reason
+    assert task.cost_usd == spent and (step == TaskState.DEV or len((state / "argv.jsonl").read_text().splitlines()) == asked)
+    svc._githost_factory = lambda: githost
+    await svc.retry_task(task.id)
+    assert (await step_until(svc, task.id)).state == TaskState.HUMAN
+
+
+async def test_an_ssh_remote_of_an_old_project_stops_the_task_with_the_hint(svc, git_remote, fake_claude_env):
+    fake_claude_env("sequence", FAKE_CLAUDE_SEQUENCE="edit,findings_none,findings_none")
+    project = await setup_project(svc, git_remote)
+    task = await step_until(svc, (await add(svc, project)).id, states=(TaskState.PUBLISH,))
+    svc.db.save_project(project.model_copy(update={"remote_url": "git@github.com:o/r.git"}))
+    task = await svc.engine.run_one_step(task)
+    assert task.state == TaskState.BLOCKED and "https://github.com/o/r.git" in task.blocked_reason and task.crashes == 0
 
 
 async def test_recovery_resets_the_clone_to_the_head_commit(svc, git_remote, fake_claude_env):

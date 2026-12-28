@@ -43,5 +43,5 @@ async def publish(
                 workspace.redactor.redact(build_body(task, minor_findings)),
             )
     except (GitError, GitHostError) as e:
-        return StepResult(outcome=Outcome.crash, error=str(e))
+        return StepResult(outcome=Outcome.crash, error=str(e), offline=e.offline)
     return StepResult(outcome=Outcome.ok, summary=f"PR: {pr.url}", head_commit=head, pr_url=pr.url)

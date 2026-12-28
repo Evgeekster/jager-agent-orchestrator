@@ -52,6 +52,10 @@ def render_tasks(tasks: list[dict]) -> str:
     )
 
 
+FAILURES_SHOWN = 5
+FAILURE_MAX = 600
+
+
 def render_task_detail(d: dict) -> str:
     t = d["task"]
     out = [
@@ -73,6 +77,14 @@ def render_task_detail(d: dict) -> str:
               a["status"], a["outcome"], (a["commit_sha"] or "")[:7] or None, f"${a['cost_usd']:.2f}"]
              for a in d["attempts"]],
         )]
+    failed = [a for a in d["attempts"] if a["outcome"] == "crash" and a.get("error")]
+    if failed:
+        out += ["", "Failures:"]
+        for a in failed[-FAILURES_SHOWN:]:
+            error = one_line(a["error"])
+            out.append(f"  {a['step']}#{a['number']}: {error[:FAILURE_MAX]}{'…' if len(error) > FAILURE_MAX else ''}")
+        if len(failed) > FAILURES_SHOWN:
+            out.append(f"  ... {len(failed) - FAILURES_SHOWN} earlier")
     if d["open_findings"] or d["open_findings_omitted"]:
         total = len(d["open_findings"]) + d["open_findings_omitted"]
         out += ["", f"Open findings: {total} (see `ao task errors {t['id']}`)"]

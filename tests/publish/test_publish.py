@@ -162,3 +162,14 @@ async def test_github_error_text_is_redacted_before_it_is_cut():
     with pytest.raises(GitHostError) as e:
         await host_with(lambda r: httpx.Response(500, text=body)).find_open_pr("o/r", "b")
     assert "ghp_" not in str(e.value)
+
+
+async def test_an_unreachable_github_is_told_from_a_refusal(workspace, project, task, ready):
+    def lost(request):
+        raise httpx.ConnectError("no route")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lost)) as client:
+        res = await publish(workspace, GitHubHost("t" * 20, client), project, task, [])
+    assert res.outcome is Outcome.crash and res.offline and "нет связи с GitHub" in res.error
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(403, json={}))) as client:
+        assert not (await publish(workspace, GitHubHost("t" * 20, client), project, task, [])).offline

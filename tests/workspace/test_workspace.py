@@ -499,3 +499,16 @@ async def test_long_guidance_is_cut_visibly(workspace, project, task, git_remote
     task.base_commit = (await workspace.prepare_clone(project, task)).base_commit
     _, text = await workspace.guidance(project, task)
     assert len(text.encode()) < 70_000 and "CLAUDE.md is longer" in text
+
+
+async def test_errors_name_the_command_that_failed(workspace, project, task, clone):
+    with pytest.raises(git.GitError, match="^git rev-parse --verify nonsense failed"):
+        await workspace._clone_git(clone.path, "rev-parse", "--verify", "nonsense")
+    with pytest.raises(git.GitError, match="^git rev-parse --verify nonsense failed"):
+        await workspace._service_git(workspace.mirror_path(project), "rev-parse", "--verify", "nonsense")
+
+
+async def test_a_task_of_an_old_ssh_project_is_never_pushed(workspace, project, task):
+    project.remote_url = "git@github.com:o/r.git"
+    with pytest.raises(git.GitError, match="https://github.com/o/r.git"):
+        await workspace.push_branch(project, task)

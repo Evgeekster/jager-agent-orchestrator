@@ -127,6 +127,33 @@ def test_doctor_with_a_broken_config(paths, capsys):
     assert run("doctor") == 1 and "nonsense" in capsys.readouterr().out
 
 
+def test_doctor_names_places_it_cannot_write_to(paths, claude, capsys, monkeypatch, tmp_path):
+    monkeypatch.setattr(service_cmds, "NETWORK_PROBE", "true")
+    closed = tmp_path / "closed"
+    closed.mkdir(mode=0o500)
+    with open(paths.config_file, "a") as f:
+        f.write(f'clone_root = "{closed}/clones"\ndb_path = "/proc/x/state.db"\nsocket_path = "/tmp/{"x" * 120}/api.sock"\n')
+    assert run("doctor") == 1
+    out = capsys.readouterr().out
+    assert f"{closed}/clones" in out and "/proc/x" in out and "слишком длинный" in out
+
+
+def test_doctor_explains_the_switch_of_the_kernel(paths, claude, capsys, monkeypatch, tmp_path):
+    from agent_orchestrator.sandbox import runner
+
+    switch = tmp_path / "switch"
+    switch.write_text("1\n")
+    monkeypatch.setattr(runner, "USERNS_SWITCH", switch)
+    monkeypatch.setattr(service_cmds, "NETWORK_PROBE", "true")
+    run("doctor")
+    assert "apparmor" not in capsys.readouterr().out  # it works all the same: nothing to explain
+    real = runner._which
+    monkeypatch.setattr(runner, "_which", lambda name: "/bin/false" if name == "unshare" else real(name))
+    assert run("doctor") == 1
+    out = capsys.readouterr().out
+    assert out.count("kernel.apparmor_restrict_unprivileged_userns=1") == 1 and "администратор" in out
+
+
 # ---- autostart ----
 
 @pytest.fixture
