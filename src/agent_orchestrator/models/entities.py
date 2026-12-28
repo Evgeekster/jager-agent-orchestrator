@@ -234,29 +234,29 @@ class Attribution(BaseModel):
     _cut_snippet = field_validator("snippet")(_truncate(SNIPPET_MAX))
 
 
-class FindingIn(BaseModel):
+class FindingBase(BaseModel):
+    """Agent-facing finding shape; unknown keys (e.g. a forged `attribution`) are ignored."""
+
     severity: Severity
     file: str | None = None
     line: int | None = None
     scenario: str  # what goes wrong
     title: str
     detail: str | None = None  # raw error text, truncated to DETAIL_MAX
-    attribution: Attribution | None = None  # filled by the executor
 
     _cut_detail = field_validator("detail")(_truncate(DETAIL_MAX))
 
 
-class Finding(FindingIn):
+class FindingIn(FindingBase):
+    attribution: Attribution | None = None  # filled by the executor
+
+
+class Finding(FindingBase):
     id: int | None = None
     task_id: int
     attempt_id: int
     status: FindingStatus = FindingStatus.open
-    introduced_commit: str | None = None
-    introduced_attempt_id: int | None = None
-    attribution: AttributionKind = AttributionKind.unknown  # type: ignore[assignment]
-    snippet: str | None = None  # the offending line at the reviewed commit
-
-    _cut_snippet = field_validator("snippet")(_truncate(SNIPPET_MAX))
+    attribution: Attribution = Field(default_factory=lambda: Attribution(kind=AttributionKind.unknown))
 
 
 class ErrorReport(BaseModel):

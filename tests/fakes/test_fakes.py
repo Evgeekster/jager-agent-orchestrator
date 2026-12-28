@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from agent_orchestrator.models import Config, FindingIn
+from agent_orchestrator.models import Config, FindingBase
 from agent_orchestrator.runner.base import AgentRunner, RunRequest, RunResult  # noqa: F401
 from agent_orchestrator.workspace.githost import PullRequest
 from tests.fakes.githost import FakeGitHost
@@ -19,7 +19,7 @@ SCHEMA_SAMPLE = Path(__file__).parent / "samples" / "stream_schema.jsonl"
 
 
 class Findings(BaseModel):
-    findings: list[FindingIn]
+    findings: list[FindingBase]
 
 
 def run_fake(cwd, env_extra=None, args=("-p", "do it", "--output-format", "stream-json")):

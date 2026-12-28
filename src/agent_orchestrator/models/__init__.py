@@ -9,6 +9,7 @@ from .entities import (
     Check,
     ErrorReport,
     Finding,
+    FindingBase,
     FindingIn,
     FindingStatus,
     LogLine,

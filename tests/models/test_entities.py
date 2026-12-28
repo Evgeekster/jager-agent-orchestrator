@@ -107,28 +107,44 @@ def test_attribution_model_and_findingin_roundtrip():
 
 
 def test_detail_and_snippet_truncated():
-    from agent_orchestrator.models import Attribution, AttributionKind, Finding, FindingIn, Severity
+    from agent_orchestrator.models import Attribution, AttributionKind, FindingIn, Severity
 
     f = FindingIn(severity=Severity.low, scenario="s", title="t", detail="d" * 5000)
     assert len(f.detail) == 4000
     ok = FindingIn(severity=Severity.low, scenario="s", title="t", detail="d" * 4000)
     assert ok.detail == "d" * 4000
-    fi = Finding(severity=Severity.low, scenario="s", title="t", task_id=1, attempt_id=1, snippet="s" * 900)
-    assert len(fi.snippet) == 500
     assert len(Attribution(kind=AttributionKind.blame, snippet="s" * 900).snippet) == 500
 
 
-def test_finding_attribution_defaults_and_roundtrip():
-    from agent_orchestrator.models import AttributionKind, Finding, Severity
+def test_finding_defaults_and_roundtrip():
+    from agent_orchestrator.models import Attribution, AttributionKind, Finding, Severity
 
     f = Finding(severity=Severity.high, scenario="s", title="t", task_id=1, attempt_id=2)
-    assert f.attribution is AttributionKind.unknown
-    assert f.introduced_commit is None and f.introduced_attempt_id is None and f.snippet is None
+    assert f.attribution == Attribution(kind=AttributionKind.unknown)
     g = Finding(
         severity=Severity.high, scenario="s", title="t", task_id=1, attempt_id=2,
-        introduced_commit="a" * 40, introduced_attempt_id=1, attribution=AttributionKind.blame, snippet="x",
+        attribution=Attribution(kind=AttributionKind.blame, commit="a" * 40, attempt_id=1, snippet="x"),
     )
     assert Finding.model_validate_json(g.model_dump_json()) == g
+
+
+def test_finding_from_findingin_dump_keeps_attribution():
+    from agent_orchestrator.models import Attribution, AttributionKind, Finding, FindingIn, Severity
+
+    at = Attribution(kind=AttributionKind.blame, commit="c" * 40, commit_subject="dev: x", attempt_id=7, snippet="x")
+    fin = FindingIn(severity=Severity.high, scenario="s", title="t", detail="d", attribution=at)
+    f = Finding(**fin.model_dump(), task_id=1, attempt_id=2)
+    assert f.attribution == at and f.detail == "d"
+
+
+def test_findingbase_ignores_forged_attribution():
+    from agent_orchestrator.models import FindingBase
+
+    fb = FindingBase.model_validate(
+        {"severity": "high", "scenario": "s", "title": "t", "attribution": {"kind": "blame", "commit": "x"}}
+    )
+    assert not hasattr(fb, "attribution") and "attribution" not in fb.model_dump()
+    assert FindingBase.model_validate_json(fb.model_dump_json()) == fb
 
 
 def test_error_report_roundtrip():
