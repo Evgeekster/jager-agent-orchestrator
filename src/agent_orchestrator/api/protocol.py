@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictInt, ValidationError
 
 from agent_orchestrator.models import (
     Agent,
@@ -73,7 +73,7 @@ class ApiError(Exception):
 
 
 class Request(BaseModel):
-    id: int
+    id: StrictInt
     method: str
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -84,7 +84,7 @@ class ErrorBody(BaseModel):
 
 
 class Response(BaseModel):
-    id: int
+    id: StrictInt | None  # null when the request line itself could not be parsed
     result: Any = None
     error: ErrorBody | None = None
 

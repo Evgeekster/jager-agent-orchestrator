@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from agent_orchestrator.models import Config, FindingIn
 from agent_orchestrator.runner.base import AgentRunner, RunRequest, RunResult  # noqa: F401
@@ -14,6 +15,11 @@ from tests.fakes.notifier import FakeNotifier
 
 FAKE = Path(__file__).parent / "fake_claude.py"
 SAMPLE = Path(__file__).parent / "samples" / "stream_ok.jsonl"
+SCHEMA_SAMPLE = Path(__file__).parent / "samples" / "stream_schema.jsonl"
+
+
+class Findings(BaseModel):
+    findings: list[FindingIn]
 
 
 def run_fake(cwd, env_extra=None, args=("-p", "do it", "--output-format", "stream-json")):
@@ -40,8 +46,33 @@ def test_fake_claude_is_executable():
 
 def test_sample_has_result_with_cost():
     lines = parse(SAMPLE.read_text())
-    assert lines[0]["type"] == "system" and lines[0]["subtype"] == "init"
+    assert any(x["type"] == "system" and x["subtype"] == "init" for x in lines)
     assert result_line(lines)["total_cost_usd"] > 0
+
+
+def test_schema_sample_carries_structured_output():
+    res = result_line(parse(SCHEMA_SAMPLE.read_text()))
+    assert res["structured_output"] == {"findings": []}
+
+
+def shapes(lines):
+    out = {}
+    for x in lines:
+        out.setdefault((x["type"], x.get("subtype")), set()).update(x)
+    return out
+
+
+@pytest.mark.parametrize(
+    "scenario,sample", [("ok", SAMPLE), ("findings_none", SCHEMA_SAMPLE)]
+)
+def test_fake_emits_same_line_types_and_keys_as_real_capture(tmp_path, scenario, sample):
+    real = shapes(parse(sample.read_text()))
+    fake = shapes(parse(run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": scenario}).stdout))
+    for kind in [("system", "hook_started"), ("system", "hook_response"), ("system", "init"),
+                 ("assistant", None), ("rate_limit_event", None), ("result", "success")]:
+        assert kind in fake
+        assert fake[kind] >= real[kind] - {"thinking_duration_ms", "thinking_display"}, kind
+    assert ("user", None) in fake or scenario == "ok"
 
 
 def test_ok_scenario(tmp_path):
@@ -72,14 +103,14 @@ def test_edit_scenario_changes_file(tmp_path):
 def test_findings_scenarios(tmp_path, scenario, severities):
     res = result_line(parse(run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": scenario}).stdout))
     findings = res["structured_output"]["findings"]
-    parsed = [FindingIn(**f) for f in findings]
+    parsed = Findings.model_validate({"findings": findings}).findings
     assert {f.severity.value for f in parsed} == severities
 
 
 def test_bad_json_scenario(tmp_path):
     res = result_line(parse(run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": "bad_json"}).stdout))
-    with pytest.raises(Exception):
-        [FindingIn(**f) for f in res["structured_output"]["findings"]]
+    with pytest.raises(ValidationError):
+        Findings.model_validate(res["structured_output"])
 
 
 def test_crash_scenario(tmp_path):

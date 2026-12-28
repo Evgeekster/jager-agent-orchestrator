@@ -62,3 +62,18 @@ def test_constants():
     assert set(p.ERROR_CODES) == {
         "bad_request", "unknown_method", "not_found", "invalid_state", "validation_error", "internal",
     }
+
+
+def test_error_response_with_null_id_roundtrip():
+    resp = p.Response(id=None, error=p.ErrorBody(code=p.BAD_REQUEST, message="bad line"))
+    raw = p.encode(resp)
+    assert b'"id":null' in raw
+    out = p.decode(raw)
+    assert isinstance(out, p.Response) and out.id is None and out.error.code == "bad_request"
+
+
+@pytest.mark.parametrize("raw", [b'{"id": "1", "method": "a"}\n', b'{"id": true, "method": "a"}\n',
+                                 b'{"id": 1.5, "method": "a"}\n', b'{"id": "1", "result": 1}\n'])
+def test_ids_are_strict_ints(raw):
+    with pytest.raises(p.ProtocolError):
+        p.decode(raw)

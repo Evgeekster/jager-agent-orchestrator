@@ -3,12 +3,14 @@
 
 Scenario from FAKE_CLAUDE_SCENARIO (default "ok"); FAKE_CLAUDE_STATE_DIR enables argv
 recording (argv.jsonl) and the invocation counter used by the "sequence" scenario.
-Output is stream-json shaped like samples/stream_ok.jsonl.
+Output replays the line shapes of the real captures samples/stream_ok.jsonl and samples/stream_schema.jsonl.
 """
+import copy
 import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 SESSION = "fake-session-0000"
@@ -35,86 +37,115 @@ def emit(obj):
     sys.stdout.flush()
 
 
-def init_line():
-    return {
-        "type": "system", "subtype": "init", "cwd": os.getcwd(), "session_id": SESSION,
-        "tools": ["Bash", "Edit", "Read", "Write"], "mcp_servers": [], "model": "fake",
-        "permissionMode": "default", "claude_code_version": "0.0.0-fake",
-        "uuid": "00000000-0000-4000-8000-000000000000",
-    }
+SAMPLES = Path(__file__).resolve().parent / "samples"
 
 
-def assistant(content):
-    return {
-        "type": "assistant",
-        "message": {
-            "model": "fake", "id": "msg_fake", "type": "message", "role": "assistant",
-            "content": content, "stop_reason": None, "usage": {"input_tokens": 1, "output_tokens": 1},
-        },
-        "parent_tool_use_id": None, "session_id": SESSION,
-        "uuid": "00000000-0000-4000-8000-000000000001",
-    }
+def _load(name):
+    with open(SAMPLES / name) as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 
-def text(s):
-    return assistant([{"type": "text", "text": s}])
+def _find(lines, type_, subtype=None, nth=0):
+    found = [x for x in lines if x["type"] == type_ and x.get("subtype") == subtype]
+    return found[nth]
 
 
-def tool_use(name, inp):
-    return assistant([{"type": "tool_use", "id": "toolu_fake", "name": name, "input": inp}])
-
-
-def tool_result(s):
-    return {
-        "type": "user",
-        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_fake", "content": s}]},
-        "parent_tool_use_id": None, "session_id": SESSION,
-        "uuid": "00000000-0000-4000-8000-000000000002",
-    }
-
-
-def result(result_text="ok", structured=None, is_error=False):
-    out = {
-        "type": "result", "subtype": "success" if not is_error else "error_during_execution",
-        "is_error": is_error, "duration_ms": 10, "duration_api_ms": 5, "num_turns": 1,
-        "result": result_text, "stop_reason": "end_turn", "session_id": SESSION,
-        "total_cost_usd": COST, "usage": {"input_tokens": 1, "output_tokens": 1},
-        "permission_denials": [], "terminal_reason": "completed",
-        "uuid": "00000000-0000-4000-8000-000000000003",
-    }
-    if structured is not None:
-        out["structured_output"] = structured
+def _line(template, **overrides):
+    """Copy a captured line (keeping every key), refreshing uuid/session and applying overrides."""
+    out = copy.deepcopy(template)
+    if "uuid" in out:
+        out["uuid"] = str(uuid.uuid4())
+    if "session_id" in out:
+        out["session_id"] = SESSION
+    out.update(overrides)
     return out
 
 
+class Templates:
+    """Line shapes taken from real captures: samples/stream_ok.jsonl, samples/stream_schema.jsonl."""
+
+    def __init__(self):
+        ok, schema = _load("stream_ok.jsonl"), _load("stream_schema.jsonl")
+        self.hook_started = _find(schema, "system", "hook_started")
+        self.hook_response = _find(schema, "system", "hook_response")
+        self.init = _find(schema, "system", "init")
+        self.thinking_tokens = _find(schema, "system", "thinking_tokens")
+        self.assistant_text = _find(ok, "assistant")
+        self.assistant_tool = _find(schema, "assistant", nth=1)
+        self.user_tool_result = _find(schema, "user")
+        self.rate_limit = _find(schema, "rate_limit_event")
+        self.result = _find(ok, "result", "success")
+        self.result_structured = _find(schema, "result", "success")
+
+
+def emit_preamble(t):
+    emit(_line(t.hook_started))
+    emit(_line(t.hook_started))
+    emit(_line(t.hook_response))
+    emit(_line(t.hook_response))
+    emit(_line(t.init, cwd=os.getcwd(), original_cwd=os.getcwd(), model="fake"))
+
+
+def assistant_text(t, s):
+    msg = copy.deepcopy(t.assistant_text["message"])
+    msg["content"] = [{"type": "text", "text": s}]
+    return _line(t.assistant_text, message=msg)
+
+
+def tool_call(t, name, inp):
+    tool_id = "toolu_" + uuid.uuid4().hex[:24]
+    msg = copy.deepcopy(t.assistant_tool["message"])
+    msg["content"] = [{"type": "tool_use", "id": tool_id, "name": name, "input": inp, "caller": {"type": "direct"}}]
+    emit(_line(t.assistant_tool, message=msg, wire_tool_inputs={tool_id: inp}))
+    umsg = copy.deepcopy(t.user_tool_result["message"])
+    umsg["content"] = [{"tool_use_id": tool_id, "type": "tool_result", "content": "ok"}]
+    meta = [dict(m, id=tool_id) for m in t.user_tool_result["tool_result_meta"]]
+    emit(_line(t.user_tool_result, message=umsg, tool_use_result="ok", tool_result_meta=meta))
+
+
+def emit_result(t, text, structured=None, is_error=False):
+    base = t.result_structured if structured is not None else t.result
+    over = {"total_cost_usd": COST, "result": text, "is_error": is_error}
+    if structured is not None:
+        over["structured_output"] = structured
+    emit(_line(base, **over))
+
+
 def run_ok(edit=False, structured=None):
-    emit(init_line())
-    emit(text("Looking at the repository."))
-    emit(tool_use("Read", {"file_path": "README.md"}))
-    emit(tool_result("# readme"))
+    t = Templates()
+    emit_preamble(t)
+    if structured is not None:
+        emit(_line(t.thinking_tokens))
+        tool_call(t, "StructuredOutput", structured)
+        emit(_line(t.rate_limit))
+        emit_result(t, json.dumps(structured, separators=(",", ":")), structured)
+        return 0
+    emit(assistant_text(t, "Looking at the repository."))
+    tool_call(t, "Read", {"file_path": "README.md"})
     if edit:
         path = Path("fake_change.txt")
         previous = path.read_text() if path.exists() else ""
         path.write_text(previous + "change\n")
-        emit(tool_use("Write", {"file_path": "fake_change.txt"}))
-        emit(tool_result("written"))
-    emit(text("Done."))
-    emit(result("Done.", structured))
+        tool_call(t, "Write", {"file_path": "fake_change.txt"})
+    emit(assistant_text(t, "Done."))
+    emit(_line(t.rate_limit))
+    emit_result(t, "Done.")
     return 0
 
 
 def run_slow():
-    emit(init_line())
+    t = Templates()
+    emit_preamble(t)
     seconds = int(float(os.environ.get("FAKE_CLAUDE_SLEEP", "30")))
     for i in range(seconds):
-        emit(text(f"working {i}"))
+        emit(assistant_text(t, f"working {i}"))
         time.sleep(1)
-    emit(result("slow done"))
+    emit_result(t, "slow done")
     return 0
 
 
 def run_crash():
-    emit(init_line())
+    emit_preamble(Templates())
     sys.stderr.write("fake claude crashed: simulated failure\n")
     sys.stderr.flush()
     return 1
