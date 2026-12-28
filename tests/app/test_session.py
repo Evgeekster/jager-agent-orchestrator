@@ -84,7 +84,7 @@ async def test_old_restarts_leave_the_budget(paths, host):
 
 @pytest.mark.parametrize("error,text,tail", [
     (LaunchError("нет конфига", log_tail="строка журнала"), "нет конфига", "строка журнала"),
-    (NotImplementedError("x"), "вручную", ""), (ValueError("странно"), "странно", ""),
+    (ValueError("странно"), "странно", ""),
 ])
 async def test_launch_failure_is_shown_and_a_service_started_elsewhere_is_noticed(paths, host, error, text, tail):
     calls = []
@@ -203,30 +203,15 @@ async def test_a_stop_that_times_out_is_reported_and_leaves_restarting_on(paths,
 
 # ---- a stop announced by the service, a stop that is refused late ----
 
-@pytest.fixture
-def announcing(monkeypatch):
-    """A server that knows the event, whether or not this checkout's does."""
-    from typing import Literal
-
-    from pydantic import BaseModel
-
-    from agent_orchestrator.api import server
-
-    class Subscribe(BaseModel):
-        events: list[Literal["task_changed", "attempt_changed", "log", "service_stopping"]] | None = None
-
-    monkeypatch.setattr(server, "_Subscribe", Subscribe)
-
-
-async def test_an_announced_stop_is_not_undone_but_a_new_service_is_noticed(paths, host, announcing):
+async def test_an_announced_stop_is_not_undone_but_a_new_service_is_noticed(paths, host):
     async with running(paths, launch=host.launch) as s:
         await until(lambda: s.state.link == Link.online)
-        host.do(host.fake.bus.publish, "service_stopping", {})
+        host.do(host.fake.bus.publish, p.SERVICE_STOPPING, {})
         await asyncio.sleep(0.1)
         await asyncio.to_thread(host.down)
         await until(lambda: s.state.link == Link.stopped)
         await asyncio.sleep(0.2)
-        assert host.starts == 1 and not any(e.event == "service_stopping" for e in s.seen)
+        assert host.starts == 1 and not any(e.event == p.SERVICE_STOPPING for e in s.seen)
         await asyncio.to_thread(host.up)
         await until(lambda: s.state.link == Link.online)
         await asyncio.to_thread(host.down)  # this one crashed: it is started again

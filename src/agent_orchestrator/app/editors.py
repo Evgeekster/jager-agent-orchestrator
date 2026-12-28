@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import MANDATORY_STEPS, STAGE1_STEPS, STEP_ORDER, Agent, Check, Project, Role, Step, Task
+from agent_orchestrator.security.prompt import SECURITY_AGENT_PROMPT
 from agent_orchestrator.textsafe import hidden_part
 
 from . import text as t
@@ -27,13 +28,6 @@ WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")  # the serv
 MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2")  # the first is the default
 BLANK = " \t"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
-
-SECURITY_AGENT_PROMPT = """\
-Ты проверяешь безопасность изменений этого проекта.
-Для каждого замечания укажи файл и строку, что именно может сделать атакующий и к чему он получит доступ.
-Сообщай только о том, что можно показать на этом коде; предположения без сценария атаки не нужны.
-Проверь в первую очередь, кто может выполнить действие, чьи данные он при этом видит и откуда приходят входные данные.
-"""  # the scope of the check itself is fixed in the service; this text only adds to it
 
 
 def lines_of(edit: QPlainTextEdit) -> list[str]:

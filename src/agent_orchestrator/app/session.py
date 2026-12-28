@@ -29,7 +29,6 @@ GONE_TIMEOUT_S = 40.0  # a stopping service may first wait for its running step
 LOG_BATCH = 500
 LOG_FLUSH_S = 0.06
 LOG_TAIL_BYTES = 8000
-SERVICE_STOPPING = "service_stopping"  # the service goes down on purpose; a service that lacks it says nothing
 
 
 class Link(StrEnum):
@@ -139,7 +138,7 @@ class Session:
                 self._client = client
                 self._set(LinkState(Link.online, service_version=client.service_version))
                 async for event in client.events():
-                    if event.event == SERVICE_STOPPING:
+                    if event.event == p.SERVICE_STOPPING:
                         self._expect_stop()
                     else:
                         self._on_event(event)
@@ -169,7 +168,7 @@ class Session:
             try:
                 events = [p.TASK_CHANGED, p.ATTEMPT_CHANGED]
                 try:
-                    await client.call(p.SUBSCRIBE, events=[*events, SERVICE_STOPPING])
+                    await client.call(p.SUBSCRIBE, events=[*events, p.SERVICE_STOPPING])
                 except p.ApiError as exc:
                     if exc.code != p.VALIDATION_ERROR:
                         raise
@@ -292,8 +291,6 @@ class Session:
         except LaunchError as exc:
             state = LinkState(Link.failed, f"Служба не запустилась: {exc}",
                               log_tail=exc.log_tail or await asyncio.to_thread(self._log_tail))
-        except NotImplementedError:
-            state = LinkState(Link.failed, "Эта сборка ещё не умеет запускать службу сама. Запустите её вручную.")
         except Exception as exc:  # a launcher bug must not kill the connection loop
             state = LinkState(Link.failed, f"Служба не запустилась: {str(exc) or type(exc).__name__}",
                               log_tail=await asyncio.to_thread(self._log_tail))
