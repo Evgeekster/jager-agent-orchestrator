@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -38,7 +40,7 @@ from ..models import (
     utcnow,
 )
 
-from .history import EVENT_CAP_BYTES, TEXT_MAX_BYTES, TITLE_MAX_BYTES, HistoryStore, cut_marked
+from .history import EVENT_CAP_BYTES, TEXT_MAX_BYTES, HistoryStore, bounded_finding, cut_marked, sane_cost
 from .migrations import migrate
 
 LOG_CAP_BYTES = 5 * 1024 * 1024
@@ -105,6 +107,7 @@ class Database(HistoryStore):
         self._event_cap_bytes = event_cap_bytes
         self._redact = redact
         self._lock = threading.RLock()
+        self._make_private()
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -112,6 +115,14 @@ class Database(HistoryStore):
         # attempt_id -> [bytes written, truncated]
         self._log_state: dict[int, list[Any]] = {}
         self._event_state = {}
+
+    def _make_private(self) -> None:
+        """Prompts, code and agents' output are the owner's only. SQLite gives -wal and -shm the mode of the file."""
+        with contextlib.suppress(OSError):  # whatever is wrong with the path, sqlite reports it better
+            # An existing file is not opened: closing it would drop the locks of another connection in this process.
+            with contextlib.suppress(FileExistsError):
+                os.close(os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.chmod(self._path, 0o600)
 
     def close(self) -> None:
         with self._lock:
@@ -370,6 +381,7 @@ class Database(HistoryStore):
     ) -> Task:
         """Finish an attempt, store its findings and commit, move the task and enqueue notifications atomically."""
         result, transition = self._scrub_model(result), self._scrub_model(transition)
+        findings, cost = [bounded_finding(f) for f in result.findings], sane_cost(result.cost_usd)
         summary = cut_marked(result.summary, TEXT_MAX_BYTES)
         error = cut_marked(result.error, TEXT_MAX_BYTES) if result.error is not None else None
         with self._tx() as c:
@@ -382,12 +394,12 @@ class Database(HistoryStore):
             c.execute(
                 "UPDATE attempts SET status=?, outcome=?, summary=?, error=?, cost_usd=?, finished_at=? WHERE id=?",
                 (AttemptStatus.finished.value, result.outcome.value, summary, error,
-                 result.cost_usd, _now(), attempt_id),
+                 cost, _now(), attempt_id),
             )
-            for f in result.findings:
+            for f in findings:
                 self._insert_finding(c, task_id, attempt_id, f)
             if result.commit is not None:
-                self._insert_commit(c, task_id, attempt_id, result.commit)
+                self._insert_commit(c, attempt_id, result.commit)
             row = c.execute("SELECT title, cost_usd, pr_url FROM tasks WHERE id=?", (task_id,)).fetchone()
             fields: dict[str, Any] = {
                 "state": transition.new_state,
@@ -395,14 +407,14 @@ class Database(HistoryStore):
                 "crashes": transition.crashes,
                 "blocked_reason": transition.blocked_reason,
                 "blocked_step": transition.blocked_step,
-                "cost_usd": row["cost_usd"] + result.cost_usd,
+                "cost_usd": row["cost_usd"] + cost,
             }
             fields.update(task_updates)
             self._apply_task_fields(c, task_id, fields)
             pr_url = fields.get("pr_url") or result.pr_url or row["pr_url"]
             for event in transition.events:
                 if event == "critical_finding":
-                    for f in result.findings:
+                    for f in findings:
                         if f.severity == Severity.critical:
                             self._insert_outbox(c, task_id, event, self._critical_text(c, task_id, f))
                 elif event == "pr_ready":
@@ -422,8 +434,7 @@ class Database(HistoryStore):
             "INSERT INTO findings(task_id, attempt_id, severity, file, line, scenario, title, status, detail,"
             " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject, category)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, attempt_id, f.severity.value, f.file, f.line, cut_marked(f.scenario, TEXT_MAX_BYTES),
-             cut_marked(f.title, TITLE_MAX_BYTES),
+            (task_id, attempt_id, f.severity.value, f.file, f.line, f.scenario, f.title,
              FindingStatus.open.value, f.detail, a.commit, a.attempt_id, a.kind.value, a.snippet, a.commit_subject,
              f.category),
         )

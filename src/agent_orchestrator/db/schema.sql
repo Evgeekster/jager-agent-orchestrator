@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS commits (
     subject TEXT NOT NULL,
     agent_name TEXT NOT NULL,
     files TEXT NOT NULL,                   -- JSON list of CommitFile
+    files_omitted INTEGER NOT NULL DEFAULT 0,
     diff TEXT NOT NULL,
     diff_truncated INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL

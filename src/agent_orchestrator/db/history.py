@@ -16,7 +16,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from ..history.events import repo_path
+from ..history.events import NAME_MAX, SERVICE, resolve_file
 from ..models import (
     AttemptDetail,
     AttemptEvent,
@@ -28,6 +28,7 @@ from ..models import (
     ErrorContext,
     ErrorReport,
     EventKind,
+    FindingIn,
     HistoryItem,
     HistoryKind,
 )
@@ -35,22 +36,30 @@ from ..models import (
 DIFF_MAX_BYTES = 2 * 1024 * 1024
 EVENT_MAX_BYTES = 256 * 1024
 EVENT_CAP_BYTES = 20 * 1024 * 1024  # per attempt
-EVENTS_TRUNCATED_TEXT = "запись действий остановлена: превышен лимит 20 МБ на попытку"
+EVENTS_MAX = 20_000  # per attempt
+EVENTS_TRUNCATED_TEXT = "запись действий остановлена: превышен лимит попытки (20 МБ или 20 000 действий)"
 EVENT_OVERHEAD = 100  # what a row costs besides its texts: a flood of empty events must hit the cap too
-EVENT_NAME_MAX = 200
 # No model reads more than this; without a limit one prompt could make every reply that carries it too large.
 PROMPT_MAX_BYTES = 4 * 1024 * 1024
+PROMPT_MAX_WIRE_BYTES = 16 * 1024 * 1024  # as JSON; only a prompt full of control characters gets there
+INPUT_FINDINGS_MAX = 200
+INPUT_FINDINGS_MAX_BYTES = 4 * 1024 * 1024  # as JSON
 FILES_MAX_BYTES = 1024 * 1024  # JSON of one commit's file list
 TEXT_MAX_BYTES = 64 * 1024  # summary, error, scenario
 TITLE_MAX_BYTES = 2000
+PATH_MAX_BYTES = 4096
+CATEGORY_MAX_BYTES = 200
+LINE_MAX = 2**31 - 1
+COST_MAX = 1e6
 CUT_MARK = "… [обрезано]"
 EVENT_PAGE_MAX_BYTES = 8 * 1024 * 1024  # of JSON on the wire
 CONTEXT_MAX_BYTES = 60 * 1024 * 1024  # the same, for a whole ErrorContext
 CONTEXT_MAX_EVENTS = 100
 HISTORY_TITLE_MAX = 500  # characters
 
-_COMMIT_COLUMNS = "sha, parent, task_id, attempt_id, subject, agent_name, files, created_at"
-_EVENT_SIZE = "LENGTH(CAST(payload AS BLOB)) + LENGTH(CAST(COALESCE(file, '') AS BLOB)) + ?"
+_COMMIT_COLUMNS = ", ".join(CommitRecord.model_fields)
+_EVENT_TEXTS = ("payload", "file", "tool", "tool_use_id")  # every column whose size the agent controls
+_EVENT_SIZE = " + ".join(f"LENGTH(CAST(COALESCE({c}, '') AS BLOB))" for c in _EVENT_TEXTS) + " + ?"
 
 # Sort keys only, so a page never reads diffs and prompts of the rows it skips. All three kinds are dated by the end
 # of their attempt: new rows always sort above the ones already shown.
@@ -101,6 +110,30 @@ def wire_size(model: BaseModel) -> int:
     return len(model.model_dump_json().encode("utf-8"))
 
 
+def _event_size(event: AttemptEvent) -> int:
+    """The same number as `_EVENT_SIZE`."""
+    return sum(len((getattr(event, c) or "").encode("utf-8")) for c in _EVENT_TEXTS) + EVENT_OVERHEAD
+
+
+def bounded_finding(f: FindingIn) -> FindingIn:
+    """Texts cut to size, and no line that a database or an app would refuse: the finding matters more."""
+    def cut(text: str | None, limit: int) -> str | None:
+        return text and cut_marked(text, limit)
+
+    a = f.attribution
+    return f.model_copy(update={
+        "title": cut(f.title, TITLE_MAX_BYTES), "scenario": cut(f.scenario, TEXT_MAX_BYTES),
+        "file": cut(f.file, PATH_MAX_BYTES), "category": cut(f.category, CATEGORY_MAX_BYTES),
+        "line": f.line if f.line is not None and 1 <= f.line <= LINE_MAX else None,
+        "attribution": a and a.model_copy(update={"commit_subject": cut(a.commit_subject, TITLE_MAX_BYTES)}),
+    })
+
+
+def sane_cost(cost: float) -> float:
+    """The amount comes from the agent's output: NaN, infinity or nonsense must not break the total."""
+    return cost if 0 <= cost <= COST_MAX else 0.0
+
+
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
@@ -120,17 +153,17 @@ def _decode_cursor(cursor: str) -> tuple[str, str, int]:
         raise ValueError("неверный cursor") from None
 
 
-def _files_json(files: list[CommitFile]) -> str:
+def _files_json(files: list[CommitFile]) -> tuple[str, int]:
+    """The list as JSON, and how many files at its end did not fit."""
     rows: list[dict[str, Any]] = []
     size = 0
-    for i, f in enumerate(files):
+    for f in files:
         row = f.model_dump()
         size += len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
         if size > FILES_MAX_BYTES:
-            rows.append({"path": f"… ещё файлов: {len(files) - i}", "added": None, "deleted": None})
             break
         rows.append(row)
-    return json.dumps(rows, ensure_ascii=False)
+    return json.dumps(rows, ensure_ascii=False), len(files) - len(rows)
 
 
 class HistoryStore:
@@ -138,7 +171,7 @@ class HistoryStore:
 
     _redact: Callable[[str], str]
     _event_cap_bytes: int
-    _event_state: dict[int, list[Any]]  # attempt_id -> [bytes written, recording stopped]
+    _event_state: dict[int, list[Any]]  # attempt_id -> [bytes written, events, recording stopped]
 
     # ---- text hygiene ----
 
@@ -161,6 +194,8 @@ class HistoryStore:
     def record_prompt(self, attempt_id: int, prompt: str, input_finding_ids: Sequence[int]) -> None:
         prompt = self._scrub(prompt)
         kept, cut = cut_utf8(prompt, PROMPT_MAX_BYTES)
+        while len(json.dumps(kept, ensure_ascii=False).encode("utf-8")) > PROMPT_MAX_WIRE_BYTES:
+            kept, cut = kept[:len(kept) // 2], True
         if cut:
             total = len(prompt.encode("utf-8"))
             kept += f"\n\n[промпт обрезан: записано {len(kept.encode('utf-8'))} из {total} байт]"
@@ -172,66 +207,103 @@ class HistoryStore:
         if attempt is None:
             return None
         r = self._one("SELECT prompt, input_finding_ids FROM attempts WHERE id=?", (attempt_id,))
-        ids = json.loads(r["input_finding_ids"] or "[]")
+        recorded = json.loads(r["input_finding_ids"] or "[]")
+        ids = recorded[:INPUT_FINDINGS_MAX]
         found: dict[int, ErrorReport] = {
             e.finding_id: e
             for e in self._errors("f.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
         }
-        return AttemptDetail(**dict(attempt), prompt=r["prompt"], input_findings=[found[i] for i in ids if i in found])
+        inputs: list[ErrorReport] = []
+        size = 0
+        for i in ids:
+            size += wire_size(found[i]) if i in found else 0
+            if size > INPUT_FINDINGS_MAX_BYTES:
+                break
+            inputs += [found[i]] if i in found else []
+        return AttemptDetail(**dict(attempt), prompt=r["prompt"], input_findings=inputs,
+                             input_findings_omitted=len(recorded) - len(inputs))
 
     # ---- events ----
 
-    def _event_bytes(self, c: sqlite3.Connection, attempt_id: int) -> list[Any]:
+    def _event_usage(self, c: sqlite3.Connection, attempt_id: int) -> list[Any]:
         state = self._event_state.get(attempt_id)
         if state is None:
-            size, stopped = c.execute(
-                f"SELECT COALESCE(SUM({_EVENT_SIZE}), 0), COALESCE(MAX(truncated=1 AND payload=?), 0)"
+            size, count, stopped = c.execute(
+                f"SELECT COALESCE(SUM({_EVENT_SIZE}), 0), COUNT(*), COALESCE(MAX(truncated=1 AND tool=?), 0)"
                 " FROM attempt_events WHERE attempt_id=?",
-                (EVENT_OVERHEAD, EVENTS_TRUNCATED_TEXT, attempt_id),
+                (EVENT_OVERHEAD, SERVICE, attempt_id),
             ).fetchone()
-            state = self._event_state[attempt_id] = [size, bool(stopped)]
+            state = self._event_state[attempt_id] = [size, count, bool(stopped)]
         return state
 
     def append_event(self, attempt_id: int, event: AttemptEventIn) -> AttemptEvent | None:
         """None: the attempt has used up its space; the last stored event says so."""
+        stored = self.append_events(attempt_id, [event])
+        return stored[0] if stored else None
+
+    def append_events(self, attempt_id: int, events: Sequence[AttemptEventIn]) -> list[AttemptEvent]:
+        """Store a batch in one transaction; returns what was stored, which is less once the space is used up."""
+        with self._lock:
+            if not events or self._event_usage(self._conn, attempt_id)[2]:
+                return []  # before any work on the texts: a stopped attempt may still produce a lot of them
+        rows = [self._stored_event(attempt_id, e) for e in events]
+        stored: list[AttemptEvent] = []
+        with self._tx() as c:
+            size, count, stopped = self._event_usage(c, attempt_id)
+            if stopped:
+                return []
+            seq = c.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM attempt_events WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()[0]
+            for e in rows:
+                size += _event_size(e)
+                if stopped := size > self._event_cap_bytes or count >= EVENTS_MAX:
+                    e = AttemptEvent(attempt_id=attempt_id, seq=0, kind=EventKind.text, tool=SERVICE,
+                                     payload=EVENTS_TRUNCATED_TEXT, truncated=True)
+                count += 1
+                e.seq = seq = seq + 1
+                c.execute(
+                    "INSERT INTO attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (attempt_id, e.seq, e.ts.isoformat(), e.kind.value, e.tool, e.file, e.tool_use_id, e.payload,
+                     int(e.truncated)),
+                )
+                if stopped:
+                    break
+                stored.append(e)
+        self._event_state[attempt_id] = [size, count, stopped]
+        return stored
+
+    def _stored_event(self, attempt_id: int, event: AttemptEventIn) -> AttemptEvent:
         event = self._scrub_model(event)
         payload, truncated = cut_utf8(event.payload, EVENT_MAX_BYTES)
-        stored = AttemptEvent(
-            attempt_id=attempt_id, seq=0, kind=event.kind, tool=event.tool and event.tool[:EVENT_NAME_MAX],
-            file=event.file, tool_use_id=event.tool_use_id and event.tool_use_id[:EVENT_NAME_MAX],
+        return AttemptEvent(
+            attempt_id=attempt_id, seq=0, kind=event.kind, tool=event.tool and event.tool[:NAME_MAX],
+            file=event.file, tool_use_id=event.tool_use_id and event.tool_use_id[:NAME_MAX],
             payload=payload, truncated=truncated,
         )
-        with self._tx() as c:
-            state = self._event_bytes(c, attempt_id)
-            if state[1]:
-                return None
-            size = len(payload.encode("utf-8")) + len((event.file or "").encode("utf-8")) + EVENT_OVERHEAD
-            full = state[0] + size > self._event_cap_bytes
-            if full:
-                stored = AttemptEvent(attempt_id=attempt_id, seq=0, kind=EventKind.text,
-                                      payload=EVENTS_TRUNCATED_TEXT, truncated=True)
-            stored.seq = c.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM attempt_events WHERE attempt_id=?", (attempt_id,)
-            ).fetchone()[0]
-            c.execute(
-                "INSERT INTO attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (attempt_id, stored.seq, stored.ts.isoformat(), stored.kind.value, stored.tool, stored.file,
-                 stored.tool_use_id, stored.payload, int(stored.truncated)),
-            )
-            state[0] += size
-            state[1] = full
-        return None if full else stored
+
+    def _attempt_file(self, attempt_id: int, name: str) -> str:
+        """The name under which the attempt knows the file that a finding calls `name`."""
+        row = self._one("SELECT files FROM commits WHERE attempt_id=?", (attempt_id,))
+        known = [f["path"] for f in json.loads(row["files"])] if row else []
+        if (found := resolve_file(name, known)) is not None:
+            return found
+        rows = self._all("SELECT DISTINCT file FROM attempt_events WHERE attempt_id=? AND file IS NOT NULL", (attempt_id,))
+        return resolve_file(name, [r["file"] for r in rows]) or name
 
     def read_events(
         self, attempt_id: int, from_seq: int, limit: int, file: str | None = None,
         max_bytes: int = EVENT_PAGE_MAX_BYTES,
     ) -> list[AttemptEvent]:
-        """Up to `limit` events and about `max_bytes` of JSON, but at least one event if there is any."""
+        """Up to `limit` events and about `max_bytes` of JSON, but at least one event if there is any.
+
+        `file` may be named the way a finding names it, see `resolve_file`.
+        """
         sql, params = "SELECT * FROM attempt_events WHERE attempt_id=? AND seq>=?", [attempt_id, from_seq]
         if file is not None:
             sql += " AND file=?"
-            params.append(repo_path(file, None) or file)
+            params.append(self._attempt_file(attempt_id, file))
         events: list[AttemptEvent] = []
         size = 0
         with self._lock:
@@ -249,14 +321,18 @@ class HistoryStore:
 
     # ---- commits ----
 
-    def _insert_commit(self, c: sqlite3.Connection, task_id: int, attempt_id: int, commit: CommitDetail) -> None:
+    def _insert_commit(self, c: sqlite3.Connection, attempt_id: int, commit: CommitDetail) -> None:
         """`commit` is scrubbed already; whose commit it is comes from the attempt, not from the object."""
+        task_id, agent = c.execute(
+            "SELECT task_id, json_extract(agent_snapshot, '$.name') FROM attempts WHERE id=?", (attempt_id,)
+        ).fetchone()
+        files, omitted = _files_json(commit.files)
         diff, cut = cut_utf8(commit.diff, DIFF_MAX_BYTES)
         c.execute(
-            "INSERT INTO commits(attempt_id, sha, parent, task_id, subject, agent_name, files, diff, diff_truncated,"
-            " created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO commits(attempt_id, sha, parent, task_id, subject, agent_name, files, files_omitted, diff,"
+            " diff_truncated, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (attempt_id, commit.sha, commit.parent, task_id, cut_marked(commit.subject, TITLE_MAX_BYTES),
-             commit.agent_name, _files_json(commit.files), diff, int(cut or commit.diff_truncated),
+             agent or "", files, commit.files_omitted + omitted, diff, int(cut or commit.diff_truncated),
              commit.created_at.isoformat()),
         )
 

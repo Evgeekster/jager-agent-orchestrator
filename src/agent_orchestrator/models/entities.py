@@ -299,6 +299,7 @@ class ErrorReport(BaseModel):
 class AttemptDetail(Attempt):
     prompt: str | None = None  # None: not recorded
     input_findings: list[ErrorReport] = Field(default_factory=list)
+    input_findings_omitted: int = 0  # given to the agent, but left out here to bound the reply
 
 
 class CommitFile(BaseModel):
@@ -315,6 +316,7 @@ class CommitRecord(BaseModel):
     subject: str
     agent_name: str
     files: list[CommitFile] = Field(default_factory=list)
+    files_omitted: int = 0  # changed too, but the list was too long
     created_at: UtcDatetime = Field(default_factory=utcnow)
 
 

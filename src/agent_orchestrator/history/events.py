@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+from collections.abc import Iterable
 from typing import Any
 
 from agent_orchestrator.models import AttemptEventIn, EventKind
@@ -14,6 +15,13 @@ _FILE_KEY = {
     "NotebookEdit": "notebook_path",
 }
 PATH_MAX = 4096
+NAME_MAX = 200  # characters of a tool name or a call id
+LINE_MAX_CHARS = 4 * 1024 * 1024
+LINE_MAX_EVENTS = 100
+OPEN_CALLS_MAX = 1000
+# `tool` of the notes the service itself leaves among the actions. An agent's text never has a tool, so no agent can
+# sign a text event with it.
+SERVICE = "orchestrator"
 
 
 def _clean(text: str) -> str:
@@ -23,6 +31,11 @@ def _clean(text: str) -> str:
 
 def _str(value: Any) -> str | None:
     return _clean(value) if isinstance(value, str) else None
+
+
+def _name(value: Any) -> str | None:
+    text = _str(value)
+    return text and text[:NAME_MAX]
 
 
 def _json(value: Any) -> str:
@@ -41,6 +54,22 @@ def repo_path(path: Any, root: str | None) -> str | None:
     if path == "." or path == ".." or path.startswith("../"):
         return None
     return _clean(path)
+
+
+def resolve_file(path: str, known: Iterable[str]) -> str | None:
+    """Which of the repo-relative `known` files a finding means by `path`; None: no match, or more than one.
+
+    A reviewer may name a file by its absolute path in the clone.
+    """
+    known = set(known)
+    relative = repo_path(path, None)
+    if relative is not None:
+        return relative if relative in known else None
+    if not path.startswith("/"):
+        return None
+    path = posixpath.normpath(path)
+    matches = [k for k in known if path.endswith("/" + k)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _result_text(content: Any) -> str:
@@ -67,47 +96,62 @@ def _event(block: Any, role: str, root: str | None) -> AttemptEventIn | None:
         text = _str(block.get("text"))
         return AttemptEventIn(kind=EventKind.text, payload=text) if text else None
     if role == "assistant" and kind == "tool_use":
-        tool, tool_input = _str(block.get("name")), block.get("input")
+        tool, tool_input = _name(block.get("name")), block.get("input")
         path = tool_input.get(_FILE_KEY.get(tool or "", "")) if isinstance(tool_input, dict) else None
         return AttemptEventIn(kind=EventKind.tool_use, tool=tool, file=repo_path(path, root),
-                              tool_use_id=_str(block.get("id")), payload=_json(tool_input))
+                              tool_use_id=_name(block.get("id")), payload=_json(tool_input))
     if role == "user" and kind == "tool_result":
-        return AttemptEventIn(kind=EventKind.tool_result, tool_use_id=_str(block.get("tool_use_id")),
+        return AttemptEventIn(kind=EventKind.tool_result, tool_use_id=_name(block.get("tool_use_id")),
                               payload=_result_text(block.get("content")))
     return None
 
 
-def _load(line: str) -> dict:
+def service_note(text: str) -> AttemptEventIn:
+    return AttemptEventIn(kind=EventKind.text, tool=SERVICE, payload=text)
+
+
+def _parse(line: str, root: str | None) -> tuple[dict, list[AttemptEventIn], str | None]:
+    """The message, the actions in it, and what could not be read, if anything."""
+    if not line.strip():
+        return {}, [], None
+    if len(line) > LINE_MAX_CHARS:  # parsed JSON can take twenty times the memory of its text
+        return {}, [], f"строка не разобрана: слишком длинная, знаков: {len(line)}"
+    bad = f"строка не разобрана, знаков: {len(line)}; она есть в логе попытки"
     try:
         data = json.loads(line)
     except (ValueError, RecursionError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _parse(data: dict, root: str | None) -> list[AttemptEventIn]:
+        return {}, [], bad
+    if not isinstance(data, dict):
+        return {}, [], bad
     role, message = data.get("type"), data.get("message")
+    if role not in ("assistant", "user"):
+        return data, [], None
     content = message.get("content") if isinstance(message, dict) else None
-    if role not in ("assistant", "user") or not isinstance(content, list):
-        return []
-    events = []
+    if not isinstance(content, list):
+        return data, [], None if role == "user" and isinstance(content, str) else bad
+    events: list[AttemptEventIn] = []
+    problem = None
     for block in content:
         try:
             event = _event(block, role, root)
         except (ValueError, TypeError, RecursionError):
+            problem = bad
             continue
-        if event is not None:
-            events.append(event)
-    return events
+        if event is None:
+            continue
+        if len(events) == LINE_MAX_EVENTS:
+            return data, events, f"в одной строке больше {LINE_MAX_EVENTS} действий, остальные не записаны"
+        events.append(event)
+    return data, events, problem
 
 
 def parse_events(line: str, root: str | None = None) -> list[AttemptEventIn]:
     """Actions in one stdout line; anything else, malformed lines included, gives [].
 
     `root` is the repository path as the agent sees it. A tool result carries only the id of its call:
-    `EventParser` also fills in the tool and the file.
+    `EventParser` also fills in the tool and the file, and leaves a note where a line could not be read.
     """
-    return _parse(_load(line), root)
+    return _parse(line, root)[1]
 
 
 class EventParser:
@@ -115,18 +159,19 @@ class EventParser:
 
     def __init__(self, root: str | None = None) -> None:
         self._root = root
-        self._calls: dict[str, tuple[str | None, str | None]] = {}
+        self._calls: dict[str, tuple[str | None, str | None]] = {}  # not answered yet, oldest first
 
     def feed(self, line: str) -> list[AttemptEventIn]:
-        data = _load(line)
+        data, events, problem = _parse(line, self._root)
         if self._root is None and data.get("type") == "system" and data.get("subtype") == "init":
             self._root = _str(data.get("cwd"))
-        events = _parse(data, self._root)
         for e in events:
             if e.tool_use_id is None:
                 continue
             if e.kind == EventKind.tool_use:
                 self._calls[e.tool_use_id] = (e.tool, e.file)
+                if len(self._calls) > OPEN_CALLS_MAX:
+                    del self._calls[next(iter(self._calls))]
             elif e.kind == EventKind.tool_result:
                 e.tool, e.file = self._calls.pop(e.tool_use_id, (None, None))
-        return events
+        return events if problem is None else [*events, service_note(problem)]

@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_orchestrator.history.events import EventParser, parse_events
+from agent_orchestrator.history import events as ev
+from agent_orchestrator.history.events import EventParser, parse_events, resolve_file
 from agent_orchestrator.models import EventKind
 
 SAMPLES = Path(__file__).parents[1] / "fakes" / "samples"
@@ -101,18 +102,87 @@ def test_parser_links_a_result_to_its_call_and_learns_the_root_once():
 
 
 DEEP = '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":' + "[" * 200_000 + "}"
-
-
-@pytest.mark.parametrize("line", [
-    "", "   ", "not json", "null", "5", "[]", '"x"', "{}", '{"type":"assistant"', '{"type":"assistant"}',
+IRRELEVANT = [
+    "", "   ", "{}", '{"type":["assistant"],"message":{"content":[]}}', '{"type":"user","message":{"content":"the prompt"}}',
+    '{"type":"system","subtype":"init","cwd":5}', '{"type":"result","result":"done"}',
+    '{"type":"assistant","message":{"content":[null,5,"x",[]]}}', '{"type":"assistant","message":{"content":[{"type":{}}]}}',
+]
+UNREADABLE = [
+    "not json", "null", "5", "[]", '"x"', '{"type":"assistant"', '{"type":"assistant"}',
     '{"type":"assistant","message":null}', '{"type":"assistant","message":"x"}', '{"type":"assistant","message":{}}',
-    '{"type":"assistant","message":{"content":5}}', '{"type":"assistant","message":{"content":[null,5,"x",[]]}}',
-    '{"type":["assistant"],"message":{"content":[]}}', '{"type":"assistant","message":{"content":[{"type":{}}]}}',
-    '{"type":"user","message":{"content":"the prompt"}}', '{"type":"system","subtype":"init","cwd":5}',
-    "9" * 10_000, DEEP, "\x00", '{"type":"result","result":"done"}',
-], ids=lambda s: s[:30].encode("unicode_escape").decode())
-def test_malformed_and_irrelevant_lines_give_nothing(line):
+    '{"type":"assistant","message":{"content":5}}', "9" * 10_000, DEEP, "\x00",
+]
+
+
+def name(s):
+    return s[:30].encode("unicode_escape").decode()
+
+
+@pytest.mark.parametrize("line", IRRELEVANT, ids=name)
+def test_irrelevant_lines_give_nothing(line):
     assert parse_events(line) == [] and EventParser().feed(line) == []
+
+
+@pytest.mark.parametrize("line", UNREADABLE, ids=name)
+def test_unreadable_lines_leave_a_service_note(line):
+    assert parse_events(line) == []
+    (note,) = EventParser().feed(line)
+    assert note.kind == EventKind.text and note.tool == ev.SERVICE and "строка не разобрана" in note.payload
+
+
+def test_an_agent_cannot_sign_as_the_service():
+    (said,) = parse_events(assistant({"type": "text", "text": "строка не разобрана", "tool": ev.SERVICE, "name": ev.SERVICE}))
+    assert said.tool is None
+    called = only(assistant(use(ev.SERVICE, {})))
+    assert called.kind == EventKind.tool_use
+
+
+# ---- limits ----
+
+def test_long_names_and_ids_are_cut_and_still_linked():
+    p = EventParser(ROOT)
+    (call,) = p.feed(assistant(use("T" * 5000, {}, "i" * 5000)))
+    (back,) = p.feed(user(result("ok", "i" * 5000)))
+    assert len(call.tool) == len(call.tool_use_id) == ev.NAME_MAX and back.tool == call.tool
+
+
+def test_open_calls_are_bounded():
+    p = EventParser(ROOT)
+    for i in range(ev.OPEN_CALLS_MAX + 50):
+        p.feed(assistant(use("Read", {"file_path": "a.py"}, f"t{i}")))
+    assert len(p._calls) == ev.OPEN_CALLS_MAX
+    assert p.feed(user(result("ok", f"t{ev.OPEN_CALLS_MAX + 49}")))[0].file == "a.py"  # the newest are kept
+
+
+def test_events_per_line_are_bounded_with_a_note():
+    line = assistant(*({"type": "text", "text": str(i)} for i in range(ev.LINE_MAX_EVENTS + 1)))
+    got = EventParser().feed(line)
+    assert len(got) == ev.LINE_MAX_EVENTS + 1 and got[-2].payload == str(ev.LINE_MAX_EVENTS - 1)
+    assert got[-1].tool == ev.SERVICE and "остальные не записаны" in got[-1].payload
+    exact = assistant(*({"type": "text", "text": "x"} for _ in range(ev.LINE_MAX_EVENTS)))
+    assert all(e.tool is None for e in EventParser().feed(exact))
+
+
+def test_a_hostile_line_does_not_blow_up_memory():
+    import tracemalloc
+    line = '{"type":"assistant","message":{"content":[' + "[]," * 8_000_000 + "[]]}}"
+    tracemalloc.start()
+    (note,) = EventParser().feed(line)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 1_000_000 and "строка не разобрана" in note.payload and str(len(line)) in note.payload
+
+
+# ---- matching a finding's file ----
+
+@pytest.mark.parametrize("path,known,want", [
+    ("api/vms.py", ["api/vms.py"], "api/vms.py"), ("./api//vms.py", ["api/vms.py"], "api/vms.py"),
+    ("/home/u/clone/api/vms.py", ["api/vms.py", "b.py"], "api/vms.py"), ("vms.py", ["api/vms.py"], None),
+    ("/c/api/vms.py", ["api/vms.py", "vms.py"], None), ("/c/xapi/vms.py", ["api/vms.py"], None),
+    ("new.py", ["old.py"], None), ("", ["a"], None), ("../a", ["a"], None),
+])
+def test_resolve_file(path, known, want):
+    assert resolve_file(path, known) == want
 
 
 def test_odd_blocks_do_not_lose_the_good_ones():

@@ -32,6 +32,7 @@ _V2_TO_V3 = (
         subject TEXT NOT NULL,
         agent_name TEXT NOT NULL,
         files TEXT NOT NULL,
+        files_omitted INTEGER NOT NULL DEFAULT 0,
         diff TEXT NOT NULL,
         diff_truncated INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL

@@ -6,9 +6,10 @@ import shlex
 import pytest
 
 from agent_orchestrator.api.server import ApiServer
-from agent_orchestrator.cli.history_cmds import plain
+from agent_orchestrator.cli.history_cmds import plain, render_events
 from agent_orchestrator.cli.main import main
-from agent_orchestrator.models import AttributionKind, HistoryKind, Severity, Step
+from agent_orchestrator.history.events import SERVICE
+from agent_orchestrator.models import AttributionKind, EventKind, HistoryKind, Severity, Step
 from tests.fakes.fake_service import FakeService
 
 
@@ -68,7 +69,8 @@ async def test_history_filters_and_next_page(ao, fake):
     assert {i["kind"] for i in await items("--kind", "crash")} == {"crash"}
     assert all(i["agent_name"] == "dev" for i in await items("--agent", "dev"))
     assert all(i["security"] for i in await items("--security"))
-    assert "не найден" in await ao("history", "--project", "nope", code=1)
+    error = await ao("history", "--project", "nope", code=1)
+    assert "не найден" in error and "архив" in error and "id" in error
     assert await ao("history", "--task", 9999) == "История пуста.\n"
 
 
@@ -86,9 +88,9 @@ async def test_commit_show(ao, fake):
     out = await ao("commit", "show", c.sha[:8].upper())
     for text in (c.sha, c.parent, c.agent_name, c.subject, f"попытка #{c.attempt_id}", c.files[0].path, "двоичный"):
         assert text in out
-    assert full.diff.rstrip() in out and "обрезан" not in out
+    assert full.diff.rstrip() in out and "обрезан" not in out and "не показаны" not in out
     big = max(fake.commits.values(), key=lambda c: len(c.diff))
-    assert "diff обрезан" in await ao("commit", "show", big.sha)
+    assert "Diff (обрезан" in await ao("commit", "show", big.sha)
     assert "not_found" in await ao("commit", "show", "0" * 40, code=1)
 
 
@@ -124,16 +126,91 @@ async def test_unrecorded_parts_are_named(ao, fake):
     fake.commits[e.introduced_attempt_id] = None
     fake.events[e.introduced_attempt_id] = []
     out = await ao("errors", "show", e.finding_id)
-    assert out.count("не записано") >= 3
+    assert out.count("не записано") >= 2
+
+
+async def test_file_that_matches_nothing_is_not_called_untouched(ao, fake):
+    by = fake.two_round_attempts[1]
+    for file in ("renamed.py", "/clone/renamed.py"):
+        fid = fake._find(by, Severity.high, "t", AttributionKind.blame, by=by, file=file, line=1)
+        out = await ao("errors", "show", fid)
+        assert "не совпало с файлами" in out and "--events" in out and ": нет" not in out
+    fid = fake._find(by, Severity.high, "t", AttributionKind.blame, by=by, file="api/vms.py", line=1)
+    fake.events[by] = [e for e in fake.events[by] if e.file is None]  # edited through Bash
+    out = await ao("errors", "show", fid)
+    assert "не совпало" not in out and "Действия с этим файлом: не найдены" in out and "Bash" in out
+
+
+@pytest.mark.parametrize("shown", [100, 3, 0])
+async def test_a_shortened_list_of_actions_says_so(ao, fake, monkeypatch, shown):
+    e = await finding(fake, AttributionKind.blame, Step.SECURITY)
+    for _ in range(120):
+        fake._event(e.introduced_attempt_id, EventKind.text, "more", file=e.file)
+    real = fake.error_context
+
+    async def cut(finding_id):  # what the service does when the rest does not fit
+        ctx = await real(finding_id)
+        return ctx.model_copy(update={"file_events": ctx.file_events[:shown]})
+
+    monkeypatch.setattr(fake, "error_context", cut)
+    out = await ao("errors", "show", e.finding_id)
+    assert (f"Показаны первые {shown}" if shown else "не поместились") in out and "не найдены" not in out
+
+
+async def test_complete_list_of_actions_has_no_such_note(ao, fake):
+    out = await ao("errors", "show", (await finding(fake, AttributionKind.blame, Step.SECURITY)).finding_id)
+    assert "Показаны первые" not in out and "не поместились" not in out
+
+
+async def test_commit_known_only_from_the_finding(ao, fake):
+    e = await finding(fake, AttributionKind.blame, Step.SECURITY)
+    fake.commits[e.introduced_attempt_id] = None
+    out = await ao("errors", "show", e.finding_id)
+    assert e.introduced_commit in out and e.commit_subject in out and "diff не записан" in out
+
+
+async def test_omitted_inputs_and_files_are_counted(ao, fake):
+    e = await finding(fake, AttributionKind.blame, Step.SECURITY)
+    c = fake.commits[e.introduced_attempt_id]
+    c.files_omitted = 41
+    c.files[0].path = "… ещё файлов: 3"  # a file may really be called that
+    real = fake.error_context
+
+    async def omitted(finding_id):
+        ctx = await real(finding_id)
+        ctx.introduced_by.input_findings_omitted = 17
+        return ctx
+
+    fake.error_context = omitted
+    out = await ao("errors", "show", e.finding_id)
+    assert "ещё замечаний: 17" in out and "Файлы (ещё 41 не показаны):" in out and "  … ещё файлов: 3  +2 -0" in out
 
 
 # ---- the terminal ----
 
-def test_plain_keeps_text_and_drops_control_characters():
-    assert plain("\x1b[31;1mкрасный\x1b[0m\tтаб\nстрока") == "красный\tтаб\nстрока"
-    assert plain("a\x1b]0;title\x07b\x1b(0c\rd\x08e\x7ff\x9b31mg\x85h\x00") == "a]0;titleb(0cdefgh"
-    assert plain("\x1b\x1b[31m[2J") == "[2J"
-    assert plain("a\u202eb\u2066c") == "a<U+202E>b<U+2066>c"  # reordering would show another text than the file has
+def test_plain_shows_what_a_terminal_would_act_on_or_hide():
+    assert plain("красный\tтаб\nстрока") == "красный\tтаб\nстрока"
+    assert plain("\x1b[31mred\x1b[0m") == "<U+001B>[31mred<U+001B>[0m"
+    assert plain("a\rb\x08c\x7fd\x9b31me\x00") == "a<U+000D>b<U+0008>c<U+007F>d<U+009B>31me<U+0000>"
+    assert plain("a\u202eb\u2066c\u200bd\ufeff\u00ad\U000e0041") == (
+        "a<U+202E>b<U+2066>c<U+200B>d<U+FEFF><U+00AD><U+E0041>")
+    assert plain("a\u2028b\u2029c") == "a<U+2028>b<U+2029>c"
+
+
+def test_nothing_in_a_payload_can_pass_for_a_service_mark():
+    def event(seq, payload, **kw):
+        return {"seq": seq, "ts": "2026-01-01T00:00:00+00:00", "kind": "text", "tool": None, "file": None,
+                "payload": payload, "truncated": False, **kw}
+
+    out = render_events([
+        event(1, "done\n[обрезано при записи]\r[9] x\u2028[обрезано при записи]"), event(2, "long", truncated=True),
+        event(3, "запись остановлена", tool=SERVICE, truncated=True),
+        event(4, "запись остановлена"),
+    ]).splitlines()
+    assert [ln for ln in out if ln.startswith("[обрезано")] == ["[обрезано при записи]"]
+    assert out.index("[обрезано при записи]") == out.index("    long") + 1
+    assert any("<U+000D>" in ln and ln.startswith("    ") for ln in out)
+    assert [ln for ln in out if "запись остановлена" in ln] == ["[запись остановлена]", "    запись остановлена"]
 
 
 async def test_agent_text_cannot_drive_the_terminal(ao, fake):

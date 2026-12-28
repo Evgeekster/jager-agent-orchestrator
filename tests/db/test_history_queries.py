@@ -5,7 +5,7 @@ import json
 import pytest
 
 from agent_orchestrator.models import (
-    AttemptEventIn, Attribution, AttributionKind, CommitDetail, EventKind, FindingIn, HistoryKind, Outcome, Role,
+    AttemptEventIn, Attribution, AttributionKind, CommitDetail, CommitFile, EventKind, FindingIn, HistoryKind, Outcome, Role,
     Severity, Step, StepResult, Task, TaskState, Transition,
 )
 
@@ -38,7 +38,7 @@ class World:
         for file in (FILE, "other.py", None):
             self.db.append_event(a.id, AttemptEventIn(kind=EventKind.tool_use, tool="Edit", file=file, payload=text))
         c = CommitDetail(sha=f"{a.id:040x}", parent="0" * 40, task_id=0, attempt_id=0, subject=f"round {a.number}",
-                         agent_name="dev-1", diff=f"diff of {a.id}") if commit else None
+                         agent_name="dev-1", diff=f"diff of {a.id}", files=[CommitFile(path=FILE, added=1, deleted=0)]) if commit else None
         return self.finish(a, commit=c)
 
     def find(self, *findings, step=Step.REVIEW, outcome=Outcome.fail, task=None, **kw):
@@ -203,6 +203,19 @@ def test_file_named_differently_by_the_reviewer_still_matches(w):
     dev = w.dev()
     ctx = w.db.error_context(w.find(finding(kind=AttributionKind.blame, by=dev, file="./api//vms.py"))[0])
     assert [e.file for e in ctx.file_events] == [FILE]
+
+
+def test_absolute_path_of_the_clone_is_matched_with_the_commit(w, db):
+    dev = w.dev()
+    ctx = db.error_context(w.find(finding(kind=AttributionKind.blame, by=dev, file=f"/home/u/clones/1/{FILE}"))[0])
+    assert [e.file for e in ctx.file_events] == [FILE]
+    assert [e.file for e in db.read_events(dev, 0, 10, file=f"/home/u/clones/1/{FILE}")] == [FILE]  # and so does paging
+
+
+def test_a_renamed_file_is_not_guessed(w, db):
+    dev = w.dev()
+    ctx = db.error_context(w.find(finding(kind=AttributionKind.blame, by=dev, file="renamed.py"))[0])
+    assert ctx.file_events == [] and ctx.events_recorded
 
 
 def test_context_events_are_capped_by_count_and_by_size(w, db):

@@ -1,11 +1,14 @@
 """What HistoryStore writes: prompts, agent actions, commits; limits, redaction and purge."""
+import math
 import sqlite3
+import stat
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from agent_orchestrator.db import Database
 from agent_orchestrator.db import history as h
+from agent_orchestrator.history.events import SERVICE
 from agent_orchestrator.models import (
     AttemptEventIn, AttemptStatus, Attribution, AttributionKind, CommitDetail, CommitFile, EventKind, FindingIn,
     LogStream, Outcome, Project, Severity, Step, StepResult, Task, TaskState, Transition,
@@ -115,6 +118,7 @@ def test_attempt_cap_ends_with_one_mark_and_survives_reopen(tmp_path):
     assert db.append_event(a.id, ev("y")) is None
     got = db.read_events(a.id, 0, 10)
     assert [e.truncated for e in got] == [False, False, True] and got[-1].payload == h.EVENTS_TRUNCATED_TEXT
+    assert [e.tool for e in got] == [None, None, SERVICE]
     assert db.append_event(b.id, ev("y")).seq == 1
     db.close()
 
@@ -124,6 +128,58 @@ def test_a_flood_of_empty_events_is_capped_too(db, dev):
     for _ in range(500):
         db.append_event(dev.id, ev(""))
     assert len(db.read_events(dev.id, 0, 500)) < 100
+
+
+@pytest.mark.parametrize("column", ["payload", "file", "tool", "tool_use_id"])
+def test_every_stored_column_counts_towards_the_cap(tmp_path, column):
+    def reopen():
+        return Database(tmp_path / "c.db", event_cap_bytes=20_000)
+
+    db = reopen()
+    db.migrate()
+    t = new_task(db, db.save_project(Project(name="demo", repo="r", remote_url="u")))
+    a = db.start_attempt(t.id, Step.DEV, None)
+    event = ev(**{"payload": "", column: "😀" * 200})  # 800 bytes
+    n = 0
+    while db.append_event(a.id, event) is not None:
+        n += 1
+        if n == 10:  # the size read back from the file must agree with the running one
+            db.close()
+            db = reopen()
+    assert n == 20_000 // (800 + h.EVENT_OVERHEAD)
+    db.close()
+
+
+def test_events_per_attempt_are_bounded(db, dev, monkeypatch):
+    monkeypatch.setattr(h, "EVENTS_MAX", 5)
+    got = [db.append_event(dev.id, ev(str(i))) for i in range(8)]
+    assert [e is not None for e in got] == [True] * 5 + [False] * 3
+    db._event_state.clear()
+    assert db.append_event(dev.id, ev("again")) is None
+    assert [e.tool for e in db.read_events(dev.id, 0, 50)] == [None] * 5 + [SERVICE]
+
+
+def test_nothing_is_scrubbed_once_recording_stopped(db, dev):
+    db._event_cap_bytes = 10
+    db.append_event(dev.id, ev("x"))
+    seen = []
+    db._redact = lambda s: seen.append(s) or s
+    assert db.append_event(dev.id, ev("y" * 1000)) is None and seen == []
+
+
+def test_a_batch_is_one_transaction(db, dev):
+    seen = []
+    db._conn.set_trace_callback(seen.append)
+    got = db.append_events(dev.id, [ev(str(i)) for i in range(50)])
+    db._conn.set_trace_callback(None)
+    assert seen.count("BEGIN IMMEDIATE") == 1 and [e.seq for e in got] == list(range(1, 51))
+    assert db.read_events(dev.id, 0, 100) == got and db.append_events(dev.id, []) == []
+
+
+def test_a_batch_stops_at_the_cap_with_one_mark(db, dev):
+    db._event_cap_bytes = 350
+    got = db.append_events(dev.id, [ev("x") for _ in range(9)])
+    assert len(got) == 3 and [e.tool for e in db.read_events(dev.id, 0, 20)] == [None] * 3 + [SERVICE]
 
 
 def test_page_is_bounded_by_encoded_size_but_always_advances(db, dev):
@@ -178,8 +234,19 @@ def test_enormous_file_list_is_bounded_and_says_so(db, task, dev):
     files = [CommitFile(path=f"node_modules/{'d' * 80}/{i}.js", added=1, deleted=0) for i in range(30_000)]
     finish(db, dev, commit=commit(files=files))
     got = db.list_commits(task.id)[0].files
-    assert got[:100] == files[:100] and len(got) < len(files)
-    assert got[-1].path == f"… ещё файлов: {len(files) - len(got) + 1}"
+    row = db.list_commits(task.id)[0]
+    assert got == files[:len(got)] and 100 < len(got) < len(files) and row.files_omitted == len(files) - len(got)
+    assert db.find_commits(SHA)[0].files_omitted == row.files_omitted
+
+
+def test_omitted_files_reported_by_the_caller_are_added(db, task, dev):
+    finish(db, dev, commit=commit(files=[CommitFile(path="a")], files_omitted=7))
+    assert db.list_commits(task.id)[0].files_omitted == 7
+
+
+def test_commit_belongs_to_the_agent_of_the_attempt(db, task, dev):
+    finish(db, dev, commit=commit(agent_name="reviewer-bob"))
+    assert db.list_commits(task.id)[0].agent_name == "dev-1"
 
 
 def test_prefix_lookup_reports_ambiguity(db, task, agent):
@@ -235,6 +302,74 @@ def test_unbounded_agent_texts_are_cut_with_a_mark(db, task, dev):
     a, (f,) = db.get_attempt(dev.id), db.list_findings(task.id)
     for text in (a.error, a.summary, f.title, f.scenario):
         assert len(text.encode()) < 70_000 and text.endswith("[обрезано]")
+
+
+@pytest.mark.parametrize("line,want", [
+    (1, 1), (2**31 - 1, 2**31 - 1), (0, None), (-1, None), (2**31, None), (10**30, None), (None, None)])
+def test_impossible_lines_do_not_lose_the_findings(db, task, dev, line, want):
+    f = FindingIn(severity=Severity.critical, title="t", scenario="s", file="a.py", line=line)
+    db.finish_step(dev.id, StepResult(outcome=Outcome.fail, findings=[f]),
+                   Transition(new_state=TaskState.DEV, returns=1, crashes=0, events=["critical_finding"]), {})
+    got = db.list_findings(task.id)[0]
+    assert (got.file, got.line) == ("a.py", want)
+    assert db.pending_outbox(5)[0].text.endswith(f"a.py:{want}" if want else "a.py")
+
+
+@pytest.mark.parametrize("cost", [math.nan, math.inf, -math.inf, -5.0, 1e300])
+def test_impossible_cost_does_not_lose_the_step(db, task, dev, cost):
+    finish(db, dev, Outcome.fail, cost_usd=cost, findings=[FindingIn(severity=Severity.low, title="t", scenario="s")])
+    assert db.get_attempt(dev.id).cost_usd == db.get_task(task.id).cost_usd == 0 and db.list_findings(task.id)
+
+
+def test_finding_names_are_cut_too(db, task, dev):
+    big = "я" * 100_000
+    finish(db, dev, Outcome.fail, findings=[FindingIn(
+        severity=Severity.low, title="t", scenario="s", file=big, category=big,
+        attribution=Attribution(kind=AttributionKind.blame, commit=SHA, commit_subject=big))])
+    (e,) = db.task_errors(task.id)
+    assert len(e.file.encode()) < 5000 and len(e.category.encode()) < 300 and len(e.commit_subject.encode()) < 2100
+
+
+# ---- input findings and the prompt on the wire ----
+
+def test_input_findings_are_bounded_by_count(db, task, dev):
+    rev = db.start_attempt(task.id, Step.REVIEW, None)
+    finish(db, rev, Outcome.fail, findings=[
+        FindingIn(severity=Severity.high, title=str(i), scenario="s") for i in range(h.INPUT_FINDINGS_MAX + 5)])
+    ids = [f.id for f in db.list_findings(task.id)]
+    db.record_prompt(dev.id, "p", ids)
+    got = db.attempt_detail(dev.id)
+    assert [f.finding_id for f in got.input_findings] == ids[:h.INPUT_FINDINGS_MAX] and got.input_findings_omitted == 5
+    db.record_prompt(dev.id, "p", ids[:3])
+    assert db.attempt_detail(dev.id).input_findings_omitted == 0
+
+
+def test_input_findings_are_bounded_by_size(db, task, dev):
+    rev = db.start_attempt(task.id, Step.REVIEW, None)
+    finish(db, rev, Outcome.fail, findings=[
+        FindingIn(severity=Severity.high, title="t", scenario="\x01" * 60_000) for _ in range(30)])
+    db.record_prompt(dev.id, "p", [f.id for f in db.list_findings(task.id)])
+    got = db.attempt_detail(dev.id)
+    assert 0 < len(got.input_findings) < 30 == len(got.input_findings) + got.input_findings_omitted
+    assert h.wire_size(got) < h.INPUT_FINDINGS_MAX_BYTES + 10_000
+
+
+def test_a_prompt_of_control_characters_is_bounded_on_the_wire(db, dev):
+    db.record_prompt(dev.id, "\x01" * h.PROMPT_MAX_BYTES, [])
+    got = db.attempt_detail(dev.id)
+    assert "промпт обрезан" in got.prompt[-200:] and h.wire_size(got) <= h.PROMPT_MAX_WIRE_BYTES + 2000
+
+
+def test_database_file_is_private(tmp_path):
+    for existing in (False, True):
+        path = tmp_path / f"{existing}.db"
+        if existing:
+            path.touch(0o644)
+        db = Database(path)
+        db.migrate()
+        modes = {f.name: stat.S_IMODE(f.stat().st_mode) for f in tmp_path.glob(f"{existing}.db*")}
+        assert len(modes) == 3 and set(modes.values()) == {0o600}
+        db.close()
 
 
 # ---- purge ----

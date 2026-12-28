@@ -86,3 +86,18 @@ async def test_worst_case_payloads_fit_the_wire(client, w):
     while (page := await client.call(p.ATTEMPT_EVENTS, attempt_id=a.id, from_seq=seq, limit=500, file=FILE))["events"]:
         seen, seq = seen + len(page["events"]), page["next_seq"]
     assert seen == len(db.read_events(a.id, 0, 500, file=FILE, max_bytes=10**9)) > 70
+
+
+async def test_thousands_of_input_findings_fit_the_wire(client, w):
+    """What the checks report when an agent touches thousands of protected files with long names."""
+    db = w.db
+    long = "/".join(["\x01" * 250] * 16)
+    w.find(*(finding(f"f{i}", file=f"{long}/{i}") for i in range(1900)), step=Step.CHECKS)
+    a = db.start_attempt(w.task.id, Step.DEV, w.agents["dev"])
+    db.record_prompt(a.id, "\x01" * h.PROMPT_MAX_BYTES, [f.id for f in db.list_findings(w.task.id)])
+    w.finish(a)
+    (fid,) = w.find(finding(kind=AttributionKind.blame, by=a.id))
+    got = await client.call(p.ATTEMPT_GET, attempt_id=a.id)
+    assert got["input_findings"] and len(got["input_findings"]) + got["input_findings_omitted"] == 1900
+    ctx = await client.call(p.ERROR_CONTEXT, finding_id=fid)
+    assert ctx["introduced_by"]["input_findings_omitted"] == got["input_findings_omitted"]

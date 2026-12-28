@@ -43,13 +43,15 @@ FindingBase.category: str | None = None       ; ErrorReport.category: str | None
 StepResult.commit: CommitDetail | None = None ; StepResult.block_reason: str | None = None
 
 class AttemptDetail(Attempt): prompt: str | None; input_findings: list[ErrorReport]
+                             input_findings_omitted: int = 0   # left out to bound the reply
 class CommitFile: path: str; added: int | None; deleted: int | None        # None = binary
 class CommitRecord: sha, parent: str; task_id, attempt_id: int; subject, agent_name: str;
-                    files: list[CommitFile]; created_at: UtcDatetime
+                    files: list[CommitFile]; files_omitted: int = 0; created_at: UtcDatetime
 class CommitDetail(CommitRecord): diff: str; diff_truncated: bool
 class EventKind(StrEnum): text, tool_use, tool_result
 class AttemptEventIn: kind: EventKind; tool, file, tool_use_id: str | None; payload: str
 class AttemptEvent(AttemptEventIn): attempt_id, seq: int; ts: UtcDatetime; truncated: bool
+# kind=text with tool="orchestrator" (history.SERVICE) is a note of the service, not the agent's words
 class HistoryKind(StrEnum): commit, finding, crash
 class HistoryItem: kind: HistoryKind; ref: str     # sha | finding id | attempt id
                    ts; project_id, task_id: int; task_title: str; attempt_id: int; step: Step
@@ -122,7 +124,7 @@ CLI: `cli/main.py` calls `register(subparsers)` of `cli/service_cmds.py`, `cli/h
 
 Test doubles: `tests/fakes/fake_service.py` (`FakeService`), `tests/fakes/direct_sandbox.py` (`DirectSandbox`), `tests/fakes/security.py` (stub SECURITY executor used by the service and e2e tests until Task 2.6 replaces it).
 
-DB schema 3: `attempts` + prompt, input_finding_ids (JSON), error; `tasks` + tainted; `projects` + sandbox_ro_paths, secret_exceptions; `findings` + category; tables `commits(attempt_id PK, sha, parent, task_id, subject, agent_name, files, diff, diff_truncated, created_at)` and `attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated, PK(attempt_id, seq))`. SECURITY is added to `enabled_steps` of existing projects. `prompt` and `input_finding_ids` are NULL when not recorded.
+DB schema 3: `attempts` + prompt, input_finding_ids (JSON), error; `tasks` + tainted; `projects` + sandbox_ro_paths, secret_exceptions; `findings` + category; tables `commits(attempt_id PK, sha, parent, task_id, subject, agent_name, files, files_omitted, diff, diff_truncated, created_at)` and `attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated, PK(attempt_id, seq))`. SECURITY is added to `enabled_steps` of existing projects. `prompt` and `input_finding_ids` are NULL when not recorded.
 
 ---
 

@@ -161,7 +161,8 @@ def test_migrated_and_fresh_databases_have_the_same_structure(v2_path, tmp_path)
     assert not (tmp_path / "fresh.db.bak-v2").exists()
     cols = lambda t: {r[1] for r in fresh._conn.execute(f"PRAGMA table_info({t})")}
     assert {"prompt", "input_finding_ids", "error"} <= cols("attempts")
-    assert cols("commits") == {"attempt_id", "sha", "parent", "task_id", "subject", "agent_name", "files", "diff",
+    assert cols("commits") == {"attempt_id", "sha", "parent", "task_id", "subject", "agent_name", "files",
+                               "files_omitted", "diff",
                                "diff_truncated", "created_at"}
     assert cols("attempt_events") == {"attempt_id", "seq", "ts", "kind", "tool", "file", "tool_use_id", "payload",
                                       "truncated"}

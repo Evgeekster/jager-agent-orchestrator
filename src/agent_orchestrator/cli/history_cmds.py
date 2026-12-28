@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import re
 import shlex
+import unicodedata
 from datetime import datetime
 from typing import Any
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import ApiClient
 from agent_orchestrator.cli.common import CliError, call_service, emit, indent, table
+from agent_orchestrator.history import SERVICE, resolve_file
 from agent_orchestrator.models import HistoryKind
 
 NOT_RECORDED = "не записано"
@@ -21,17 +22,32 @@ NO_CULPRIT = {
     "preexisting": "существовало до задачи",
     "unknown": "виновник не установлен",
 }
-BASH_NOTE = "Правки через Bash не называют файл и здесь не видны."
+BASH_NOTE = ("Здесь видны только действия, назвавшие файл его обычным путём: правки через Bash, по ссылке или через /proc "
+             "сюда не попадают.")
 PAYLOAD_PREVIEW = 2000
 
-_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")  # colours, cursor movement
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # all but tab and newline
-_BIDI = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+
+class _Visible(dict):
+    """str.translate table: controls, invisible and reordering characters become `<U+XXXX>`, the rest stays."""
+
+    def __missing__(self, code: int) -> str:
+        char = chr(code)
+        hidden = char not in "\t\n" and unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
+        self[code] = f"<U+{code:04X}>" if hidden else char
+        return self[code]
+
+
+_VISIBLE = _Visible()
 
 
 def plain(text: str) -> str:
-    """Agent-made text that cannot drive the terminal or show itself in another order than it is written."""
-    return _BIDI.sub(lambda m: f"<U+{ord(m[0]):04X}>", _CONTROL.sub("", _CSI.sub("", text)))
+    """Agent-made text that can neither drive the terminal nor hide or reorder a part of itself."""
+    return text.translate(_VISIBLE)
+
+
+def _block(text: str, prefix: str = "    ") -> str:
+    """Multi-line agent text. Everything in it is indented, so lines of the service itself start further left."""
+    return indent(plain(text), prefix)  # plain first: `indent` would break lines at some of the hidden characters
 
 
 def _show(args: argparse.Namespace, result: Any, text: str) -> None:
@@ -61,7 +77,7 @@ def _attempt(a: dict) -> str:
 
 
 def _section(title: str, body: str | None) -> list[str]:
-    return ["", f"{title}:", indent(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
+    return ["", f"{title}:", _block(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
 
 
 # --- rendering ---------------------------------------------------------------
@@ -81,40 +97,68 @@ def render_history(items: list[dict]) -> str:
 
 
 def _commit_lines(c: dict) -> list[str]:
+    omitted = f" (ещё {c['files_omitted']} не показаны)" if c["files_omitted"] else ""
     out = [
         f"Коммит: {_line(c['sha'])}", f"Родитель: {_line(c['parent'])}", f"Заголовок: {_line(c['subject'])}",
         f"Агент: {_line(c['agent_name'])}, задача #{c['task_id']}, попытка #{c['attempt_id']}, {_time(c['created_at'])}",
-        "Файлы:",
+        f"Файлы{omitted}:",
     ]
     for f in c["files"]:
         stat = "двоичный" if f["added"] is None else f"+{f['added']} -{f['deleted']}"
-        out.append(f"  {_line(f['path'])}" + ("" if f["path"].startswith("… ") else f"  {stat}"))
+        out.append(f"  {_line(f['path'])}  {stat}")
     return out
 
 
-def _diff_text(c: dict) -> str:
-    return c["diff"].rstrip("\n") + ("\n[diff обрезан: сохранены первые 2 МБ]" if c["diff_truncated"] else "")
+def _diff_lines(c: dict) -> list[str]:
+    cut = " (обрезан, сохранены первые 2 МБ)" if c["diff_truncated"] else ""
+    return ["", f"Diff{cut}:", c["diff"].rstrip("\n")]
 
 
 def render_commit(c: dict) -> str:
-    return "\n".join([*_commit_lines(c), "", _diff_text(c)])
+    return "\n".join([*_commit_lines(c), *_diff_lines(c)])
 
 
 def render_events(events: list[dict], preview: int | None = None) -> str:
     out = []
     for e in events:
+        if e["kind"] == "text" and e["tool"] == SERVICE:
+            out.append(f"[{_line(e['payload'])}]")
+            continue
         head = [f"[{e['seq']}]", _time(e["ts"]), EVENT_TEXT[e["kind"]], *(_line(e[k]) for k in ("tool", "file") if e[k])]
         payload = e["payload"]
-        if preview is not None and len(payload) > preview:
-            payload = payload[:preview] + "\n[показано начало, целиком: --events]"
+        shortened = preview is not None and len(payload) > preview
+        out += [" ".join(head), _block(payload[:preview] if shortened else payload)]
+        if shortened:
+            out.append("[показано начало, целиком: --events]")
         elif e["truncated"]:
-            payload += "\n[обрезано при записи]"
-        out += [" ".join(head), indent(payload)]
+            out.append("[обрезано при записи]")
     return "\n".join(out)
 
 
-def render_error(ctx: dict, events: list[dict] | None) -> str:
-    """`events`: every action of the attempt that introduced the error, or None to show the ones with its file."""
+def _file_actions(ctx: dict, more: bool) -> list[str]:
+    e, commit, shown = ctx["error"], ctx["commit"], ctx["file_events"]
+    everything = f"Все действия попытки: ao errors show {e['finding_id']} --events"
+    if not e["file"]:
+        return ["", f"Замечание не называет файл. {everything}"]
+    out = [""]
+    if commit and not commit["files_omitted"] and resolve_file(e["file"], [f["path"] for f in commit["files"]]) is None:
+        out.append("Имя файла в замечании не совпало с файлами попытки: файл могли переименовать.")
+        if not shown:
+            return [*out, everything]
+    if shown:
+        out += ["Действия с этим файлом:", indent(render_events(shown, PAYLOAD_PREVIEW), "  ")]
+        if more:
+            out.append(f"Показаны первые {len(shown)}.")
+    elif more:
+        out.append("Действия с этим файлом есть, но не поместились в ответ.")
+    else:
+        out.append("Действия с этим файлом: не найдены.")
+    return [*out, f"{BASH_NOTE} {everything}"]
+
+
+def render_error(ctx: dict, events: list[dict] | None, more: bool = False) -> str:
+    """`events`: every action of the attempt that introduced the error, or None to show the ones with its file.
+    `more`: there are more actions with the file than the context holds."""
     e, dev, commit = ctx["error"], ctx["introduced_by"], ctx["commit"]
     category = f", категория {_line(e['category'])}" if e["category"] else ""
     out = [
@@ -136,24 +180,29 @@ def render_error(ctx: dict, events: list[dict] | None) -> str:
 
     if dev is not None:
         out += ["" if proven else "Проверенная попытка:", f"{'Внёс: ' if proven else '  '}{_attempt(dev)}"]
-    out += ["", *(_commit_lines(commit) if commit else [f"Коммит: {NOT_RECORDED}"])]
+    if commit:
+        out += ["", *_commit_lines(commit)]
+    elif e["introduced_commit"]:  # found before commits were recorded
+        out += ["", f"Коммит: {_line(e['introduced_commit'])}"]
+        out += [f"Заголовок: {_line(e['commit_subject'])}"] if e["commit_subject"] else []
+        out.append("diff не записан")
+    else:
+        out += ["", f"Коммит: {NOT_RECORDED}"]
     if dev is not None:
         out += _section("Промпт", dev["prompt"])
-        if dev["input_findings"]:
+        if dev["input_findings"] or dev["input_findings_omitted"]:
             out += ["", "Замечания на входе:"]
             out += [f"  #{f['finding_id']} [{f['severity']}] {_line(f['title'])}" for f in dev["input_findings"]]
+            if dev["input_findings_omitted"]:
+                out.append(f"(ещё замечаний: {dev['input_findings_omitted']})")
         if not ctx["events_recorded"]:
             out += _section("Действия агента", None)
         elif events is not None:
-            out += _section("Все действия попытки", render_events(events))
+            out += ["", "Все действия попытки:", indent(render_events(events), "  ")]
         else:
-            shown = render_events(ctx["file_events"], PAYLOAD_PREVIEW) or "нет"
-            out += ["", "Действия с этим файлом:", indent(shown, "  "),
-                    f"  {BASH_NOTE} Все действия попытки: ao errors show {e['finding_id']} --events"]
-            if len(ctx["file_events"]) >= p.ERROR_CONTEXT_MAX_EVENTS:
-                out.append(f"  Показаны первые {p.ERROR_CONTEXT_MAX_EVENTS}.")
+            out += _file_actions(ctx, more)
     if commit:
-        out += ["", "Diff:", _diff_text(commit)]
+        out += _diff_lines(commit)
     return "\n".join(out)
 
 
@@ -166,7 +215,7 @@ async def _project_id(client: ApiClient, ref: str) -> int:
     for x in (await client.call(p.PROJECT_LIST))["projects"]:
         if x["name"] == ref:
             return x["id"]
-    raise CliError(f"проект {ref!r} не найден")
+    raise CliError(f"проект {ref!r} не найден; если он в архиве, укажите его id: --project ID")
 
 
 def _next_page(args: argparse.Namespace, cursor: str) -> str:
@@ -211,11 +260,16 @@ async def _all_events(client: ApiClient, attempt_id: int) -> list[dict]:
 
 async def _errors_show(client: ApiClient, args: argparse.Namespace) -> int:
     r = await client.call(p.ERROR_CONTEXT, finding_id=args.id)
-    events = None
+    events, more = None, False
     if args.events:
         events = await _all_events(client, r["introduced_by"]["id"]) if r["introduced_by"] else []
         r["events"] = events
-    _show(args, r, render_error(r, events))
+    elif r["introduced_by"] and r["error"]["file"] and not args.json:
+        seen = r["file_events"][-1]["seq"] + 1 if r["file_events"] else 0
+        rest = await client.call(p.ATTEMPT_EVENTS, attempt_id=r["introduced_by"]["id"], file=r["error"]["file"],
+                                 from_seq=seen, limit=1)
+        more = bool(rest["events"])
+    _show(args, r, render_error(r, events, more))
     return 0
 
 
