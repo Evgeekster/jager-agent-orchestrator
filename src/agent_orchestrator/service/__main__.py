@@ -36,6 +36,11 @@ def check_config(path: str) -> int:
         print(problem, file=sys.stderr)
     if problems:
         return 1
+    if not config.run_as:
+        print(
+            "ВНИМАНИЕ: run_as пуст — агенты и проверки будут работать от пользователя оркестратора",
+            file=sys.stderr,
+        )
     print("OK")
     print(f"  db: {config.db_path}\n  socket: {config.socket_path}")
     print(f"  clones: {config.clone_root}\n  mirrors: {config.mirror_root}")

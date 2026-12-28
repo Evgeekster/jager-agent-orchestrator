@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -16,6 +17,7 @@ def write_config(cfg: Config, path: Path) -> Path:
         f'db_path = "{cfg.db_path}"\nsocket_path = "{cfg.socket_path}"\n'
         f'clone_root = "{cfg.clone_root}"\nmirror_root = "{cfg.mirror_root}"\n'
         f'claude_bin = "{cfg.claude_bin}"\n'
+        + (f"run_as = {json.dumps(cfg.run_as)}\n" if cfg.run_as else "")
     )
     return path
 
@@ -25,6 +27,16 @@ def test_check_config_ok(cfg, tmp_path, capsys, monkeypatch):
     assert main(["check-config", "--config", str(write_config(cfg, tmp_path / "c.toml"))]) == 0
     out = capsys.readouterr().out
     assert "OK" in out and "ghp_should_not_print" not in out
+
+
+def test_check_config_warns_when_run_as_is_empty(cfg, tmp_path, capsys):
+    assert cfg.run_as == []
+    assert main(["check-config", "--config", str(write_config(cfg, tmp_path / "c.toml"))]) == 0
+    err = capsys.readouterr().err
+    assert "run_as" in err and "ВНИМАНИЕ" in err
+    sudo = write_config(cfg.model_copy(update={"run_as": ["sudo", "-n", "-u", "agent"]}), tmp_path / "s.toml")
+    assert main(["check-config", "--config", str(sudo)]) == 0
+    assert "ВНИМАНИЕ" not in capsys.readouterr().err
 
 
 def test_check_config_rejects_bad_files(cfg, tmp_path, capsys):

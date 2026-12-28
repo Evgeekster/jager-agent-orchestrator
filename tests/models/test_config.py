@@ -31,3 +31,14 @@ def test_fake_githost_option(tmp_path):
     assert Config(**base, githost="fake-file", fake_githost_path=tmp_path / "prs.json").githost == "fake-file"
     with pytest.raises(ValidationError):
         Config(**base, githost="fake-file")
+
+
+def test_unknown_keys_are_rejected(tmp_path):
+    """A misspelt `run_as` must not silently run agents as the orchestrator."""
+    import pytest
+    from pydantic import ValidationError
+
+    f = tmp_path / "c.toml"
+    f.write_text('db_path = "/a"\nsocket_path = "/s"\nclone_root = "/c"\nmirror_root = "/m"\nrun_ass = ["sudo"]\n')
+    with pytest.raises(ValidationError, match="run_ass"):
+        Config.load(f)

@@ -7,10 +7,12 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a misspelt key (e.g. run_as) must fail, not be ignored
+
     db_path: Path
     socket_path: Path
     clone_root: Path
