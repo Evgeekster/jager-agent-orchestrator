@@ -432,3 +432,15 @@ async def test_an_old_line_named_in_a_changed_file_excuses_nothing(make, git_rem
                       lambda n: [leak("README.md", 1)]))
     _, task = await go(svc, git_remote)
     assert task.state == TaskState.BLOCKED and task.tainted
+
+
+async def test_the_branch_stays_one_commit_until_a_reviewer_has_read_it(make, git_remote):
+    """The first smaller version fails the checks; the second must not be added up with it."""
+    def dev(clone, n):
+        write("a.csv", f"{n},b,c\n" * (5000 if n == 1 else 1500))(clone, n)
+        write("ok", "no" if n == 2 else "yes")(clone, n)
+
+    svc = make(agents := Agents(dev), review_max_bytes=20_000)
+    _, task = await go(svc, git_remote, checks=["grep -q yes ok"])
+    assert (task.state, task.returns, len(agents.prompts(Role.dev))) == (TaskState.HUMAN, 2, 3)
+    assert len(await svc.workspace.branch_commits(svc.db.get_project(task.project_id), task, task.head_commit)) == 1

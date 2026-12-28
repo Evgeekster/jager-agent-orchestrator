@@ -17,7 +17,6 @@ from agent_orchestrator.engine.engine import role_for
 from agent_orchestrator.models import (
     STEP_ORDER,
     AgentSnapshot,
-    Attempt,
     Attribution,
     AttributionKind,
     CommitDetail,
@@ -158,11 +157,11 @@ class _Base:
         ]
         return f"нет активного агента роли {', '.join(missing)}: добавьте в проект и повторите задачу" if missing else None
 
-    def _judged_too_big(self, task: Task) -> Attempt | None:
-        """The attempt of the last reviewer who gave a verdict, if the verdict was TOO_BIG."""
+    def _judged_too_big(self, task: Task) -> bool:
+        """Whether that was the last verdict of a reviewer."""
         verdicts = [a for a in self.db.list_attempts(task.id)  # type: ignore[arg-type]
                     if a.step in (Step.REVIEW, Step.SECURITY) and a.outcome in (Outcome.ok, Outcome.fail)]
-        return verdicts[-1] if verdicts and verdicts[-1].summary == TOO_BIG else None
+        return bool(verdicts) and verdicts[-1].summary == TOO_BIG
 
     async def _prepare(self, ctx: StepContext) -> Task:
         """Make sure the clone exists and the task knows its branch and base commit."""
@@ -202,9 +201,9 @@ class DevExecutor(_Base):
             return stop
         task = await self._prepare(ctx)
         base = await self._reset_to_head(ctx, task)
-        if (judged := self._judged_too_big(task)) is not None and judged.base_sha == base:
+        if self._judged_too_big(task):
             # Reviewers see every commit of the branch: what is too big has to leave its history as well. The agent
-            # goes on from the same files, but its commit replaces all earlier ones.
+            # goes on from the same files, but its commit replaces all earlier ones, until a reviewer has read it.
             base = task.base_commit  # type: ignore[assignment]
         self.db.set_attempt_commits(ctx.attempt.id, base, None)  # type: ignore[arg-type]
         to_fix = [f.id for f in dev_findings(ctx.findings) if f.id is not None]
@@ -342,7 +341,7 @@ class ReviewExecutor(_Base):
         try:
             prompt = await self._prompt(ctx, task, reviewed)
         except _TooBig as e:
-            if self._judged_too_big(task) is None and task.returns < ctx.project.max_returns:
+            if not self._judged_too_big(task) and task.returns < ctx.project.max_returns:
                 return StepResult(outcome=Outcome.fail, summary=TOO_BIG, findings=[e.for_dev()])
             reason = e.for_owner(task.id)
             return StepResult(outcome=Outcome.crash, error=reason, block_reason=reason, blocked_step=self.step)

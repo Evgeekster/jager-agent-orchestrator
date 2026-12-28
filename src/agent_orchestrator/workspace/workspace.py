@@ -129,11 +129,11 @@ class Workspace:
     # --- process helpers ---------------------------------------------------------------
     async def _service_git(
         self, repo: Path, *args: str, env: dict[str, str] | None = None, secrets: tuple[str, ...] = (),
-        check: bool = True,
+        check: bool = True, timeout_s: float | None = None,
     ) -> git.GitResult:
         return await git.run(
             [self.config.git_bin, *git.HARDENED, "-C", str(repo), *args], env=env, secrets=secrets, check=check,
-            redact=self.redactor.redact, timeout_s=self.git_timeout_s,
+            redact=self.redactor.redact, timeout_s=timeout_s or self.git_timeout_s,
         )
 
     async def _start(
@@ -213,7 +213,7 @@ class Workspace:
             with git.credentials(project.remote_url, token) as env:
                 await self._service_git(
                     mirror, "fetch", "-q", "--no-tags", "--", project.remote_url, f"+{ref}:{ref}",
-                    env=env, secrets=(token,) if token else (),
+                    env=env, secrets=(token,) if token else (), timeout_s=git.NETWORK_TIMEOUT_S,
                 )
             return mirror
 
@@ -480,8 +480,9 @@ class Workspace:
         search = OwnTokenSearch(self.redactor.values)
         try:
             await self._feed(self.clone_path(project, task), search, "cat-file", "blob", f"{rev}:{file}")
-        except git.GitError:  # no such file there
-            return False
+        except git.GitError:  # no such file there, or it could not be read
+            there = await self._clone_git(self.clone_path(project, task), "ls-tree", "-z", rev, "--", f":(literal){file}", check=False)
+            return there.code != 0 or bool(there.raw)
         return search.found
 
     async def blame(
@@ -544,5 +545,5 @@ class Workspace:
         with git.credentials(project.remote_url, token) as env:
             await self._service_git(
                 self.mirror_path(project), "push", "-q", "--", project.remote_url, f"+{ref}:{ref}",
-                env=env, secrets=(token,) if token else (),
+                env=env, secrets=(token,) if token else (), timeout_s=git.NETWORK_TIMEOUT_S,
             )

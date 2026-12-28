@@ -17,6 +17,7 @@ from pathlib import Path
 ERROR_MAX = 2000
 STOP_GRACE_S = 2.0
 TIMEOUT_S = 600.0  # no git command of ours takes that long unless something is wrong
+NETWORK_TIMEOUT_S = 3600.0  # an interrupted fetch starts from the beginning, and a repository may be large
 TOKEN_ENV = "AO_GIT_TOKEN"
 ASKPASS_SCRIPT = """#!/bin/sh
 case "$1" in

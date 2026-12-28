@@ -358,3 +358,15 @@ async def test_the_noise_of_a_killed_sandbox_is_left_out(workspace, project, tas
     check = Check(project_id=1, position=0, name="c", command="echo; echo a; sleep 30", timeout_s=1)
     result = await run_checks(workspace, project, task, [check], log, clone.base_commit)
     assert result.outcome == "fail" and said[:2] == ["", "a"] and "sigprocmask" not in "".join(said) + (result.findings[0].detail or "")
+
+
+async def test_a_file_that_could_not_be_read_may_hold_a_token(workspace, project, task, clone, monkeypatch):
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "README.md")
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "no-such-file")
+
+    async def slow(*args):
+        raise git.GitError("too slow")
+
+    monkeypatch.setattr(workspace, "_feed", slow)
+    assert await workspace.holds_own_token(project, task, clone.base_commit, "README.md")
+    assert not await workspace.holds_own_token(project, task, clone.base_commit, "no-such-file")
