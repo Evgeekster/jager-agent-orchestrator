@@ -87,6 +87,24 @@ class FindingStatus(StrEnum):
     reported = "reported"  # medium/low, listed in the PR
 
 
+class AttributionKind(StrEnum):
+    blame = "blame"  # line traced to a task commit
+    checked_commit = "checked_commit"  # check failure tied to the DEV commit under check
+    preexisting = "preexisting"  # line older than the task's base commit
+    unknown = "unknown"
+
+
+DETAIL_MAX = 4000
+SNIPPET_MAX = 500
+
+
+def _truncate(limit: int):
+    def cut(v: str | None) -> str | None:
+        return v if v is None or len(v) <= limit else v[:limit]
+
+    return cut
+
+
 def _stage1_steps() -> list[Step]:
     from .pipeline import STAGE1_STEPS
 
@@ -192,6 +210,8 @@ class Attempt(BaseModel):
     started_at: UtcDatetime = Field(default_factory=utcnow)
     finished_at: UtcDatetime | None = None
     agent_snapshot: AgentSnapshot | None = None
+    base_sha: str | None = None  # clone HEAD before the attempt
+    commit_sha: str | None = None  # HEAD after its checkpoint; None for steps that commit nothing
 
 
 class LogLine(BaseModel):
@@ -202,12 +222,28 @@ class LogLine(BaseModel):
     text: str
 
 
+class Attribution(BaseModel):
+    """What attribution code returns for one finding."""
+
+    kind: AttributionKind
+    commit: str | None = None
+    commit_subject: str | None = None
+    attempt_id: int | None = None
+    snippet: str | None = None
+
+    _cut_snippet = field_validator("snippet")(_truncate(SNIPPET_MAX))
+
+
 class FindingIn(BaseModel):
     severity: Severity
     file: str | None = None
     line: int | None = None
     scenario: str  # what goes wrong
     title: str
+    detail: str | None = None  # raw error text, truncated to DETAIL_MAX
+    attribution: Attribution | None = None  # filled by the executor
+
+    _cut_detail = field_validator("detail")(_truncate(DETAIL_MAX))
 
 
 class Finding(FindingIn):
@@ -215,6 +251,41 @@ class Finding(FindingIn):
     task_id: int
     attempt_id: int
     status: FindingStatus = FindingStatus.open
+    introduced_commit: str | None = None
+    introduced_attempt_id: int | None = None
+    attribution: AttributionKind = AttributionKind.unknown  # type: ignore[assignment]
+    snippet: str | None = None  # the offending line at the reviewed commit
+
+    _cut_snippet = field_validator("snippet")(_truncate(SNIPPET_MAX))
+
+
+class ErrorReport(BaseModel):
+    """One row of a task's error list, assembled by the DB layer."""
+
+    finding_id: int
+    severity: Severity
+    title: str
+    scenario: str
+    detail: str | None = None
+    file: str | None = None
+    line: int | None = None
+    snippet: str | None = None
+    attribution: AttributionKind = AttributionKind.unknown
+    introduced_commit: str | None = None
+    commit_subject: str | None = None
+    introduced_attempt_id: int | None = None
+    introduced_step: Step | None = None
+    introduced_attempt_number: int | None = None
+    introduced_agent_name: str | None = None
+    introduced_agent_role: Role | None = None
+    introduced_agent_model: str | None = None
+    attempt_id: int
+    attempt_step: Step
+    attempt_number: int
+    attempt_agent_name: str | None = None
+    status: FindingStatus
+    task_id: int
+    task_title: str
 
 
 class OutboxMessage(BaseModel):

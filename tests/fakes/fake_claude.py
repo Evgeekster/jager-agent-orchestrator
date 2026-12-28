@@ -18,17 +18,24 @@ COST = 0.01
 
 FINDING_HIGH = {
     "severity": "high",
-    "file": "src/app.py",
-    "line": 10,
+    "file": "fake_change.txt",  # written by the "edit" scenario; its line 1 is "change"
+    "line": 1,
     "scenario": "input is None",
     "title": "Unhandled None input",
 }
 FINDING_LOW = {
     "severity": "low",
-    "file": "src/app.py",
-    "line": 3,
+    "file": "fake_change.txt",
+    "line": 1,
     "scenario": "name is unclear",
     "title": "Rename variable",
+}
+FINDING_PREEXISTING = {
+    "severity": "high",
+    "file": "README.md",  # line 1 of the git_remote fixture, older than any task commit
+    "line": 1,
+    "scenario": "title is misleading",
+    "title": "Pre-existing problem",
 }
 
 
@@ -169,6 +176,8 @@ def run(scenario):
         return run_ok(structured={"findings": [FINDING_HIGH]})
     if scenario == "findings_low":
         return run_ok(structured={"findings": [FINDING_LOW]})
+    if scenario == "findings_preexisting":
+        return run_ok(structured={"findings": [FINDING_PREEXISTING]})
     if scenario == "findings_none":
         return run_ok(structured={"findings": []})
     if scenario == "bad_json":

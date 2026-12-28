@@ -11,7 +11,7 @@ from agent_orchestrator.models import (
     Agent,
     Attempt,
     Check,
-    Finding,
+    ErrorReport,
     LogLine,
     Project,
     Task,
@@ -32,11 +32,12 @@ TASK_ADD = "task.add"
 TASK_STOP = "task.stop"
 TASK_RESUME = "task.resume"
 TASK_RETRY = "task.retry"
+TASK_ERRORS = "task.errors"  # params: task_id -> {"errors": [ErrorReport, ...]}
 LOG_READ = "log.read"
 SUBSCRIBE = "subscribe"
 METHODS = (
     PROJECT_LIST, PROJECT_SAVE, PROJECT_ARCHIVE, AGENT_LIST, AGENT_SAVE, TASK_LIST, TASK_GET,
-    TASK_ADD, TASK_STOP, TASK_RESUME, TASK_RETRY, LOG_READ, SUBSCRIBE,
+    TASK_ADD, TASK_STOP, TASK_RESUME, TASK_RETRY, TASK_ERRORS, LOG_READ, SUBSCRIBE,
 )
 
 # Events
@@ -136,7 +137,7 @@ def decode(line: bytes | str) -> Message:
 class TaskDetail(BaseModel):
     task: Task
     attempts: list[Attempt] = Field(default_factory=list)
-    open_findings: list[Finding] = Field(default_factory=list)
+    open_findings: list[ErrorReport] = Field(default_factory=list)
 
 
 class LogPage(BaseModel):
@@ -160,4 +161,5 @@ class ServiceFacade(Protocol):
     async def stop_task(self, task_id: int) -> Task: ...
     async def resume_task(self, task_id: int) -> Task: ...
     async def retry_task(self, task_id: int) -> Task: ...
+    async def task_errors(self, task_id: int) -> list[ErrorReport]: ...
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage: ...

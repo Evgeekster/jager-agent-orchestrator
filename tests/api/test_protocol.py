@@ -77,3 +77,26 @@ def test_error_response_with_null_id_roundtrip():
 def test_ids_are_strict_ints(raw):
     with pytest.raises(p.ProtocolError):
         p.decode(raw)
+
+
+def test_task_errors_method_and_roundtrip():
+    from agent_orchestrator.models import ErrorReport, FindingStatus, Severity, Step
+
+    assert p.TASK_ERRORS == "task.errors" and p.TASK_ERRORS in p.METHODS
+    req = p.Request(id=1, method=p.TASK_ERRORS, params={"task_id": 3})
+    assert p.decode(p.encode(req)) == req
+    e = ErrorReport(
+        finding_id=1, severity=Severity.high, title="t", scenario="s", file="a.py", line=1,
+        attempt_id=2, attempt_step=Step.REVIEW, attempt_number=1, status=FindingStatus.open,
+        task_id=3, task_title="T",
+    )
+    resp = p.Response(id=1, result={"errors": [e.model_dump(mode="json")]})
+    out = p.decode(p.encode(resp))
+    assert [ErrorReport.model_validate(x) for x in out.result["errors"]] == [e]
+    assert hasattr(p.ServiceFacade, "task_errors")
+
+
+def test_task_detail_findings_are_error_reports():
+    from agent_orchestrator.models import ErrorReport
+
+    assert p.TaskDetail.model_fields["open_findings"].annotation == list[ErrorReport]

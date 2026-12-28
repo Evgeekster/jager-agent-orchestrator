@@ -107,6 +107,21 @@ def test_findings_scenarios(tmp_path, scenario, severities):
     assert {f.severity.value for f in parsed} == severities
 
 
+@pytest.mark.parametrize(
+    "scenario,file", [("findings_high", "fake_change.txt"), ("findings_low", "fake_change.txt"),
+                      ("findings_preexisting", "README.md")],
+)
+def test_findings_point_at_known_file_line_1(tmp_path, scenario, file):
+    res = result_line(parse(run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": scenario}).stdout))
+    (f,) = Findings.model_validate(res["structured_output"]).findings
+    assert (f.file, f.line) == (file, 1)
+
+
+def test_edit_line_1_is_fixed_text(tmp_path):
+    run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": "edit"})
+    assert (tmp_path / "fake_change.txt").read_text().splitlines()[0] == "change"
+
+
 def test_bad_json_scenario(tmp_path):
     res = result_line(parse(run_fake(tmp_path, {"FAKE_CLAUDE_SCENARIO": "bad_json"}).stdout))
     with pytest.raises(ValidationError):

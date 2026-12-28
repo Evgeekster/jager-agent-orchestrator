@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '2');
 
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     agent_snapshot TEXT,                   -- JSON object
+    base_sha TEXT,                         -- clone HEAD before the attempt
+    commit_sha TEXT,                       -- HEAD after its checkpoint
     UNIQUE (task_id, step, number)
 );
 
@@ -98,8 +100,15 @@ CREATE TABLE IF NOT EXISTS findings (
     line INTEGER,
     scenario TEXT NOT NULL,
     title TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open'
+    status TEXT NOT NULL DEFAULT 'open',
+    detail TEXT,
+    introduced_commit TEXT,
+    introduced_attempt_id INTEGER REFERENCES attempts(id),
+    attribution TEXT NOT NULL DEFAULT 'unknown',
+    snippet TEXT,
+    commit_subject TEXT
 );
+CREATE INDEX IF NOT EXISTS findings_introduced_attempt ON findings(introduced_attempt_id);
 
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
