@@ -90,7 +90,7 @@ stop_service(force: bool) -> None   # service.stop; running step and not force -
 
 # paths.py
 class Paths (frozen): config_file, env_file, state_dir, db, mirrors, clones, log_file, lock_file, socket
-Paths.from_env(env=os.environ) -> Paths        # XDG-aware
+Paths.from_env(env=os.environ) -> Paths        # XDG-aware; no XDG_RUNTIME_DIR -> socket in <state_dir>/run
 
 # sandbox/base.py
 class Profile(StrEnum): dev, review, checks, git
@@ -103,15 +103,18 @@ class SandboxError(RuntimeError)
 
 # launcher.py
 async ensure_running(paths: Paths, timeout_s: float = 10) -> Path     # socket path
-class LaunchError(RuntimeError): log_tail: str
+class LaunchError(RuntimeError): log_tail: str  # LaunchError(message, log_tail="")
 
 # runner/base.py
 AgentRunner.run(request, on_line, on_event: Callable[[AttemptEventIn], Awaitable[None]] | None = None)
 # engine/executors.py
+# EventCallback = Callable[[AttemptEventIn], Awaitable[None]] lives in runner/base.py; no-ops until Task 3.3
 StepContext.record_event: EventCallback; StepContext.record_prompt: Callable[[str, list[int]], None]
 ```
 
-CLI: `cli/main.py` calls `register(subparsers)` of `cli/service_cmds.py`, `cli/history_cmds.py`, `cli/app_cmd.py`; each command sets `args.handler`. Streams edit only their own module.
+CLI: `cli/main.py` calls `register(subparsers)` of `cli/service_cmds.py`, `cli/history_cmds.py`, `cli/app_cmd.py`; each command sets `args.handler`, a synchronous `handler(args) -> exit code` called before any connection is made (`ao app` runs its own event loop). `args.socket` and `args.json` are global options. Shared helpers are in `cli/common.py`: `CliError`, `table`, `indent`, `emit`, `call_service(args, async body(client) -> exit code)`; never import them from `cli/main.py`. Streams edit only their own module.
+
+Test doubles: `tests/fakes/fake_service.py` (`FakeService`), `tests/fakes/direct_sandbox.py` (`DirectSandbox`), `tests/fakes/security.py` (stub SECURITY executor used by the service and e2e tests until Task 2.6 replaces it).
 
 DB schema 3: `attempts` + prompt, input_finding_ids (JSON), error; `tasks` + tainted; `projects` + sandbox_ro_paths, secret_exceptions; `findings` + category; tables `commits(attempt_id PK, sha, parent, task_id, subject, agent_name, files, diff, diff_truncated, created_at)` and `attempt_events(attempt_id, seq, ts, kind, tool, file, tool_use_id, payload, truncated, PK(attempt_id, seq))`. SECURITY is added to `enabled_steps` of existing projects. `prompt` and `input_finding_ids` are NULL when not recorded.
 

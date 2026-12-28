@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
 import sys
@@ -12,15 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_orchestrator.api import protocol as p
-from agent_orchestrator.api.client import ApiClient, ConnectionLost, ProtocolMismatch, follow_log
+from agent_orchestrator.api.client import ApiClient, ConnectionLost, follow_log
+from agent_orchestrator.cli import app_cmd, history_cmds, service_cmds
+from agent_orchestrator.cli.common import CliError, call_service, emit, indent, table
 from agent_orchestrator.models import Config
 
 PREEXISTING_TEXT = "существовало до задачи"
 UNKNOWN_TEXT = "не определено"
-
-
-class CliError(Exception):
-    """User-facing failure; printed to stderr, exit code 1."""
 
 
 def default_socket() -> str:
@@ -28,18 +25,6 @@ def default_socket() -> str:
 
 
 # --- rendering ---------------------------------------------------------------
-
-
-def table(headers: list[str], rows: list[list[Any]]) -> str:
-    cells = [[str(c) if c is not None else "-" for c in row] for row in rows]
-    widths = [max(len(h), *(len(r[i]) for r in cells)) if cells else len(h) for i, h in enumerate(headers)]
-    lines = ["  ".join(h.ljust(w) for h, w in zip(headers, widths)).rstrip()]
-    lines += ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in cells]
-    return "\n".join(lines)
-
-
-def _indent(text: str, prefix: str = "    ") -> str:
-    return "\n".join(prefix + ln for ln in text.splitlines())
 
 
 def render_projects(projects: list[dict]) -> str:
@@ -116,11 +101,11 @@ def render_errors(errors: list[dict]) -> str:
         rows.append([commit, agent, step, where, e["severity"], e["title"]])
     out = [table(["COMMIT", "AGENT (ROLE, MODEL)", "ATTEMPT", "FILE:LINE", "SEVERITY", "TITLE"], rows)]
     for i, e in enumerate(errors, 1):
-        out += ["", f"[{i}] {e['title']}", "  Сценарий:", _indent(e["scenario"])]
+        out += ["", f"[{i}] {e['title']}", "  Сценарий:", indent(e["scenario"])]
         if e.get("snippet"):
-            out += ["  Код:", _indent(e["snippet"])]
+            out += ["  Код:", indent(e["snippet"])]
         if e.get("detail"):
-            out += ["  Детали:", _indent(e["detail"])]
+            out += ["  Детали:", indent(e["detail"])]
     return "\n".join(out)
 
 
@@ -162,37 +147,19 @@ async def save_project(client: ApiClient, path: Path) -> dict:
 # --- commands ----------------------------------------------------------------
 
 
-async def run(args: argparse.Namespace) -> int:
-    client = ApiClient(args.socket)
-    try:
-        await client.connect()
-    except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
-        raise CliError(f"служба недоступна (сокет {args.socket}): {exc.strerror or exc}") from exc
-    except ProtocolMismatch as exc:
-        raise CliError(str(exc)) from exc
-    try:
-        return await _dispatch(client, args)
-    finally:
-        await client.close()
-
-
-def _emit(args: argparse.Namespace, result: Any, text: str) -> None:
-    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else text)
-
-
 async def _dispatch(client: ApiClient, args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "project":
         if args.sub == "list":
             r = await client.call(p.PROJECT_LIST)
-            _emit(args, r, render_projects(r["projects"]))
+            emit(args, r, render_projects(r["projects"]))
         else:
             r = await save_project(client, Path(args.file))
-            _emit(args, r, f"Проект {r['project']['name']} (#{r['project']['id']}) сохранён, "
-                           f"агентов: {len(r['agents'])}")
+            emit(args, r, f"Проект {r['project']['name']} (#{r['project']['id']}) сохранён, "
+                          f"агентов: {len(r['agents'])}")
     elif cmd == "agent":
         r = await client.call(p.AGENT_LIST, project_id=await _project_id(client, args.project))
-        _emit(args, r, render_agents(r["agents"]))
+        emit(args, r, render_agents(r["agents"]))
     elif cmd == "task":
         await _task(client, args)
     elif cmd == "log":
@@ -214,24 +181,24 @@ async def _task(client: ApiClient, args: argparse.Namespace) -> None:
     if sub == "list":
         params = {"state": args.state} if args.state else {}
         r = await client.call(p.TASK_LIST, **params)
-        _emit(args, r, render_tasks(r["tasks"]))
+        emit(args, r, render_tasks(r["tasks"]))
     elif sub == "add":
         r = await client.call(
             p.TASK_ADD, project_id=await _project_id(client, args.project), title=args.title,
             description=args.description, acceptance_criteria=args.criterion,
         )
-        _emit(args, r, f"Задача #{r['task']['id']} создана")
+        emit(args, r, f"Задача #{r['task']['id']} создана")
     elif sub == "show":
         r = await client.call(p.TASK_GET, task_id=args.id)
-        _emit(args, r, render_task_detail(r))
+        emit(args, r, render_task_detail(r))
     elif sub == "errors":
         r = await client.call(p.TASK_ERRORS, task_id=args.id)
-        _emit(args, r, render_errors(r["errors"]))
+        emit(args, r, render_errors(r["errors"]))
     else:
         method = {"stop": p.TASK_STOP, "resume": p.TASK_RESUME, "retry": p.TASK_RETRY}[sub]
         r = await client.call(method, task_id=args.id)
         t = r["task"]
-        _emit(args, r, f"Задача #{t['id']}: {t['state']}{' (paused)' if t['paused'] else ''}")
+        emit(args, r, f"Задача #{t['id']}: {t['state']}{' (paused)' if t['paused'] else ''}")
 
 
 async def _log(client: ApiClient, args: argparse.Namespace) -> None:
@@ -281,13 +248,17 @@ def build_parser() -> argparse.ArgumentParser:
     lg = top.add_parser("log")
     lg.add_argument("attempt_id", type=int)
     lg.add_argument("--follow", "-f", action="store_true")
+
+    ap.set_defaults(handler=lambda args: call_service(args, lambda client: _dispatch(client, args)))
+    for module in (service_cmds, history_cmds, app_cmd):  # a command's own handler replaces the default one
+        module.register(top)
     return ap
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     try:
-        code = asyncio.run(run(args))
+        code = args.handler(args)  # synchronous: `ao app` runs its own event loop
     except p.ApiError as exc:
         print(f"ошибка: {exc.message} ({exc.code})", file=sys.stderr)
         code = 1
