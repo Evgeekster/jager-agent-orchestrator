@@ -64,6 +64,7 @@ def role_for(step: Step) -> Role | None:
 @dataclass
 class _Running:
     task_id: int
+    attempt_id: int
     work: asyncio.Task[StepResult]
     stopped: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -92,6 +93,11 @@ class Engine:
         self.redactor = redactor or Redactor([])
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
+
+    @property
+    def running(self) -> tuple[int, int] | None:
+        """(task id, attempt id) of the step being executed."""
+        return (self._running.task_id, self._running.attempt_id) if self._running else None
 
     # ---- loop ----
 
@@ -192,7 +198,7 @@ class Engine:
             record_prompt=_drop_prompt,
         )
         timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
-        running = _Running(task.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
+        running = _Running(task.id, attempt.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
         self._running = running
         try:
             try:

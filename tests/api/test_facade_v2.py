@@ -72,12 +72,6 @@ async def test_history_methods_are_not_implemented_yet(svc):  # stream 3 deletes
         svc.list_history(), svc.error_context(1))
 
 
-async def test_service_control_is_not_implemented_yet(svc):  # stream 2 deletes this test
-    await assert_not_implemented(svc.service_status(), svc.stop_service(False))
-
-
-# ---- round trips ----
-
 async def finding(fake, kind, step=None):
     for t in fake.tasks.values():
         for e in await fake.task_errors(t.id):

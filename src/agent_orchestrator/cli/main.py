@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import tomllib
@@ -13,11 +12,13 @@ from typing import Any
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import ApiClient, ConnectionLost, follow_log
 from agent_orchestrator.cli import app_cmd, history_cmds, service_cmds
-from agent_orchestrator.cli.common import CliError, call_service, emit, indent, table
+from agent_orchestrator.cli.common import CliError, call_service, emit, indent, one_line, plain, table, to_json
+from agent_orchestrator.launcher import LaunchError
 from agent_orchestrator.models import Config
 
 PREEXISTING_TEXT = "существовало до задачи"
 UNKNOWN_TEXT = "не определено"
+CHECKED_TEXT = "проверенный коммит, виновник не установлен"
 
 
 def default_socket() -> str:
@@ -53,16 +54,16 @@ def render_tasks(tasks: list[dict]) -> str:
 def render_task_detail(d: dict) -> str:
     t = d["task"]
     out = [
-        f"Task #{t['id']}: {t['title']}",
+        f"Task #{t['id']}: {one_line(t['title'])}",
         f"State: {t['state']}{' (paused)' if t['paused'] else ''}   Returns: {t['returns']}   "
         f"Crashes: {t['crashes']}   Cost: ${t['cost_usd']:.2f}",
     ]
     for key, label in (("branch", "Branch"), ("head_commit", "Head"), ("pr_url", "PR"),
                        ("blocked_reason", "Blocked")):
         if t.get(key):
-            out.append(f"{label}: {t[key]}")
+            out.append(f"{label}: {one_line(t[key])}")
     out.append("Acceptance criteria:")
-    out += [f"  - {c}" for c in t["acceptance_criteria"]]
+    out += [f"  - {one_line(c)}" for c in t["acceptance_criteria"]]
     out += ["", t["description"]]
     if d["attempts"]:
         out += ["", "Attempts:", table(
@@ -82,6 +83,8 @@ def _attribution_cell(e: dict) -> list[Any]:
         return [PREEXISTING_TEXT, "", ""]
     if e.get("introduced_commit") is None and kind in ("unknown",):
         return [UNKNOWN_TEXT, "", ""]
+    if kind == "checked_commit":
+        return [(e["introduced_commit"] or "")[:7], CHECKED_TEXT, ""]
     agent = f"{e.get('introduced_agent_name') or '?'} ({e.get('introduced_agent_role') or '?'}, " \
             f"{e.get('introduced_agent_model') or '?'})"
     step = (f"{e['introduced_step']}#{e['introduced_attempt_number']}"
@@ -101,7 +104,7 @@ def render_errors(errors: list[dict]) -> str:
         rows.append([commit, agent, step, where, e["severity"], e["title"]])
     out = [table(["COMMIT", "AGENT (ROLE, MODEL)", "ATTEMPT", "FILE:LINE", "SEVERITY", "TITLE"], rows)]
     for i, e in enumerate(errors, 1):
-        out += ["", f"[{i}] {e['title']}", "  Сценарий:", indent(e["scenario"])]
+        out += ["", f"[{i}] {one_line(e['title'])}", "  Сценарий:", indent(e["scenario"])]
         if e.get("snippet"):
             out += ["  Код:", indent(e["snippet"])]
         if e.get("detail"):
@@ -203,7 +206,7 @@ async def _task(client: ApiClient, args: argparse.Namespace) -> None:
 
 async def _log(client: ApiClient, args: argparse.Namespace) -> None:
     def show(raw: dict) -> None:
-        print(json.dumps(raw, ensure_ascii=False) if args.json else f"[{raw['seq']}] {raw['text']}", flush=True)
+        print(to_json(raw) if args.json else f"[{raw['seq']}] {plain(raw['text'])}", flush=True)
 
     seq = 0
     while True:
@@ -219,9 +222,18 @@ async def _log(client: ApiClient, args: argparse.Namespace) -> None:
             show(line.model_dump(mode="json"))
 
 
+class _NamedSocket(argparse.Action):
+    """A socket the user names is somebody else's to serve: no service is started for it."""
+
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        namespace.socket, namespace.autostart = values, False
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="ao", description="Agent orchestrator CLI")
-    ap.add_argument("--socket", default=default_socket(), help="service socket (default: $AO_SOCKET or production path)")
+    ap.add_argument("--socket", action=_NamedSocket, default=default_socket(),
+                    help="service socket (default: $AO_SOCKET, or the service's own, started on demand)")
+    ap.set_defaults(autostart=not os.environ.get("AO_SOCKET"))
     ap.add_argument("--json", action="store_true", help="print raw JSON results")
     top = ap.add_subparsers(dest="command", required=True)
 
@@ -255,18 +267,25 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _complain(message: str) -> None:
+    print(plain(f"ошибка: {message}"), file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     try:
         code = args.handler(args)  # synchronous: `ao app` runs its own event loop
     except p.ApiError as exc:
-        print(f"ошибка: {exc.message} ({exc.code})", file=sys.stderr)
+        _complain(f"{exc.message} ({exc.code})")
+        code = 1
+    except LaunchError as exc:
+        _complain(str(exc) + (f"\nКонец журнала:\n{exc.log_tail}" if exc.log_tail else ""))
         code = 1
     except CliError as exc:
-        print(f"ошибка: {exc}", file=sys.stderr)
+        _complain(str(exc))
         code = 1
     except ConnectionLost:
-        print("ошибка: соединение со службой потеряно", file=sys.stderr)
+        _complain("соединение со службой потеряно")
         code = 1
     except KeyboardInterrupt:
         code = 130

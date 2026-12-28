@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ import httpx
 
 from agent_orchestrator.api.protocol import (
     HISTORY_DEFAULT_LIMIT,
+    PROTOCOL_VERSION,
     TASK_CHANGED,
     ApiError,
     EventPage,
@@ -42,21 +44,24 @@ from agent_orchestrator.models import (
     Step,
     Task,
     TaskState,
+    utcnow,
 )
 from agent_orchestrator.notify.outbox import OutboxDispatcher
 from agent_orchestrator.notify.telegram import TelegramNotifier
 from agent_orchestrator.notify.base import Notifier
+from agent_orchestrator.paths import Paths
 from agent_orchestrator.publish import GitHubHost
 from agent_orchestrator.runner.base import AgentRunner
-from agent_orchestrator.runner.claude import ClaudeCodeRunner
+from agent_orchestrator.runner.claude import ClaudeCodeRunner, find_claude
 from agent_orchestrator.sandbox.base import Sandbox, SandboxError
 from agent_orchestrator.sandbox.bwrap import resolve_ro_paths
-from agent_orchestrator.sandbox.runner import BwrapSandbox
+from agent_orchestrator.sandbox.runner import BwrapSandbox, missing_programs
 from agent_orchestrator.security.redact import Redactor
 from agent_orchestrator.workspace.git import GitError, remote_url_problem
 from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
 
+from .env_file import TOKENS
 from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor
 from .fake_githost import FileGitHost
 
@@ -64,7 +69,8 @@ log = logging.getLogger(__name__)
 
 OUTBOX_INTERVAL_S = 5.0
 PURGE_INTERVAL_S = 24 * 3600.0
-STOP_WAIT_S = 30.0
+SOCKET_CHECK_S = 1.0
+STOP_DELAY_S = 0.2  # lets the reply to service.stop reach the client
 
 def _not_yet(method: str) -> ApiError:
     return ApiError("internal", f"{method}: ещё не реализовано")
@@ -80,6 +86,7 @@ class Service:
         config: Config,
         *,
         sandbox: Sandbox | None = None,
+        env_file: Path | None = None,
         runner: AgentRunner | None = None,
         githost_factory: GitHostFactory | None = None,
         notifier_factory: NotifierFactory | None = None,
@@ -92,6 +99,9 @@ class Service:
         self.sandbox = sandbox or BwrapSandbox(self.private_dirs)
         self.workspace = Workspace(config, self.sandbox, self.redactor)
         self.runner = runner or ClaudeCodeRunner(config, self.sandbox, self.redactor)
+        self.env_file = env_file or Paths.from_env().env_file
+        self.started_at = utcnow()
+        self._stop: asyncio.Event | None = None
         self.outbox_interval_s = OUTBOX_INTERVAL_S
         self._http: httpx.AsyncClient | None = None
         self._githost_factory = githost_factory or self._default_githost
@@ -154,11 +164,13 @@ class Service:
             log.warning("TEST-ONLY fake git host active: pull requests go to %s, not GitHub", self.config.fake_githost_path)
         self.db.migrate()
         await self.engine.recover()
+        self._stop = stop
         await self.api.start()
         engine = asyncio.create_task(self.engine.run_forever(stop), name="engine")
         side = [
             asyncio.create_task(self._outbox_loop(stop), name="outbox"),
             asyncio.create_task(self._purge_loop(stop), name="purge"),
+            asyncio.create_task(self._watch_socket(stop), name="socket"),
         ]
         try:
             await stop.wait()
@@ -173,6 +185,23 @@ class Service:
 
     def close(self) -> None:
         self.db.close()
+
+    async def _watch_socket(self, stop: asyncio.Event) -> None:
+        """Nobody can reach a service without its socket (a logout removes the runtime directory), and its lock
+        would keep a new one from starting: quit."""
+
+        def identity() -> tuple[int, int] | None:
+            try:
+                st = os.stat(self.config.socket_path)
+            except OSError:
+                return None
+            return st.st_dev, st.st_ino
+
+        ours = identity()
+        while ours is not None and identity() == ours:
+            await asyncio.sleep(SOCKET_CHECK_S)
+        log.warning("the socket %s is gone, stopping", self.config.socket_path)
+        stop.set()
 
     async def _outbox_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -287,7 +316,7 @@ class Service:
         next_seq = lines[-1].seq + 1 if lines else from_seq
         return LogPage(lines=lines, next_seq=next_seq, attempt_status=attempt.status)
 
-    # History (stream 3) and service control (stream 2) replace these stubs.
+    # History (stream 3) replaces these stubs.
 
     async def get_attempt(self, attempt_id: int) -> AttemptDetail:
         raise _not_yet("attempt.get")
@@ -312,10 +341,22 @@ class Service:
         raise _not_yet("error.context")
 
     async def service_status(self) -> ServiceStatus:
-        raise _not_yet("service.status")
+        running = self.engine.running
+        problems = [f"не установлено: {name}" for name in missing_programs()]
+        if find_claude(self.config.claude_bin) is None:
+            problems.append(f"не найден claude: {self.config.claude_bin}")
+        return ServiceStatus(
+            pid=os.getpid(), version=self.api.service_version, protocol=PROTOCOL_VERSION, started_at=self.started_at,
+            running_task_id=running[0] if running else None, running_attempt_id=running[1] if running else None,
+            problems=problems, missing_tokens=[name for name in TOKENS if not os.environ.get(name)],
+            env_path=str(self.env_file),
+        )
 
     async def stop_service(self, force: bool) -> None:
-        raise _not_yet("service.stop")
+        if self.engine.running is not None and not force:
+            raise ApiError("invalid_state", f"идёт шаг задачи #{self.engine.running[0]}, он будет прерван и начнётся заново")
+        if self._stop is not None:
+            asyncio.get_running_loop().call_later(STOP_DELAY_S, self._stop.set)
 
     # ---- lookups ----
 
