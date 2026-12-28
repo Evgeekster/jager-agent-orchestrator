@@ -35,6 +35,8 @@ GITLINK = "160000"
 # What a reviewer or the history sees: no attribute or driver may hide a change.
 DIFF = ("diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty")
 STREAM_LIMIT = 2**20
+GUIDANCE = ("CLAUDE.md", ".claude/CLAUDE.md", "AGENTS.md")  # the first one counts, as for Claude itself
+GUIDANCE_MAX_BYTES = 64 * 1024
 
 
 class SecretsFound(Exception):
@@ -166,6 +168,21 @@ class Workspace:
         await self._clone_git(path, "checkout", "-q", "-b", branch, base)
         await self._clone_git(path, "config", BASE_COMMIT_KEY, base)  # last: marks the clone as complete
         return CloneInfo(path=path, branch=branch, base_commit=base)
+
+    async def guidance(self, project: Project, task: Task) -> tuple[str, str] | None:
+        """(name, text) of the project's instructions for agents, from the base commit: what agents of this task
+        wrote does not count. Symlinks are not followed and `@imports` are not expanded."""
+        clone, base = self.clone_path(project, task), self._base(task)
+        rows = (await self._clone_git(clone, "ls-tree", "-z", base, "--", *GUIDANCE)).out.split("\0")
+        blobs = {path: meta.split()[2] for meta, _, path in (r.partition("\t") for r in rows) if meta.startswith("100")}
+        for name in GUIDANCE:
+            if name in blobs:
+                text = (await self._clone_git(clone, "cat-file", "blob", blobs[name])).out
+                raw = text.encode()
+                if len(raw) > GUIDANCE_MAX_BYTES:
+                    text = raw[:GUIDANCE_MAX_BYTES].decode(errors="ignore") + f"\n[{name} is longer, read the rest in the file]"
+                return (name, text) if text.strip() else None
+        return None
 
     async def head(self, project: Project, task: Task) -> str:
         return (await self._clone_git(self.clone_path(project, task), "rev-parse", "HEAD")).out.strip()

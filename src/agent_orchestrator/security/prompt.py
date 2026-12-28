@@ -6,7 +6,7 @@ import copy
 from collections.abc import Sequence
 
 from agent_orchestrator.models import Task
-from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, fenced, task_block
+from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, fenced, repository_note, task_block
 
 SECRET = "secret"  # FindingBase.category of a leaked secret: such a branch must never be published
 CATEGORIES = (
@@ -61,9 +61,9 @@ def system_prompt(project_prompt: str) -> str:
     return SCOPE + (PROJECT_NOTES + project_prompt if project_prompt.strip() else "")
 
 
-def build_security_prompt(task: Task, diff: str, commits: Sequence[tuple[str, str]] = ()) -> str:
+def build_security_prompt(task: Task, diff: str, repository: str, commits: Sequence[tuple[str, str]] = ()) -> str:
     """`commits`: (sha, diff) of each commit of the branch, if there is more than one."""
-    parts = [task_block(task), "\n## Diff to judge\n", fenced(diff)]
+    parts = [task_block(task), "\n", repository_note(repository), "\n## Diff to judge\n", fenced(diff)]
     if commits:
         parts.append(
             "\n## Commits of the branch\nThe diff above is their sum, but each of them is published too. A credential or "

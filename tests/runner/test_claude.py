@@ -10,7 +10,7 @@ import pytest
 from agent_orchestrator.models import AgentSnapshot, LogStream, Role
 from agent_orchestrator.runner import claude
 from agent_orchestrator.runner.base import RunRequest
-from agent_orchestrator.runner.claude import ClaudeCodeRunner, render_line
+from agent_orchestrator.runner.claude import READONLY_ENV, ClaudeCodeRunner, render_line
 from agent_orchestrator.sandbox.base import Profile, SandboxError
 from tests.fakes.direct_sandbox import DirectSandbox
 
@@ -304,7 +304,7 @@ async def test_sandbox_spec(config, fake_claude_env, tmp_path, monkeypatch, role
     assert spec.profile is profile and spec.clone == tmp_path
     assert spec.argv[0] == config.claude_bin and spec.ro_paths == [Path(config.claude_bin), tool]
     assert spec.env == {"CLAUDE_CONFIG_DIR": "/home/sandbox/.claude", "DISABLE_AUTOUPDATER": "1",
-                        "CLAUDE_CODE_OAUTH_TOKEN": "claude-token-value"}
+                        "CLAUDE_CODE_OAUTH_TOKEN": "claude-token-value", **(READONLY_ENV if role.read_only else {})}
     assert not any("claude-token-value" in a for a in spec.argv)
 
 

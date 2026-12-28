@@ -42,6 +42,7 @@ def main() -> None:
                 os.close(fd)
             except OSError:
                 pass  # the descriptor listdir itself used
+    os.umask(0o022)  # the service's own 077 would make a project's tests fail
     os.execv(argv[0], argv)
 
 

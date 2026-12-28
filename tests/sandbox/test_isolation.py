@@ -554,3 +554,15 @@ async def test_cancelled_start_leaves_nothing(clone):
     await until(lambda: not pids_with(marker), "a cancelled start left processes")
     await asyncio.sleep(0.2)
     assert len(set(os.listdir("/proc/self/fd")) - before) <= 1
+
+
+async def test_ordinary_conveniences(clone):
+    code, out, err = await sh(clone, "umask; touch made; echo x > /var/tmp/x && echo vartmp; ls -A /home/sandbox | wc -l")
+    assert out.split()[:2] == ["0022", "vartmp"], err
+    assert (clone / "made").stat().st_mode & 0o777 == 0o644
+    assert Path("/etc/fonts").exists() is ((await sh(clone, "ls /etc/fonts"))[0] == 0)
+
+
+async def test_starting_outside_the_clone(clone):
+    _, out, _ = await sh(clone, f"pwd; ls -A; cat {clone}/file.txt", cwd=Path("/home/sandbox/work"), profile=Profile.review)
+    assert out == "/home/sandbox/work\ncontent\n"

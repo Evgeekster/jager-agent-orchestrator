@@ -167,3 +167,17 @@ def test_ro_paths_with_a_colon_cannot_extend_path(home):
     d.mkdir()
     with pytest.raises(SandboxError):
         resolve_ro_paths([d])
+
+
+def test_directories_with_a_bin_bring_it_into_path(clone, home):
+    node = home / "node"
+    (node / "bin").mkdir(parents=True)
+    (home / "plain").mkdir()
+    path = build(spec(clone, ro_paths=[node, home / "plain"])).env["PATH"].split(":")
+    assert path[:3] == [str(node / "bin"), str(node), str(home / "plain")]
+
+
+def test_working_directory_can_be_outside_the_clone(clone):
+    a = build(spec(clone, cwd=Path("/home/sandbox/work"))).argv
+    i = a.index("--chdir")
+    assert a[i + 1] == "/home/sandbox/work" and ["--dir", "/home/sandbox/work"] == a[a.index("/home/sandbox/work") - 1:][:2]

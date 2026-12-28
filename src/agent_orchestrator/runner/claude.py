@@ -24,6 +24,14 @@ WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 KILL_GRACE_S = 5.0
 DRAIN_S = 5.0  # for what a killed agent wrote last
 CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+READONLY_CWD = Path(HOME) / "work"
+# A dev agent can write CLAUDE.md, AGENTS.md, .claude/ and .mcp.json. `--setting-sources user` already keeps all of them
+# out (tests/runner/test_planted_instructions.py checks that with the real program); a reviewer must not depend on one
+# switch, so its session also starts in an empty directory with memory files and customizations off. The repository is
+# added as data to read. Documented at code.claude.com/docs/en/memory and /env-vars.
+READONLY_ENV = {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_SAFE_MODE": "1",
+}
 MAX_LINE = 4 * 1024 * 1024  # bytes of one stream-json line; parsing a longer one costs too much memory
 MAX_COST_USD = 10_000.0  # of one run; more is not a cost
 RAW_LINE_MAX = 4000  # a line that is not stream-json, shown as it is
@@ -75,14 +83,16 @@ def build_argv(claude: str, request: RunRequest) -> list[str]:
         "--append-system-prompt", snap.prompt,
         *build_tool_args(request),
     ]
+    if snap.role.read_only:
+        argv += ["--add-dir", str(request.cwd)]
     if request.json_schema is not None:
         argv += ["--json-schema", json.dumps(request.json_schema)]
     return argv
 
 
-def build_env(token: str | None, extra: dict[str, str]) -> dict[str, str]:
+def build_env(token: str | None, extra: dict[str, str], *, read_only: bool = False) -> dict[str, str]:
     """Added to the sandbox's own allowlist; the author's settings, hooks and plugins stay outside."""
-    env = {"CLAUDE_CONFIG_DIR": f"{HOME}/.claude", "DISABLE_AUTOUPDATER": "1", **extra}
+    env = {"CLAUDE_CONFIG_DIR": f"{HOME}/.claude", "DISABLE_AUTOUPDATER": "1", **(READONLY_ENV if read_only else {}), **extra}
     if token:
         env[CLAUDE_TOKEN] = token
     return env
@@ -194,9 +204,11 @@ class ClaudeCodeRunner:
         if claude is None:
             return RunResult(exit_code=None, error=f"не найден claude: {self._config.claude_bin}")
         token = self._config.claude_token()
+        read_only = request.snapshot.role.read_only
         spec = SandboxSpec(
-            profile=Profile.review if request.snapshot.role.read_only else Profile.dev,
-            clone=request.cwd, argv=build_argv(str(claude), request), env=build_env(token, request.extra_env),
+            profile=Profile.review if read_only else Profile.dev,
+            clone=request.cwd, argv=build_argv(str(claude), request),
+            env=build_env(token, request.extra_env, read_only=read_only), cwd=READONLY_CWD if read_only else None,
             ro_paths=[claude, *request.ro_paths],
         )
         pipe = asyncio.subprocess.PIPE
@@ -205,7 +217,7 @@ class ClaudeCodeRunner:
         except SandboxError as e:
             return RunResult(exit_code=None, error=str(e))
         proc = process.proc
-        parser, actions = StreamParser(), EventParser()
+        parser, actions = StreamParser(), EventParser(str(request.cwd))
         stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL)
 
         async def feed_stdin() -> None:

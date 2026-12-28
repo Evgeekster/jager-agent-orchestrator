@@ -119,7 +119,7 @@ class DevExecutor(_Base):
         to_fix = [f.id for f in dev_findings(ctx.findings) if f.id is not None]
         request = RunRequest(
             snapshot=snapshot,
-            prompt=build_dev_prompt(task, ctx.findings),
+            prompt=build_dev_prompt(task, ctx.findings, await self.workspace.guidance(ctx.project, task)),
             cwd=self.workspace.clone_path(ctx.project, task),
             ro_paths=_tool_paths(ctx),
         )
@@ -197,7 +197,8 @@ class ReviewExecutor(_Base):
         return snapshot
 
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
-        return build_review_prompt(task, await self.workspace.diff(ctx.project, task, reviewed))
+        repository = str(self.workspace.clone_path(ctx.project, task))
+        return build_review_prompt(task, await self.workspace.diff(ctx.project, task, reviewed), repository)
 
     def _told(self, request: RunRequest) -> str:
         """What the history keeps as the prompt; the agent's own settings are in the attempt already."""
@@ -268,9 +269,10 @@ class SecurityExecutor(ReviewExecutor):
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
         diff = await self.workspace.diff(ctx.project, task, reviewed)
         commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
+        repository = str(self.workspace.clone_path(ctx.project, task))
         if len(commits) < 2:
-            return build_security_prompt(task, diff)
-        return build_security_prompt(task, diff, [
+            return build_security_prompt(task, diff, repository)
+        return build_security_prompt(task, diff, repository, [
             (sha, await self.workspace.commit_diff(ctx.project, task, parent, sha)) for parent, sha in commits
         ])
 

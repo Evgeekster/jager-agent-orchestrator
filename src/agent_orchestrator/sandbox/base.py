@@ -29,6 +29,7 @@ class SandboxSpec:
     ro_paths: list[Path] = field(default_factory=list)  # the project's tools, mounted read-only at the same path
     ro_binds: list[Path] = field(default_factory=list)  # git bundles only
     rw_binds: list[Path] = field(default_factory=list)  # git bundles only
+    cwd: Path | None = None  # an empty directory made for the program; default: the clone
 
 
 class SandboxProcess(Protocol):

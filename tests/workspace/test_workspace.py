@@ -463,3 +463,39 @@ def test_relative_path(tmp_path):
     for given, want in ((f"{tmp_path}/a/b.py", "a/b.py"), ("./a//b.py", "a/b.py"), ("a/../../x", None), ("/etc/passwd", None),
                         (str(tmp_path), None), ("", None), (None, None), ("a\0b", None)):
         assert relative_path(tmp_path, given) == want
+
+
+def push(git_remote, tmp_path, files):
+    seed = tmp_path / "guide"
+    sh(tmp_path, "git", "clone", "-q", str(git_remote), str(seed))
+    for name, text in files.items():
+        (seed / name).parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, Path):
+            (seed / name).symlink_to(text)
+        else:
+            (seed / name).write_text(text)
+    sh(seed, "git", "add", "-A")
+    sh(seed, "git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "guide")
+    sh(seed, "git", "push", "-q", "origin", "HEAD:main")
+
+
+@pytest.mark.parametrize("files,want", [
+    ({"CLAUDE.md": "root", "AGENTS.md": "agents"}, ("CLAUDE.md", "root")),
+    ({".claude/CLAUDE.md": "dot"}, (".claude/CLAUDE.md", "dot")),
+    ({"CLAUDE.md": Path("AGENTS.md"), "AGENTS.md": "agents"}, ("AGENTS.md", "agents")),
+    ({"CLAUDE.md": " \n"}, None),
+])
+async def test_guidance_comes_from_the_base_commit_only(workspace, project, task, git_remote, tmp_path, files, want):
+    push(git_remote, tmp_path, files)
+    task.base_commit = (await workspace.prepare_clone(project, task)).base_commit
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        (workspace.clone_path(project, task) / name).unlink(missing_ok=True)
+        (workspace.clone_path(project, task) / name).write_text("planted by an agent")
+    assert await workspace.guidance(project, task) == want
+
+
+async def test_long_guidance_is_cut_visibly(workspace, project, task, git_remote, tmp_path):
+    push(git_remote, tmp_path, {"CLAUDE.md": "я" * 100_000})
+    task.base_commit = (await workspace.prepare_clone(project, task)).base_commit
+    _, text = await workspace.guidance(project, task)
+    assert len(text.encode()) < 70_000 and "CLAUDE.md is longer" in text

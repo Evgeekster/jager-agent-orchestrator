@@ -25,6 +25,7 @@ _READY_SHIM = f'echo ready >&{READY_FD}; exec {READY_FD}>&-; exec "$@"'
 
 _ROOT_DIRS = ("bin", "sbin", "lib", "lib32", "lib64", "libx32")
 _ETC = (
+    "fonts",
     "alternatives", "ca-certificates", "ca-certificates.conf", "crypto-policies", "debian_version", "gai.conf",
     "host.conf", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "locale.alias", "localtime", "magic", "magic.mime",
     "mime.types", "os-release", "pki", "protocols", "services", "ssl", "terminfo", "timezone",
@@ -142,7 +143,8 @@ def build(spec: SandboxSpec, *, protected: Sequence[Path] = ()) -> Command:
     argv += _system_mounts()
     for i, (dest, _) in enumerate(files):
         argv += ["--perms", "0644", "--ro-bind-data", f"{{fd:{i}}}", dest]
-    argv += ["--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--tmpfs", "/tmp", "--dir", HOME]
+    argv += ["--proc", "/proc", "--dev", "/dev", "--perms", "1777", "--tmpfs", "/tmp", "--perms", "1777", "--tmpfs", "/var/tmp",
+             "--dir", HOME]
 
     path_dirs: list[str] = []
     mounted: list[Path] = [Path("/usr")]
@@ -156,9 +158,8 @@ def build(spec: SandboxSpec, *, protected: Sequence[Path] = ()) -> Command:
         path = Path(raw).expanduser()
         show(real, real)
         show(real, path)
-        directory = str(path if real.is_dir() else path.parent)
-        if directory not in path_dirs:
-            path_dirs.append(directory)
+        found = [path / "bin", path] if (real / "bin").is_dir() else [path if real.is_dir() else path.parent]
+        path_dirs += [str(d) for d in found if str(d) not in path_dirs]
     for bind in spec.ro_binds:
         argv += ["--ro-bind", str(bind), str(bind)]
     for bind in spec.rw_binds:
@@ -167,7 +168,9 @@ def build(spec: SandboxSpec, *, protected: Sequence[Path] = ()) -> Command:
     argv += ["--ro-bind" if spec.profile is Profile.review else "--bind", str(clone), str(clone)]
     if spec.profile is not Profile.git:
         argv += ["--ro-bind", str(git_dir), str(git_dir)]
-    argv += ["--chdir", str(clone), "--", SH, "-c", _READY_SHIM, "sh", *spec.argv]
+    if spec.cwd is not None:
+        argv += ["--dir", str(spec.cwd)]
+    argv += ["--chdir", str(spec.cwd or clone), "--", SH, "-c", _READY_SHIM, "sh", *spec.argv]
 
     env = {
         "PATH": ":".join([*path_dirs, SYSTEM_PATH]), "HOME": HOME, "USER": "sandbox", "LOGNAME": "sandbox",
