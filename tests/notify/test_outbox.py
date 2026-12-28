@@ -34,3 +34,14 @@ async def test_no_notifier_leaves_message(db, task):
 
     assert await OutboxDispatcher(db, pick).run_once() == 0
     assert len(seen) == 1 and len(db.pending_outbox(10)) == 1
+
+
+async def test_stuck_rows_do_not_starve_later_ones(db, task):
+    for i in range(120):
+        db.enqueue(task.id, "stuck", f"stuck{i}")
+    db.enqueue(task.id, "ok", "deliver me")
+    n = FakeNotifier()
+    d = OutboxDispatcher(db, lambda m: n if m.event == "ok" else None)
+    assert await d.run_once() == 1
+    assert n.sent == ["deliver me"]
+    assert len(db.pending_outbox(500)) == 120

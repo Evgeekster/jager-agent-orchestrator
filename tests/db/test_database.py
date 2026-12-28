@@ -340,3 +340,39 @@ def test_outbox(db, task):
     db.mark_sent(p[0].id)
     assert [m.text for m in db.pending_outbox(10)] == ["two", "three"]
     assert db._conn.execute("select sent_at from outbox where id=?", (p[0].id,)).fetchone()[0].endswith("+00:00")
+
+
+def test_finish_step_only_for_running_attempt(db, task):
+    a = db.start_attempt(task.id, Step.DEV, None)
+    db.interrupt_attempt(a.id)
+    with pytest.raises(ValueError):
+        finish(db, task, a)
+    assert db.get_attempt(a.id).status.value == "interrupted"
+    assert db.get_task(task.id).cost_usd == 0.0
+    b = db.start_attempt(task.id, Step.REVIEW, None)
+    tr = Transition(new_state=TaskState.BLOCKED, returns=0, crashes=3, blocked_reason="r",
+                    blocked_step=Step.DEV, events=["blocked"])
+    fs = [FindingIn(severity=Severity.low, title="x", scenario="s")]
+    finish(db, task, b, Outcome.fail, fs, tr)
+    with pytest.raises(ValueError):
+        finish(db, task, b, Outcome.fail, fs, tr)
+    assert db.get_task(task.id).cost_usd == 0.25
+    assert len(db.list_findings(task.id)) == 1 and len(db.pending_outbox(10)) == 1
+
+
+def test_log_cap_concurrent_threads(db, task):
+    import threading
+
+    a = db.start_attempt(task.id, Step.DEV, None)
+    chunk = "x" * 100_000
+
+    def work():
+        for _ in range(40):
+            db.append_log(a.id, LogStream.stdout, chunk)
+
+    ts = [threading.Thread(target=work) for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    lines = db.read_log(a.id, 0, 1000)
+    sys_idx = [i for i, x in enumerate(lines) if x.stream == LogStream.system]
+    assert len(sys_idx) == 1 and sys_idx[0] == len(lines) - 1

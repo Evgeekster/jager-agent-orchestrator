@@ -350,9 +350,11 @@ class Database:
     ) -> Task:
         """Finish an attempt, store findings, move the task and enqueue notifications atomically."""
         with self._tx() as c:
-            att = c.execute("SELECT task_id FROM attempts WHERE id=?", (attempt_id,)).fetchone()
+            att = c.execute("SELECT task_id, status FROM attempts WHERE id=?", (attempt_id,)).fetchone()
             if att is None:
                 raise KeyError(attempt_id)
+            if att["status"] != AttemptStatus.running.value:
+                raise ValueError(f"attempt {attempt_id} is {att['status']}, not running")
             task_id = att["task_id"]
             c.execute(
                 "UPDATE attempts SET status=?, outcome=?, summary=?, cost_usd=?, finished_at=? WHERE id=?",
@@ -478,10 +480,10 @@ class Database:
                 "INSERT INTO logs(attempt_id, seq, ts, stream, text) VALUES (?,?,?,?,?)",
                 (attempt_id, seq, _iso(ts), stream.value, text),
             )
-        st[0] += size
-        if truncating:
-            st[1] = True
-            return None
+            st[0] += size
+            if truncating:
+                st[1] = True
+                return None
         return LogLine(attempt_id=attempt_id, seq=seq, ts=ts, stream=stream, text=text)
 
     def read_log(self, attempt_id: int, from_seq: int, limit: int) -> list[LogLine]:
@@ -511,8 +513,10 @@ class Database:
         with self._tx() as c:
             self._insert_outbox(c, task_id, event, text)
 
-    def pending_outbox(self, limit: int) -> list[OutboxMessage]:
-        rows = self._all("SELECT * FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT ?", (limit,))
+    def pending_outbox(self, limit: int, after_id: int = 0) -> list[OutboxMessage]:
+        rows = self._all(
+            "SELECT * FROM outbox WHERE sent_at IS NULL AND id>? ORDER BY id LIMIT ?", (after_id, limit)
+        )
         return [OutboxMessage.model_validate(dict(r)) for r in rows]
 
     def mark_sent(self, message_id: int) -> None:

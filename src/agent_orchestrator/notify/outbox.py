@@ -18,7 +18,15 @@ class OutboxDispatcher:
 
     async def run_once(self) -> int:
         sent = 0
-        for msg in self._db.pending_outbox(BATCH):
+        after = 0
+        while batch := self._db.pending_outbox(BATCH, after):
+            sent += await self._send_batch(batch)
+            after = batch[-1].id  # type: ignore[assignment]
+        return sent
+
+    async def _send_batch(self, batch: list[OutboxMessage]) -> int:
+        sent = 0
+        for msg in batch:
             try:
                 notifier = self._notifier_for(msg)
                 if notifier is None:
