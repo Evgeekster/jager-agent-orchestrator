@@ -28,6 +28,8 @@ CALL_TIMEOUT_S = 60.0
 GONE_TIMEOUT_S = 40.0  # a stopping service may first wait for its running step
 LOG_BATCH = 500
 LOG_FLUSH_S = 0.06
+LOG_TAIL_BYTES = 8000
+SERVICE_STOPPING = "service_stopping"  # the service goes down on purpose; a service that lacks it says nothing
 
 
 class Link(StrEnum):
@@ -36,7 +38,7 @@ class Link(StrEnum):
     offline = "offline"  # retrying by itself
     failed = "failed"  # gave up starting the service; still notices one started by someone else
     mismatch = "mismatch"
-    stopped = "stopped"  # the user stopped it here: never restarted on our own
+    stopped = "stopped"  # stopped on purpose: never restarted on our own, but noticed when it is back
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,11 @@ async def probe(path: Path) -> dict[str, Any] | None:
 
 async def raw_stop(path: Path, force: bool) -> None:
     """`service.stop` for a service of another protocol version, which ApiClient refuses to talk to."""
+    async with asyncio.timeout(CALL_TIMEOUT_S):
+        await _raw_stop(path, force)
+
+
+async def _raw_stop(path: Path, force: bool) -> None:
     reader, writer = await asyncio.open_unix_connection(str(path), limit=p.MAX_REPLY_BYTES)
     try:
         await _hello(reader)
@@ -118,6 +125,8 @@ class Session:
         self._gave_up = False
         self._stopped = False
         self._restarting = False
+        self._leaving: tuple[int, int] | None = None  # the socket of the service that was told to stop
+        self._leave_by = 0.0
         self._wake = asyncio.Event()
 
     # ---- the loop ----
@@ -130,7 +139,10 @@ class Session:
                 self._client = client
                 self._set(LinkState(Link.online, service_version=client.service_version))
                 async for event in client.events():
-                    self._on_event(event)
+                    if event.event == SERVICE_STOPPING:
+                        self._expect_stop()
+                    else:
+                        self._on_event(event)
                 self._client = None
                 await client.close()
                 if not self._stopped:
@@ -155,7 +167,13 @@ class Session:
         async with asyncio.timeout(CONNECT_TIMEOUT_S):
             await client.connect()
             try:
-                await client.call(p.SUBSCRIBE, events=[p.TASK_CHANGED, p.ATTEMPT_CHANGED])
+                events = [p.TASK_CHANGED, p.ATTEMPT_CHANGED]
+                try:
+                    await client.call(p.SUBSCRIBE, events=[*events, SERVICE_STOPPING])
+                except p.ApiError as exc:
+                    if exc.code != p.VALIDATION_ERROR:
+                        raise
+                    await client.call(p.SUBSCRIBE, events=events)  # an older service: refuses names it does not know
             except BaseException:
                 await client.close()
                 raise
@@ -165,8 +183,13 @@ class Session:
         while True:
             detail = ""
             if self._stopped:
-                self._set(LinkState(Link.stopped, "Служба остановлена. Агенты не работают."))
-                await self._pause(None)
+                self._set(LinkState(Link.stopped, "Служба остановлена. Агенты не работают." + (
+                    "" if self.autostart else " Запустите её там, где запускали: приложение подключится само.")))
+                await self._pause(self._retry_s)
+                if self._stopped and (client := await self._returned()) is not None:
+                    # The old service, still there long after it was told to stop: its end stays a deliberate one.
+                    self._stopped = self._socket_id() == self._leaving
+                    return client
                 continue
             if self._restarting:
                 await self._relaunch()
@@ -196,10 +219,51 @@ class Session:
                 await self._pause(self._retry_s)
             elif not self._may_launch():
                 self._gave_up = True
-                self._set(LinkState(Link.failed, "Служба падает: три перезапуска за пять минут не помогли."))
+                self._set(LinkState(Link.failed, "Служба падает: три перезапуска за пять минут не помогли.",
+                                    log_tail=await asyncio.to_thread(self._log_tail)))
             else:
                 self._set(LinkState(Link.connecting, "Запускаю службу…"))
                 await self._start_service()
+
+    def _expect_stop(self) -> None:
+        """The service said it goes down on purpose."""
+        if not self._restarting:
+            self._stopped = True
+            self._note_leaving()
+
+    def _note_leaving(self) -> None:
+        self._leaving, self._leave_by = self._socket_id(), self._clock() + GONE_TIMEOUT_S
+
+    def _socket_id(self) -> tuple[int, int] | None:
+        """Every service makes a socket file of its own, which tells a new service from one still going down."""
+        try:
+            found = self.path.stat()
+        except OSError:
+            return None
+        return found.st_ino, found.st_mtime_ns
+
+    async def _returned(self) -> ApiClient | None:
+        """After a deliberate stop: a connection to a service somebody else has started since, never launching one."""
+        if (now := self._socket_id()) is None or (now == self._leaving and self._clock() < self._leave_by):
+            return None
+        try:
+            return await self._open()
+        except ProtocolMismatch:
+            self._stopped = False  # it is back in another version: the loop says so
+        except (OSError, TimeoutError, p.ApiError):
+            pass
+        return None
+
+    def _log_tail(self) -> str:
+        """The end of the service's own log, for when it dies without a word."""
+        try:
+            with open(self.paths.log_file, "rb") as f:
+                size = f.seek(0, 2)
+                f.seek(max(size - LOG_TAIL_BYTES, 0))
+                text = f.read(LOG_TAIL_BYTES).decode(errors="replace")
+        except OSError:
+            return ""
+        return text.partition("\n")[2] if size > LOG_TAIL_BYTES else text
 
     async def _probe(self) -> dict[str, Any] | None:
         try:
@@ -226,11 +290,13 @@ class Session:
             self.path = await self._launch(self.paths)
             return True
         except LaunchError as exc:
-            state = LinkState(Link.failed, f"Служба не запустилась: {exc}", log_tail=exc.log_tail)
+            state = LinkState(Link.failed, f"Служба не запустилась: {exc}",
+                              log_tail=exc.log_tail or await asyncio.to_thread(self._log_tail))
         except NotImplementedError:
             state = LinkState(Link.failed, "Эта сборка ещё не умеет запускать службу сама. Запустите её вручную.")
         except Exception as exc:  # a launcher bug must not kill the connection loop
-            state = LinkState(Link.failed, f"Служба не запустилась: {exc or type(exc).__name__}")
+            state = LinkState(Link.failed, f"Служба не запустилась: {str(exc) or type(exc).__name__}",
+                              log_tail=await asyncio.to_thread(self._log_tail))
         self._gave_up = True
         self._set(state)
         return False
@@ -239,7 +305,7 @@ class Session:
         """A restart the user asked for: wait until the old service is gone, then start a new one."""
         self._set(LinkState(Link.connecting, "Перезапускаю службу…"))
         deadline = self._clock() + GONE_TIMEOUT_S
-        while self._clock() < deadline:
+        while self._clock() < deadline and self._restarting:
             try:
                 async with asyncio.timeout(CONNECT_TIMEOUT_S):
                     await probe(self.path)
@@ -248,6 +314,8 @@ class Session:
             except OSError:
                 break
             await asyncio.sleep(0.1)
+        if not self._restarting:
+            return  # the service refused to stop after all
         self._restarting = False
         for _ in range(2):  # the socket closes a moment before the process releases its lock
             if await self._start_service():
@@ -280,15 +348,18 @@ class Session:
         await self._stop(force, restart=True)
 
     async def _stop(self, force: bool, restart: bool) -> None:
-        # Set before the request: the connection may drop before the reply is handled here.
-        self._stopped, self._restarting = not restart, restart
+        self._note_leaving()
         try:
             if self._client is not None:
+                # Set before the request: the connection may drop before the reply is handled here.
+                self._stopped, self._restarting = not restart, restart
                 await self.call(p.SERVICE_STOP, force=force)
-            elif self.state.link == Link.mismatch:
-                await raw_stop(self.path, force)
+            else:  # another version, or nothing at all: until it agrees, the loop must not take it for gone
+                with contextlib.suppress(FileNotFoundError):
+                    await raw_stop(self.path, force)
+                self._stopped, self._restarting = not restart, restart
         except ConnectionError:
-            pass  # it went down before the reply arrived
+            self._stopped, self._restarting = not restart, restart  # it went down before the reply arrived
         except TimeoutError:
             self._stopped = self._restarting = False  # still there: if it crashes later, it must be restarted
             raise

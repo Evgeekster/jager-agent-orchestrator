@@ -199,3 +199,120 @@ async def test_a_stop_that_times_out_is_reported_and_leaves_restarting_on(paths,
             await s.stop(force=True)
         await asyncio.to_thread(host.down)
         await until(lambda: host.starts == 2 and s.state.link == Link.online)
+
+
+# ---- a stop announced by the service, a stop that is refused late ----
+
+@pytest.fixture
+def announcing(monkeypatch):
+    """A server that knows the event, whether or not this checkout's does."""
+    from typing import Literal
+
+    from pydantic import BaseModel
+
+    from agent_orchestrator.api import server
+
+    class Subscribe(BaseModel):
+        events: list[Literal["task_changed", "attempt_changed", "log", "service_stopping"]] | None = None
+
+    monkeypatch.setattr(server, "_Subscribe", Subscribe)
+
+
+async def test_an_announced_stop_is_not_undone_but_a_new_service_is_noticed(paths, host, announcing):
+    async with running(paths, launch=host.launch) as s:
+        await until(lambda: s.state.link == Link.online)
+        host.do(host.fake.bus.publish, "service_stopping", {})
+        await asyncio.sleep(0.1)
+        await asyncio.to_thread(host.down)
+        await until(lambda: s.state.link == Link.stopped)
+        await asyncio.sleep(0.2)
+        assert host.starts == 1 and not any(e.event == "service_stopping" for e in s.seen)
+        await asyncio.to_thread(host.up)
+        await until(lambda: s.state.link == Link.online)
+        await asyncio.to_thread(host.down)  # this one crashed: it is started again
+        await until(lambda: host.starts == 3 and s.state.link == Link.online)
+
+
+async def test_a_service_that_refuses_unknown_events_still_gets_its_subscription(paths, host, monkeypatch):
+    from typing import Literal
+
+    from pydantic import BaseModel
+
+    from agent_orchestrator.api import server
+
+    class Subscribe(BaseModel):
+        events: list[Literal["task_changed", "attempt_changed", "log"]] | None = None
+
+    monkeypatch.setattr(server, "_Subscribe", Subscribe)
+    async with running(paths, launch=host.launch) as s:
+        await until(lambda: s.state.link == Link.online)
+        await s.call(p.TASK_RETRY, task_id=3)
+        await until(lambda: s.seen)
+
+
+async def test_the_service_still_going_down_is_not_taken_for_a_new_one(paths, host):
+    async with running(paths, launch=host.launch) as s:
+        await until(lambda: s.state.link == Link.online)
+        await s.stop(force=True)
+        await s._client.close()  # the connection goes first, the socket lives on
+        await until(lambda: s.state.link == Link.stopped)
+        await asyncio.sleep(0.2)
+        assert s.state.link == Link.stopped
+        await asyncio.to_thread(host.down)
+        await asyncio.sleep(0.1)
+        assert host.starts == 1 and s.state.link == Link.stopped
+
+
+async def test_a_service_that_takes_ages_to_stop_is_shown_but_not_restarted(paths, host):
+    now = [0.0]
+    async with running(paths, launch=host.launch, clock=lambda: now[0]) as s:
+        await until(lambda: s.state.link == Link.online)
+        await s.stop(force=True)
+        await s._client.close()
+        await until(lambda: s.state.link == Link.stopped)
+        now[0] += 1000
+        await until(lambda: s.state.link == Link.online)  # it is there, whatever it was told
+        await asyncio.to_thread(host.down)
+        await until(lambda: s.state.link == Link.stopped)
+        await asyncio.sleep(0.1)
+        assert host.starts == 1
+
+
+@pytest.fixture
+def other_version(monkeypatch):
+    monkeypatch.setattr(p, "hello_event", lambda v: p.Event(event=p.HELLO, data={"protocol": 1, "service_version": "0.0.9"}))
+
+
+async def test_a_late_refusal_of_another_version_leaves_everything_as_it_was(paths, host, other_version, monkeypatch):
+    real, calls = host.fake.stop_service, []
+
+    async def stop_service(force):
+        calls.append(force)
+        await asyncio.sleep(0.3)  # longer than the loop's pause
+        await real(force)
+
+    monkeypatch.setattr(host.fake, "stop_service", stop_service)
+    await asyncio.to_thread(host.up)
+    async with running(paths, launch=must_not_launch) as s:
+        await until(lambda: s.state.link == Link.mismatch)
+        with pytest.raises(p.ApiError):
+            await s.restart()
+        assert s.state.link == Link.mismatch
+        await s.stop(force=True)
+        assert calls == [False, True] and host.fake.stopped.is_set()
+
+
+async def test_another_version_that_never_answers_a_stop_is_given_up_on(paths, host, other_version, monkeypatch):
+    from agent_orchestrator.app import session
+
+    async def never(force):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(session, "CALL_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(host.fake, "stop_service", never)
+    await asyncio.to_thread(host.up)
+    async with running(paths, launch=must_not_launch) as s:
+        await until(lambda: s.state.link == Link.mismatch)
+        with pytest.raises(TimeoutError):
+            await s.stop()
+        assert not s._stopped and s.state.link == Link.mismatch
