@@ -1,0 +1,249 @@
+"""The step loop: picks the next step from the transition table, runs it, survives stop and crash."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+
+from agent_orchestrator.api.protocol import ATTEMPT_CHANGED, LOG, TASK_CHANGED, ApiError
+from agent_orchestrator.db import Database
+from agent_orchestrator.models import (
+    Attempt,
+    FindingStatus,
+    LogStream,
+    Outcome,
+    Role,
+    Step,
+    StepResult,
+    Task,
+    TaskState,
+    decide,
+    first_step,
+    retry_blocked,
+)
+
+from .events import EventBus
+from .executors import StepContext, StepExecutor
+
+log = logging.getLogger(__name__)
+
+AGENTLESS_TIMEOUT_S = 1800
+ROLE_FOR_STEP: dict[Step, Role | None] = {
+    Step.DEV: Role.dev,
+    Step.REVIEW: Role.reviewer,
+    Step.TESTS: Role.tester,
+    Step.QA: Role.qa,
+    Step.CHECKS: None,
+    Step.PUBLISH: None,
+}
+
+
+def role_for(step: Step) -> Role | None:
+    return ROLE_FOR_STEP[step]
+
+
+@dataclass
+class _Running:
+    task_id: int
+    work: asyncio.Task[StepResult]
+    stopped: bool = False
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class Engine:
+    def __init__(
+        self,
+        db: Database,
+        executors: dict[Step, StepExecutor],
+        bus: EventBus,
+        *,
+        poll_interval: float = 1.0,
+        agentless_timeout_s: float = AGENTLESS_TIMEOUT_S,
+        on_recover: Callable[[Task], Awaitable[None] | None] | None = None,
+    ) -> None:
+        self.db = db
+        self.executors = executors
+        self.bus = bus
+        self.poll_interval = poll_interval
+        self.agentless_timeout_s = agentless_timeout_s
+        self.on_recover = on_recover
+        self._lock = asyncio.Lock()  # one step at a time
+        self._running: _Running | None = None
+
+    # ---- loop ----
+
+    async def run_forever(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                task = self.db.next_runnable_task()
+                if task is not None:
+                    await self.run_one_step(task)
+                    continue
+            except Exception:
+                log.exception("engine step failed")
+            try:
+                await asyncio.wait_for(stop_event.wait(), self.poll_interval)
+            except TimeoutError:
+                pass
+
+    async def run_one_step(self, task: Task) -> Task:
+        async with self._lock:
+            task = self.db.get_task(task.id) or task  # type: ignore[arg-type]
+            if task.state in (TaskState.HUMAN, TaskState.BLOCKED):
+                raise ApiError("invalid_state", f"task {task.id} is {task.state}, nothing to run")
+            project = self.db.get_project(task.project_id)
+            if project is None:
+                raise ApiError("not_found", f"project {task.project_id} not found")
+            if task.state == TaskState.QUEUED:
+                task = self.db.update_task(task.id, state=first_step(project.enabled_steps))
+                self._publish_task(task)
+                return task
+            return await self._run_step(task, project)
+
+    # ---- one step ----
+
+    async def _run_step(self, task: Task, project) -> Task:
+        step = Step(task.state.value)
+        role = role_for(step)
+        agent = self.db.active_agent(project.id, role) if role else None
+        attempt = self.db.start_attempt(task.id, step, agent)
+        self._publish_attempt(attempt)
+
+        async def on_line(stream: LogStream, text: str) -> None:
+            line = self.db.append_log(attempt.id, stream, text)
+            if line is not None:
+                self.bus.publish(LOG, line)
+
+        if role is not None and agent is None:
+            error = f"нет активного агента роли {role.value}"
+            await on_line(LogStream.system, error)
+            return self._finish(task, project, attempt, StepResult(outcome=Outcome.crash, error=error))
+
+        ctx = StepContext(
+            project=project,
+            task=task,
+            attempt=attempt,
+            checks=self.db.list_checks(project.id),
+            agent=agent,
+            findings=self.db.list_findings(task.id, FindingStatus.open),
+            log=on_line,
+        )
+        timeout = float(agent.timeout_s) if agent else self.agentless_timeout_s
+        running = _Running(task.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
+        self._running = running
+        try:
+            try:
+                result = await running.work
+            except asyncio.CancelledError:
+                if not running.stopped:  # the engine itself is being cancelled (shutdown)
+                    running.work.cancel()
+                    self.db.interrupt_attempt(attempt.id)
+                    raise
+                self.db.interrupt_attempt(attempt.id)
+                self._publish_attempt(self.db.get_attempt(attempt.id))
+                task = self.db.get_task(task.id)
+                self._publish_task(task)
+                return task
+            return self._finish(task, project, attempt, result)
+        finally:
+            self._running = None
+            running.done.set()
+
+    async def _execute(self, step: Step, ctx: StepContext, timeout: float) -> StepResult:
+        executor = self.executors.get(step)
+        if executor is None:
+            return StepResult(outcome=Outcome.crash, error=f"нет исполнителя шага {step.value}")
+        try:
+            async with asyncio.timeout(timeout):
+                return await executor.execute(ctx)
+        except TimeoutError:
+            return StepResult(outcome=Outcome.crash, error=f"таймаут шага {step.value} ({timeout:g} с)")
+        except Exception as exc:
+            log.exception("step %s crashed", step)
+            return StepResult(outcome=Outcome.crash, error=f"{type(exc).__name__}: {exc}")
+
+    def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
+        step = Step(task.state.value)
+        transition = decide(
+            task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings
+        )
+        updates = {}
+        if result.head_commit:
+            updates["head_commit"] = result.head_commit
+        if result.pr_url:
+            updates["pr_url"] = result.pr_url
+        task = self.db.finish_step(attempt.id, result, transition, updates)
+        self._publish_attempt(self.db.get_attempt(attempt.id))
+        self._publish_task(task)
+        return task
+
+    # ---- control ----
+
+    def _get(self, task_id: int) -> Task:
+        task = self.db.get_task(task_id)
+        if task is None:
+            raise ApiError("not_found", f"task {task_id} not found")
+        return task
+
+    async def stop_task(self, task_id: int) -> Task:
+        task = self._get(task_id)
+        if task.state in (TaskState.HUMAN, TaskState.BLOCKED):
+            raise ApiError("invalid_state", f"cannot stop a task in {task.state}")
+        self.db.update_task(task_id, paused=True)
+        running = self._running
+        if running is not None and running.task_id == task_id:
+            running.stopped = True
+            running.work.cancel()
+            await running.done.wait()
+        task = self._get(task_id)
+        self._publish_task(task)
+        return task
+
+    async def resume_task(self, task_id: int) -> Task:
+        task = self._get(task_id)
+        if not task.paused:
+            raise ApiError("invalid_state", f"task {task_id} is not paused")
+        task = self.db.update_task(task_id, paused=False)
+        self._publish_task(task)
+        return task
+
+    async def retry_task(self, task_id: int) -> Task:
+        task = self._get(task_id)
+        if task.state != TaskState.BLOCKED:
+            raise ApiError("invalid_state", f"task {task_id} is {task.state}, not BLOCKED")
+        t = retry_blocked(task)
+        task = self.db.update_task(
+            task_id,
+            state=t.new_state,
+            returns=t.returns,
+            crashes=t.crashes,
+            blocked_reason=None,
+            blocked_step=None,
+            paused=False,
+        )
+        self._publish_task(task)
+        return task
+
+    async def recover(self) -> None:
+        """At startup: attempts left `running` by a dead process become interrupted; the step re-runs."""
+        for attempt in self.db.running_attempts():
+            self.db.interrupt_attempt(attempt.id)
+            self._publish_attempt(self.db.get_attempt(attempt.id))
+            task = self._get(attempt.task_id)
+            if self.on_recover is not None:
+                res = self.on_recover(task)
+                if inspect.isawaitable(res):
+                    await res
+            self._publish_task(task)
+
+    # ---- events ----
+
+    def _publish_task(self, task: Task) -> None:
+        self.bus.publish(TASK_CHANGED, task)
+
+    def _publish_attempt(self, attempt: Attempt | None) -> None:
+        if attempt is not None:
+            self.bus.publish(ATTEMPT_CHANGED, attempt)
