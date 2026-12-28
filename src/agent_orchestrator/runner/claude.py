@@ -12,8 +12,11 @@ from collections import deque
 from agent_orchestrator.models import Config, LogStream, Role
 from agent_orchestrator.runner.base import LineCallback, RunRequest, RunResult
 
-# Never available to read-only roles (reviewer, security), whatever their configuration says.
-WRITE_TOOLS = ("Edit", "Write", "NotebookEdit", "Bash")
+# Read-only roles (reviewer, security) get an allowlist of built-in tools, whatever their configuration says,
+# and the write tools are denied explicitly as well.
+READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
+WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
+KILL_GRACE_S = 5.0
 SECRET_ENV = ("AO_GITHUB_TOKEN", "AO_TELEGRAM_TOKEN")
 STREAM_LIMIT = 64 * 1024 * 1024  # a single stream-json line (e.g. a big tool result) can be large
 TOOL_RESULT_MAX = 500
@@ -29,10 +32,11 @@ def _tool_name(spec: str) -> str:
 def build_tool_args(request: RunRequest) -> list[str]:
     allowed = list(request.snapshot.allowed_tools)
     disallowed = list(request.snapshot.disallowed_tools)
-    if request.snapshot.role.read_only:
-        allowed = [t for t in allowed if _tool_name(t) not in WRITE_TOOLS]
-        disallowed += [t for t in WRITE_TOOLS if t not in disallowed]
     args: list[str] = []
+    if request.snapshot.role.read_only:
+        allowed = [t for t in allowed if _tool_name(t) in READ_ONLY_TOOLS]
+        disallowed += [t for t in WRITE_TOOLS if t not in disallowed]
+        args += ["--tools", ",".join(READ_ONLY_TOOLS)]
     # One comma-joined value: the flags are variadic and would otherwise swallow later arguments.
     if allowed:
         args += ["--allowed-tools", ",".join(allowed)]
@@ -42,9 +46,12 @@ def build_tool_args(request: RunRequest) -> list[str]:
 
 
 def build_argv(config: Config, request: RunRequest) -> list[str]:
+    """The prompt is not in argv: it goes through stdin (argv size limit, /proc visibility)."""
     snap = request.snapshot
+    # sudo's env_reset drops our environment, so under run_as the extra variables travel via `env`.
+    env_prefix = ["env", *(f"{k}={v}" for k, v in request.extra_env.items())] if config.run_as and request.extra_env else []
     argv = [
-        *config.run_as, config.claude_bin, "-p", request.prompt,
+        *config.run_as, *env_prefix, config.claude_bin, "-p",
         "--output-format", "stream-json", "--verbose",
         "--model", snap.model,
         "--setting-sources", "user",
@@ -137,23 +144,35 @@ class StreamParser:
 
 
 class ClaudeCodeRunner:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, kill_grace_s: float = KILL_GRACE_S) -> None:
         self._config = config
+        self._grace = kill_grace_s
 
     async def run(self, request: RunRequest, on_line: LineCallback) -> RunResult:
         argv = build_argv(self._config, request)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=request.cwd,
-            env=build_env(request.extra_env),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            limit=STREAM_LIMIT,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=request.cwd,
+                env=build_env(request.extra_env),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                limit=STREAM_LIMIT,
+            )
+        except OSError as e:
+            return RunResult(exit_code=None, error=f"failed to start {argv[0]}: {e}")
         parser = StreamParser()
         stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL)
+
+        async def feed_stdin() -> None:
+            try:
+                proc.stdin.write(request.prompt.encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the child exited without reading its prompt; its exit status says why
 
         async def pump(stream: asyncio.StreamReader, kind: LogStream) -> None:
             async for raw in stream:
@@ -168,23 +187,25 @@ class ClaudeCodeRunner:
                     await on_line(kind, text)
 
         async def drive() -> int:
-            await asyncio.gather(pump(proc.stdout, LogStream.stdout), pump(proc.stderr, LogStream.stderr))
+            await asyncio.gather(feed_stdin(), pump(proc.stdout, LogStream.stdout), pump(proc.stderr, LogStream.stderr))
             return await proc.wait()
 
         task = asyncio.ensure_future(drive())
         timed_out = False
+        problems: list[str] = []
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=request.snapshot.timeout_s)
         except TimeoutError:
             timed_out = True
         except BaseException:
-            self._kill(proc)
+            with contextlib.suppress(Exception):
+                await self._terminate(proc, on_line)
             task.cancel()
             with contextlib.suppress(BaseException):
                 await task
             raise
         if timed_out:
-            self._kill(proc)
+            problems = await self._terminate(proc, on_line)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(task, timeout=5)
             task.cancel()
@@ -200,12 +221,49 @@ class ClaudeCodeRunner:
             error = f"claude reported an error: {parser.result_text}"
         elif not parser.seen_result:
             error = "claude exited without a result line"
+        if problems:
+            error = "; ".join(filter(None, [error, *problems]))
         return RunResult(
             exit_code=exit_code, result_text=parser.result_text, structured=parser.structured,
             cost_usd=parser.cost_usd, timed_out=timed_out, error=error,
         )
 
-    @staticmethod
-    def _kill(proc: asyncio.subprocess.Process) -> None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+    async def _terminate(self, proc: asyncio.subprocess.Process, on_line: LineCallback) -> list[str]:
+        """SIGTERM, grace, then KILL; every signal is scoped to the child's own process group."""
+        pgid = proc.pid  # start_new_session=True makes the child its own group leader
+        problems: list[str] = []
+
+        async def problem(msg: str) -> None:
+            problems.append(msg)
+            await on_line(LogStream.system, msg)
+
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError as e:
+            await problem(f"SIGTERM to process group {pgid} failed: {e}")
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=self._grace)
+        if proc.returncode is not None:
+            return problems
+        if self._config.run_as:
+            cmd = [*self._config.run_as, "kill", "-KILL", "--", f"-{pgid}"]
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    *cmd, stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await killer.communicate()
+                if killer.returncode != 0:
+                    detail = err.decode(errors="replace").strip()
+                    await problem(f"{' '.join(cmd)} failed with exit code {killer.returncode}: {detail}")
+            except OSError as e:
+                await problem(f"{' '.join(cmd)} could not run: {e}")
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError as e:
+            await problem(f"SIGKILL to process group {pgid} failed: {e}")
+        return problems

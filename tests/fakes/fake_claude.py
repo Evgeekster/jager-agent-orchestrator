@@ -8,6 +8,7 @@ Output replays the line shapes of the real captures samples/stream_ok.jsonl and 
 import copy
 import json
 import os
+import signal
 import sys
 import time
 import uuid
@@ -190,12 +191,27 @@ def run(scenario):
     return 2
 
 
+def positional_prompt(argv):
+    """The prompt given as the argument after -p, or None when -p is followed by a flag or nothing."""
+    if "-p" in argv:
+        i = argv.index("-p") + 1
+        if i < len(argv) and not argv[i].startswith("-"):
+            return argv[i]
+    return None
+
+
 def main():
     state_dir = os.environ.get("FAKE_CLAUDE_STATE_DIR")
+    if os.environ.get("FAKE_CLAUDE_IGNORE_TERM"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    prompt = positional_prompt(sys.argv[1:])
+    if prompt is None:
+        prompt = sys.stdin.read() if "-p" in sys.argv[1:] else ""
     if state_dir:
         Path(state_dir).mkdir(parents=True, exist_ok=True)
         with open(Path(state_dir) / "argv.jsonl", "a") as f:
             f.write(json.dumps(sys.argv[1:]) + "\n")
+        (Path(state_dir) / "prompt.txt").write_text(prompt)
     scenario = os.environ.get("FAKE_CLAUDE_SCENARIO", "ok")
     if scenario == "sequence":
         scenario = pick_sequence(state_dir)

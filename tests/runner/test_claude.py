@@ -1,6 +1,6 @@
 import json
 import os
-import stat
+import signal
 import time
 from pathlib import Path
 
@@ -48,7 +48,8 @@ async def test_dev_argv(config, fake_claude_env, tmp_path):
     snap = snapshot(allowed=["Read", "Edit", "Bash"], disallowed=["WebFetch"])
     res = await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
-    assert argv[:2] == ["-p", "do the thing"]
+    assert argv[0] == "-p" and "do the thing" not in argv  # prompt goes through stdin
+    assert (state / "prompt.txt").read_text() == "do the thing"
     assert flag_value(argv, "--output-format") == "stream-json"
     assert "--verbose" in argv
     assert flag_value(argv, "--model") == "sonnet"
@@ -64,23 +65,32 @@ async def test_dev_argv(config, fake_claude_env, tmp_path):
 @pytest.mark.parametrize("role", [Role.reviewer, Role.security])
 async def test_read_only_never_gets_write_tools(config, fake_claude_env, tmp_path, role):
     state = fake_claude_env("ok")
-    snap = snapshot(role, allowed=["Read", "Edit", "Write", "NotebookEdit", "Bash", "Bash(git diff:*)", "Grep"])
+    snap = snapshot(role, allowed=["Read", "Edit", "Write", "NotebookEdit", "Bash", "Bash(git diff:*)", "Grep",
+                                   "WebFetch", "mcp__x__write"])
     await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
-    allowed = flag_value(argv, "--allowed-tools").split(",")
+    assert flag_value(argv, "--tools") == "Read,Grep,Glob"
+    assert flag_value(argv, "--allowed-tools").split(",") == ["Read", "Grep"]
     disallowed = flag_value(argv, "--disallowed-tools").split(",")
-    assert allowed == ["Read", "Grep"]
-    for tool in ("Edit", "Write", "NotebookEdit", "Bash"):
+    for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"):
         assert tool in disallowed
 
 
-async def test_read_only_with_no_allowed_left_still_disallows(config, fake_claude_env, tmp_path):
+async def test_read_only_with_no_allowed_left_still_restricted(config, fake_claude_env, tmp_path):
     state = fake_claude_env("ok")
     snap = snapshot(Role.reviewer, allowed=["Bash"], disallowed=["Bash", "WebFetch"])
     await ClaudeCodeRunner(config).run(request(tmp_path, snap), Collector())
     argv = recorded_argv(state)
+    assert flag_value(argv, "--tools") == "Read,Grep,Glob"
     assert "--allowed-tools" not in argv
-    assert flag_value(argv, "--disallowed-tools").split(",") == ["Bash", "WebFetch", "Edit", "Write", "NotebookEdit"]
+    assert flag_value(argv, "--disallowed-tools").split(",") == [
+        "Bash", "WebFetch", "Edit", "Write", "MultiEdit", "NotebookEdit"]
+
+
+async def test_dev_gets_no_tools_flag(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("ok")
+    await ClaudeCodeRunner(config).run(request(tmp_path), Collector())
+    assert "--tools" not in recorded_argv(state)
 
 
 async def test_json_schema_flag(config, fake_claude_env, tmp_path):
@@ -91,15 +101,53 @@ async def test_json_schema_flag(config, fake_claude_env, tmp_path):
     assert res.structured == {"findings": []}
 
 
-async def test_run_as_prefix(config, fake_claude_env, tmp_path):
-    state = fake_claude_env("ok")
+def make_wrapper(tmp_path, log, fail_kill=False):
+    """run_as stand-in: logs "<pid> <argv>" then execs the rest (or fails when asked to run `kill`)."""
     wrapper = tmp_path / "wrap.sh"
-    wrapper.write_text(f'#!/bin/sh\necho wrapped >> {state}/wrap.log\nexec "$@"\n')
-    wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
-    cfg = config.model_copy(update={"run_as": [str(wrapper)]})
-    res = await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
+    fail = 'if [ "$1" = kill ]; then echo "kill refused" >&2; exit 3; fi\n' if fail_kill else ""
+    wrapper.write_text(f'#!/bin/sh\necho "$$ $*" >> {log}\n{fail}exec "$@"\n')
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+async def test_run_as_prefix_and_env_argv(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("ok")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
+    res = await ClaudeCodeRunner(cfg).run(request(tmp_path, extra_env={"AO_X": "1"}), Collector())
     assert res.exit_code == 0
-    assert (state / "wrap.log").read_text() == "wrapped\n"
+    words = log.read_text().split()
+    assert words[1:5] == ["env", "AO_X=1", config.claude_bin, "-p"]
+    assert "do the thing" not in log.read_text()
+    assert (state / "prompt.txt").read_text() == "do the thing"
+
+
+async def test_run_as_without_extra_env_has_no_env_wrapper(config, fake_claude_env, tmp_path):
+    fake_claude_env("ok")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
+    await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
+    assert log.read_text().split()[1:3] == [config.claude_bin, "-p"]
+
+
+async def test_large_prompt_via_stdin(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("ok")
+    big = "x" * 300_000 + "\nend"
+    req = request(tmp_path).model_copy(update={"prompt": big})
+    res = await ClaudeCodeRunner(config).run(req, Collector())
+    assert res.error is None
+    assert (state / "prompt.txt").read_text() == big
+
+
+async def test_missing_binary_is_error_not_exception(config, tmp_path):
+    cfg = config.model_copy(update={"claude_bin": str(tmp_path / "no-such-claude")})
+    res = await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
+    assert res.exit_code is None and res.error and "no-such-claude" in res.error
+
+
+async def test_missing_cwd_is_error_not_exception(config, tmp_path):
+    res = await ClaudeCodeRunner(config).run(request(tmp_path / "gone"), Collector())
+    assert res.exit_code is None and res.error
 
 
 async def test_lines_streamed_in_order_before_process_ends(config, fake_claude_env, tmp_path):
@@ -181,6 +229,40 @@ async def test_timeout_kills_process_group(config, fake_claude_env, tmp_path):
     assert time.monotonic() - start < 10
     assert res.timed_out is True
     assert res.error and "timed out" in res.error
+
+
+async def test_sigterm_ignored_escalates_to_sigkill_after_grace(config, fake_claude_env, tmp_path):
+    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
+    start = time.monotonic()
+    res = await ClaudeCodeRunner(config, kill_grace_s=1.0).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
+    elapsed = time.monotonic() - start
+    assert res.timed_out and res.exit_code == -signal.SIGKILL
+    assert 1.8 < elapsed < 10  # timeout 1s + grace 1s before the KILL
+    assert res.error == "timed out after 1s"
+
+
+async def test_run_as_escalation_runs_scoped_kill_command(config, fake_claude_env, tmp_path):
+    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
+    col = Collector()
+    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
+    assert res.timed_out and res.error == "timed out after 1s"
+    main_line, kill_line = log.read_text().splitlines()
+    pgid = main_line.split()[0]
+    assert kill_line.split()[1:] == ["kill", "-KILL", "--", f"-{pgid}"]
+
+
+async def test_failed_kill_command_is_reported(config, fake_claude_env, tmp_path):
+    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log, fail_kill=True))]})
+    col = Collector()
+    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
+    assert res.timed_out
+    assert "kill refused" in res.error
+    assert any(s is LogStream.system and "kill refused" in t for s, t in col.lines)
+    assert res.exit_code == -signal.SIGKILL  # the orchestrator-side SIGKILL still ran
 
 
 async def test_timeout_kills_grandchildren(config, tmp_path):
