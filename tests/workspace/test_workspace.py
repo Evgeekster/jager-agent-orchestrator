@@ -484,3 +484,10 @@ async def test_cancelled_git_run_kills_and_reaps_its_process(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await work
     assert reaped(pid), "the cancelled git process was left running or unreaped"
+
+
+async def test_git_errors_redact_url_credentials(tmp_path):
+    with pytest.raises(git.GitError) as e:
+        await git.run(["git", "-C", str(tmp_path), "ls-remote", "--", "https://alice:hunter2@127.0.0.1:9/x.git"])
+    msg = str(e.value)
+    assert "hunter2" not in msg and "alice" not in msg and "https://***@127.0.0.1:9/x.git" in msg

@@ -340,3 +340,18 @@ async def test_save_project_rejects_option_like_and_credentialed_remote_urls(svc
             await svc.save_project(Project(name="evil", repo="o/e", remote_url=url), [])
         assert e.value.code == "validation_error" and "secret" not in e.value.message
     assert svc.db.list_projects() == [] and not (tmp_path / "X").exists()
+
+
+async def test_log_cap_comes_from_the_config(cfg, git_remote):
+    s = service_mod.Service(cfg.model_copy(update={"log_cap_bytes": 100}))
+    s.db.migrate()
+    try:
+        project = await setup_project(s, git_remote)
+        task = await add(s, project)
+        attempt = s.db.start_attempt(task.id, Step.CHECKS, None)
+        for _ in range(5):
+            s.db.append_log(attempt.id, LogStream.stdout, "x" * 40)
+        lines = s.db.read_log(attempt.id, 0, 100)
+        assert len(lines) == 3 and lines[-1].stream == LogStream.system  # two lines fit, then the cut marker
+    finally:
+        s.db.close()

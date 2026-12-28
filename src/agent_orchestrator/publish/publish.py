@@ -13,8 +13,11 @@ from .github import GitHostError
 def build_body(task: Task, minor_findings: list[FindingIn]) -> str:
     parts = [task.description, "## Критерии приёмки\n" + "\n".join(f"- {c}" for c in task.acceptance_criteria)]
     if minor_findings:
-        lines = []
+        lines, seen = [], set()
         for f in minor_findings:
+            if (key := (f.file, f.line, f.title)) in seen:  # re-reported in a later review round
+                continue
+            seen.add(key)
             where = f" (`{f.file}:{f.line}`)" if f.file and f.line else f" (`{f.file}`)" if f.file else ""
             lines.append(f"- **{f.severity.value}** {f.title}{where}: {f.scenario}")
         parts.append("## Замечания\n" + "\n".join(lines))

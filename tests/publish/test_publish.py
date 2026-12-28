@@ -145,3 +145,13 @@ async def test_publish_malformed_host_response_is_crash(workspace, project, task
     host = host_with(lambda r: httpx.Response(200, json={"bad": 1}))
     res = await publish(workspace, host, project, task, [])
     assert res.outcome is Outcome.crash and res.error
+
+
+def test_pr_body_lists_a_re_reported_finding_once():
+    from agent_orchestrator.models import Task
+    from agent_orchestrator.publish.publish import build_body
+
+    task = Task(id=1, project_id=1, title="t", description="d", acceptance_criteria=["c"])
+    again = MINOR[0].model_copy(update={"scenario": "сказано другими словами"})
+    body = build_body(task, [MINOR[0], MINOR[1], again, MINOR[1]])
+    assert body.count("Неясное имя") == 1 and body.count("Опечатка") == 1

@@ -8,7 +8,7 @@ import os
 import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -60,6 +60,13 @@ class _ReadLog(BaseModel):
     attempt_id: int
     from_seq: int = Field(default=0, ge=0)
     limit: int = Field(default=p.LOG_READ_DEFAULT_LIMIT, ge=1, le=p.LOG_READ_MAX_LIMIT)
+
+
+SUBSCRIBABLE = (p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG)
+
+
+class _Subscribe(BaseModel):
+    events: list[Literal["task_changed", "attempt_changed", "log"]] | None = None  # None: all of them
 
 
 def _dump(obj: Any) -> Any:
@@ -143,6 +150,7 @@ class ApiServer:
         self._writers.add(writer)
         sub = None
         pump: asyncio.Task[None] | None = None
+        wanted: set[str] = set()  # this connection's event filter; a later subscribe replaces it
         try:
             writer.write(p.encode(p.hello_event(self.service_version)))
             while True:
@@ -159,9 +167,12 @@ class ApiServer:
                     continue
                 request, response = await self._dispatch(line)
                 wants_events = request is not None and request.method == p.SUBSCRIBE and response.error is None
+                if wants_events:
+                    wanted.clear()
+                    wanted.update(response.result["subscribed"])
                 if wants_events and pump is None:
                     sub = self.bus.subscribe()
-                    pump = asyncio.create_task(self._pump(sub, writer))
+                    pump = asyncio.create_task(self._pump(sub, writer, wanted))
                 writer.write(p.encode(response))
                 await writer.drain()
         except (ConnectionError, asyncio.CancelledError):
@@ -176,7 +187,7 @@ class ApiServer:
             self._writers.discard(writer)
             writer.transport.abort()
 
-    async def _pump(self, sub: Any, writer: asyncio.StreamWriter) -> None:
+    async def _pump(self, sub: Any, writer: asyncio.StreamWriter, wanted: set[str]) -> None:
         """Forward bus events; drop the connection as soon as the subscription overflows."""
 
         async def forward() -> None:
@@ -186,6 +197,8 @@ class ApiServer:
                 except SubscriberOverflow:
                     log.warning("api client too slow, disconnecting")
                     return
+                if name not in wanted:
+                    continue
                 payload = data.model_dump(mode="json") if isinstance(data, BaseModel) else dict(data)
                 writer.write(p.encode(p.Event(event=name, data=payload)))
                 await writer.drain()
@@ -218,7 +231,12 @@ class ApiServer:
     async def _respond(self, msg: p.Request) -> p.Response:
         try:
             if msg.method == p.SUBSCRIBE:
-                return p.Response(id=msg.id, result={})
+                try:
+                    events = _Subscribe.model_validate(msg.params).events
+                except ValidationError as exc:
+                    raise p.ApiError(p.VALIDATION_ERROR, _validation_message(exc)) from exc
+                subscribed = sorted(set(SUBSCRIBABLE if events is None else events))
+                return p.Response(id=msg.id, result={"subscribed": subscribed})
             entry = self._handlers.get(msg.method)
             if entry is None:
                 raise p.ApiError(p.UNKNOWN_METHOD, f"unknown method {msg.method!r}")

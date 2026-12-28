@@ -180,7 +180,7 @@ async def follow_log(
         try:
             await client.connect()
             failures = 0
-            await client.call(p.SUBSCRIBE)
+            await client.call(p.SUBSCRIBE, events=[p.LOG, p.ATTEMPT_CHANGED])
             async for line in history(client):
                 yield line
             if stop_when_finished and status != AttemptStatus.running:

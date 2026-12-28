@@ -24,7 +24,7 @@ async def test_failure_leaves_message_and_does_not_raise(db, task):
     assert n.sent == ["one"] and db.pending_outbox(10) == []
 
 
-async def test_no_notifier_leaves_message(db, task):
+async def test_undeliverable_message_is_retired_not_rescanned_forever(db, task, caplog):
     db.enqueue(task.id, "a", "one")
     seen: list[OutboxMessage] = []
 
@@ -32,8 +32,12 @@ async def test_no_notifier_leaves_message(db, task):
         seen.append(m)
         return None
 
-    assert await OutboxDispatcher(db, pick).run_once() == 0
-    assert len(seen) == 1 and len(db.pending_outbox(10)) == 1
+    d = OutboxDispatcher(db, pick)
+    with caplog.at_level("INFO"):
+        assert await d.run_once() == 0
+    assert len(seen) == 1 and db.pending_outbox(10) == []
+    assert any("no channel" in r.getMessage() for r in caplog.records)
+    assert await d.run_once() == 0 and len(seen) == 1  # not picked up again
 
 
 async def test_stuck_rows_do_not_starve_later_ones(db, task):
@@ -44,4 +48,4 @@ async def test_stuck_rows_do_not_starve_later_ones(db, task):
     d = OutboxDispatcher(db, lambda m: n if m.event == "ok" else None)
     assert await d.run_once() == 1
     assert n.sent == ["deliver me"]
-    assert len(db.pending_outbox(500)) == 120
+    assert db.pending_outbox(500) == []

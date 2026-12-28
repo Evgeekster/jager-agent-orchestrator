@@ -58,11 +58,15 @@ class GitResult:
     err: str
 
 
+_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
+
+
 def scrub(text: str, secrets: Sequence[str]) -> str:
+    """Remove secrets and any URL userinfo (user:password@) from `text`."""
     for s in secrets:
         if s:
             text = text.replace(s, "***")
-    return text
+    return _URL_USERINFO.sub(r"\1***@", text)
 
 
 @contextlib.contextmanager

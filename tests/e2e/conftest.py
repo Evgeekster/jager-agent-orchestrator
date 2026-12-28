@@ -106,7 +106,10 @@ class Harness:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)  # leftovers (e.g. a fake claude orphaned by kill9)
+            # Leftovers still in the service's own group (e.g. a git child orphaned by kill9). A fake
+            # claude or check is not among them: the service starts those with start_new_session, so
+            # they lead groups of their own and this killpg never reaches them.
+            os.killpg(pgid, signal.SIGKILL)
         proc.wait(timeout=10)
 
     # --- talking to it -------------------------------------------------------------

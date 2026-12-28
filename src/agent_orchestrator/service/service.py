@@ -64,7 +64,7 @@ class Service:
         notifier_factory: NotifierFactory | None = None,
     ) -> None:
         self.config = config
-        self.db = Database(config.db_path)
+        self.db = Database(config.db_path, log_cap_bytes=config.log_cap_bytes)
         self.bus = EventBus(queue_size=config.client_queue_max)
         self.workspace = Workspace(config)
         self.runner = runner or ClaudeCodeRunner(config)

@@ -29,7 +29,9 @@ class OutboxDispatcher:
         for msg in batch:
             try:
                 notifier = self._notifier_for(msg)
-                if notifier is None:
+                if notifier is None:  # no channel or token: retire it instead of rescanning it forever
+                    self._db.mark_sent(msg.id)  # type: ignore[arg-type]
+                    log.info("outbox message %s skipped: no channel or token to deliver it", msg.id)
                     continue
                 await notifier.send(msg.text)
                 self._db.mark_sent(msg.id)  # type: ignore[arg-type]

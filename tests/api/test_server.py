@@ -323,3 +323,23 @@ async def test_follow_log_ends_after_attempt_finished_while_disconnected(sock, f
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(anext(it), 5)
     await srv.stop()
+
+
+async def test_subscribe_honours_the_event_filter(server, sock, bus):
+    async with ApiClient(sock) as c:
+        assert await c.call(p.SUBSCRIBE, events=[p.LOG]) == {"subscribed": [p.LOG]}
+        bus.publish(p.TASK_CHANGED, make_task(4))
+        bus.publish(p.LOG, log_line(1))
+        ev = await asyncio.wait_for(anext(c.events()), 5)
+        assert ev.event == p.LOG
+        assert (await c.call(p.SUBSCRIBE))["subscribed"] == sorted([p.TASK_CHANGED, p.ATTEMPT_CHANGED, p.LOG])
+        bus.publish(p.TASK_CHANGED, make_task(5))
+        ev = await asyncio.wait_for(anext(c.events()), 5)
+        assert ev.event == p.TASK_CHANGED and ev.data["id"] == 5
+
+
+async def test_subscribe_rejects_unknown_events(server, sock):
+    async with ApiClient(sock) as c:
+        with pytest.raises(p.ApiError) as e:
+            await c.call(p.SUBSCRIBE, events=["nope"])
+    assert e.value.code == p.VALIDATION_ERROR

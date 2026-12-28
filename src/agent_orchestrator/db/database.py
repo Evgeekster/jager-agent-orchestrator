@@ -87,7 +87,8 @@ LEFT JOIN attempts ia ON ia.id = f.introduced_attempt_id
 
 
 class Database:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES) -> None:
+        self._log_cap_bytes = log_cap_bytes
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -471,7 +472,7 @@ class Database:
             if st[1]:
                 return None
             size = len(text.encode("utf-8"))
-            truncating = st[0] + size > LOG_CAP_BYTES
+            truncating = st[0] + size > self._log_cap_bytes
             if truncating:
                 stream, text, size = LogStream.system, LOG_TRUNCATED_TEXT, len(LOG_TRUNCATED_TEXT.encode("utf-8"))
             seq = c.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM logs WHERE attempt_id=?", (attempt_id,)).fetchone()[0]
