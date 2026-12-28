@@ -15,6 +15,7 @@ import pytest
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import ApiClient, ConnectionLost
+from agent_orchestrator import launcher
 from agent_orchestrator.launcher import LaunchError, ensure_running
 from agent_orchestrator.paths import Paths
 from agent_orchestrator.service.env_file import EnvFileError, read_env_file
@@ -38,10 +39,12 @@ def paths(tmp_path_factory):
     root = tmp_path_factory.mktemp("bg")
     got = Paths.from_env({"HOME": str(root), "XDG_RUNTIME_DIR": str(root / "r")})
     yield got
-    with contextlib.suppress(OSError, ValueError):  # only the service this test started: its pid is in its own lock file
-        pid = int(got.lock_file.read_text())
-        if b"agent_orchestrator.service" in Path(f"/proc/{pid}/cmdline").read_bytes():
-            os.kill(pid, signal.SIGKILL)
+    # Exactly what this test started. A loser of the race may still be starting when the test ends and would take
+    # the lock of a killed winner, so all of them go, not only the one named in the lock file.
+    for child in launcher._children:
+        child.kill()
+        child.wait()
+    launcher._children.clear()
 
 
 async def test_starts_once_for_eight_clients_and_stops(paths):
