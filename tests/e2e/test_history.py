@@ -104,7 +104,7 @@ async def test_a_killed_service_and_a_tainted_retry(harness, git_remote):
     ctx = await harness.call(p.ERROR_CONTEXT, finding_id=error["finding_id"])
     assert ctx["introduced_by"]["id"] == leaked["id"] and ctx["commit"]["sha"] == leaked["commit_sha"]
     again = await harness.call(p.ATTEMPT_GET, attempt_id=clean["id"])
-    assert [f["finding_id"] for f in again["input_findings"]] == [error["finding_id"]]
-    assert SECURITY["security_secret"][0]["title"] in again["prompt"]
+    assert error["status"] == "fixed" and again["input_findings"] == []  # the abandoned branch is no work for DEV
+    assert SECURITY["security_secret"][0]["title"] not in again["prompt"]
     items = json.loads(await harness.ao("--json", "history", "--task", str(tid), "--security"))["items"]
     assert [(i["kind"], i["ref"]) for i in items] == [("finding", str(error["finding_id"]))]
