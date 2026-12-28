@@ -36,7 +36,7 @@ from agent_orchestrator.notify.base import Notifier
 from agent_orchestrator.publish import GitHubHost
 from agent_orchestrator.runner.base import AgentRunner
 from agent_orchestrator.runner.claude import ClaudeCodeRunner
-from agent_orchestrator.workspace.git import GitError
+from agent_orchestrator.workspace.git import GitError, remote_url_problem
 from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
 
@@ -189,6 +189,8 @@ class Service:
             project = Project.model_validate(project.model_dump())  # re-run the step validators
         except ValueError as e:
             raise ApiError("validation_error", str(e)) from None
+        if (problem := remote_url_problem(project.remote_url)) is not None:
+            raise ApiError("validation_error", problem)
         unsupported = [s.value for s in project.enabled_steps if s not in STAGE1_STEPS]
         if unsupported:
             raise ApiError("validation_error", f"шаги пока не поддерживаются: {unsupported}")

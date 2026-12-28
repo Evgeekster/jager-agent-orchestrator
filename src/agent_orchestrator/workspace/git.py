@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -20,6 +21,28 @@ case "$1" in
   *) printf '%s' "$AO_GIT_TOKEN" ;;
 esac
 """
+
+
+GITHUB_HTTPS = "https://github.com/"
+_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
+_USER = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_PATH = r"[^\s@][^\s]*"
+_REMOTE_FORMS = (
+    re.compile(rf"https://{_HOST}(?::\d+)?/{_PATH}"),  # no userinfo: credentials never live in the URL
+    re.compile(rf"ssh://(?:{_USER}@)?{_HOST}(?::\d+)?/\S+"),
+    re.compile(rf"{_USER}@{_HOST}:[^\s-]\S*"),  # scp-like git@host:path
+    re.compile(r"/\S*"),  # absolute filesystem path
+)
+
+
+def remote_url_problem(url: str) -> str | None:
+    """Why `url` is not an acceptable project remote, or None. Accepted: https://host/..., ssh://...,
+    user@host:path, or an absolute path; never anything git could read as an option."""
+    if not url or url.startswith("-") or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        return "remote_url пуст, начинается с '-' или содержит пробелы/управляющие символы"
+    if not any(form.fullmatch(url) for form in _REMOTE_FORMS):
+        return "remote_url должен быть https://хост/путь (без логина/пароля), ssh://..., git@хост:путь или абсолютным путём"
+    return None
 
 
 class GitError(RuntimeError):
@@ -42,10 +65,10 @@ def scrub(text: str, secrets: Sequence[str]) -> str:
 
 @contextlib.contextmanager
 def credentials(url: str, token: str | None) -> Iterator[dict[str, str]]:
-    """Env for a git process talking to `url`. Only https remotes get the token, through a
+    """Env for a git process talking to `url`. Only https://github.com/ remotes get the token, through a
     GIT_ASKPASS helper that reads it from the environment; the helper lives in a 0700 temp dir
     that is removed afterwards. The token is never in argv, a URL or a file."""
-    if not token or not url.startswith("https://"):
+    if not token or not url.startswith(GITHUB_HTTPS):
         yield {"GIT_TERMINAL_PROMPT": "0"}
         return
     tmp = Path(tempfile.mkdtemp(prefix="ao-askpass-"))

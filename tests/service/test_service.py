@@ -173,11 +173,11 @@ async def test_add_task_needs_a_criterion(svc, git_remote):
 
 
 async def test_save_project_validates_steps(svc, git_remote):
-    bad = Project(name="x", repo="o/x", remote_url="u").model_copy(update={"enabled_steps": [Step.DEV]})
+    bad = Project(name="x", repo="o/x", remote_url="/srv/git/x.git").model_copy(update={"enabled_steps": [Step.DEV]})
     with pytest.raises(ApiError) as e:
         await svc.save_project(bad, [])
     assert e.value.code == "validation_error"
-    with_tests = Project(name="y", repo="o/y", remote_url="u").model_copy(
+    with_tests = Project(name="y", repo="o/y", remote_url="/srv/git/x.git").model_copy(
         update={"enabled_steps": [Step.TESTS, Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH]}
     )
     with pytest.raises(ApiError) as e:  # no TESTS executor in stage 1
@@ -185,7 +185,7 @@ async def test_save_project_validates_steps(svc, git_remote):
     assert e.value.code == "validation_error"
     await setup_project(svc, git_remote)
     with pytest.raises(ApiError) as e:  # duplicate name
-        await svc.save_project(Project(name="demo", repo="o/z", remote_url="u"), [])
+        await svc.save_project(Project(name="demo", repo="o/z", remote_url="/srv/git/x.git"), [])
     assert e.value.code == "validation_error"
 
 
@@ -332,3 +332,11 @@ async def test_check_command_cannot_move_the_task_base_commit(svc, git_remote, f
     assert svc.db.get_task(task.id).base_commit == base
     prompt = (git_remote.parent / "fake_claude_state" / "prompt.txt").read_text()
     assert "fake_change.txt" in prompt
+
+
+async def test_save_project_rejects_option_like_and_credentialed_remote_urls(svc, tmp_path):
+    for url in (f"--upload-pack=touch {tmp_path / 'X'}; false", "https://user:secret@github.com/o/r.git", "u"):
+        with pytest.raises(ApiError) as e:
+            await svc.save_project(Project(name="evil", repo="o/e", remote_url=url), [])
+        assert e.value.code == "validation_error" and "secret" not in e.value.message
+    assert svc.db.list_projects() == [] and not (tmp_path / "X").exists()

@@ -83,7 +83,7 @@ class Workspace:
             token = self.config.github_token()
             with git.credentials(project.remote_url, token) as env:
                 await self._service_git(
-                    mirror, "fetch", "-q", "--no-tags", project.remote_url, f"+{ref}:{ref}",
+                    mirror, "fetch", "-q", "--no-tags", "--", project.remote_url, f"+{ref}:{ref}",
                     env=env, secrets=(token,) if token else (),
                 )
             return mirror
@@ -249,6 +249,6 @@ class Workspace:
         token = self.config.github_token()
         with git.credentials(project.remote_url, token) as env:
             await self._service_git(
-                self.mirror_path(project), "push", "-q", project.remote_url, f"+{ref}:{ref}",
+                self.mirror_path(project), "push", "-q", "--", project.remote_url, f"+{ref}:{ref}",
                 env=env, secrets=(token,) if token else (),
             )

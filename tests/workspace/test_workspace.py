@@ -189,8 +189,10 @@ async def test_run_as_prefixes_every_agent_command(tmp_path, project, task, git_
 # --- credentials: the token never reaches argv, URLs, errors or surviving files -----------
 
 def test_credentials_only_for_https_and_cleaned_up():
-    with git.credentials("/some/local/path", "sekret") as env:
-        assert "GIT_ASKPASS" not in env and "sekret" not in str(env.values())
+    for url in ("/some/local/path", "https://gitlab.com/o/r.git", "https://github.com.evil.example/o/r.git",
+                "ssh://git@github.com/o/r.git", "git@github.com:o/r.git"):
+        with git.credentials(url, "sekret") as env:
+            assert "GIT_ASKPASS" not in env and "sekret" not in str(env.values()), url
     with git.credentials("https://github.com/o/r.git", "sekret") as env:
         script = Path(env["GIT_ASKPASS"])
         assert env[git.TOKEN_ENV] == "sekret"
@@ -423,3 +425,44 @@ async def test_prepare_clone_with_unavailable_base_fails_clearly(workspace, proj
     with pytest.raises(git.GitError) as e:
         await workspace.prepare_clone(project, task)
     assert "1" * 40 in str(e.value)
+
+
+# --- remote_url: never an option, token only for GitHub ---------------------------------------
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/owner/repo.git", "https://git.example.com:8443/a/b", "ssh://git@github.com/o/r.git",
+    "ssh://host.example/srv/repo.git", "git@github.com:owner/repo.git", "git@host.example:/srv/repo.git", "/srv/git/repo.git",
+])
+def test_remote_url_accepted(url):
+    assert git.remote_url_problem(url) is None
+
+
+@pytest.mark.parametrize("url", [
+    "--upload-pack=touch X; false", "-oProxyCommand=x", "u", "relative/path", "file:///srv/repo.git",
+    "https://user:pw@github.com/o/r.git", "https://tok@github.com/o/r.git", "https://github.com/o/r .git",
+    "/srv/repo\n.git", "/srv/re\tpo", "ext::sh -c touch% X", "git@-oProxyCommand=x:path", "http://github.com/o/r",
+    "ssh://-oProxyCommand=x/r", "",
+])
+def test_remote_url_rejected(url):
+    assert git.remote_url_problem(url)
+
+
+async def test_option_like_remote_url_is_never_run(workspace, project, tmp_path):
+    marker = tmp_path / "pwned"
+    evil = project.model_copy(update={"remote_url": f"--upload-pack=touch {marker}; false"})
+    with pytest.raises(git.GitError):
+        await workspace.sync_mirror(evil)
+    assert not marker.exists()
+
+
+async def test_push_puts_the_remote_after_double_dash(tmp_path, project, task):
+    record = tmp_path / "argv"
+    fake = tmp_path / "fakegit.sh"
+    fake.write_text(f'#!/bin/sh\necho "$@" >> {record}\n')
+    fake.chmod(0o755)
+    cfg = Config(
+        db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c",
+        mirror_root=tmp_path / "m", git_bin=str(fake),
+    )
+    await Workspace(cfg).push_branch(project, task)
+    assert f"push -q -- {project.remote_url} " in record.read_text()
