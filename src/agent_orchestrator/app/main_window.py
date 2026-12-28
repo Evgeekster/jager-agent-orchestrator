@@ -14,7 +14,7 @@ from agent_orchestrator.models import STEP_ORDER, Agent, Project, Role, Step, Ta
 from . import text as t
 from .editors import AgentEditor, Editor, NewTask, ProjectEditor
 from .history_page import HistoryPage
-from .service_page import ServicePage
+from .service_page import REQUIRED, ServicePage, tokens_text
 from .session import Link
 from .steps import doubts_text
 from .store import Store, app_version
@@ -169,7 +169,7 @@ class MainWindow(QMainWindow):
 
         # right side
         self.card = TaskCard(store, open_url, ask)
-        self.card.new_agent.connect(lambda project_id: self.new_agent(project_id, Role.security))
+        self.card.new_agent.connect(self.new_agent)
         self.card.failed_unseen.connect(self._failed_unseen)
         self.right = QStackedWidget()
         self.right.addWidget(self.card)
@@ -193,6 +193,8 @@ class MainWindow(QMainWindow):
         self.link = Notice("warn", "!")
         self.link_action = self.link.add_button("", self._link_action)
         self.link_log = self.link.add_button("Журнал", lambda: self.show_page(SERVICE))
+        self.tokens = Notice("danger", "✕")
+        self.restart_tokens = self.tokens.add_button("Перезапустить", self._restart_for_tokens)
         self.version = Notice("info", "i")
         self.version_restart = self.version.add_button("Перезапустить службу", self.service.ask_restart)
         self.version.add_button("Позже", lambda: self._hide_version())
@@ -214,7 +216,7 @@ class MainWindow(QMainWindow):
         body.setStretchFactor(1, 1)
         body.setSizes([205, 1075])
         self.setCentralWidget(panel(
-            self.now, self.link, self.stale, self.trouble, self.version, self.drafts, (body, 1)))
+            self.now, self.link, self.tokens, self.stale, self.trouble, self.version, self.drafts, (body, 1)))
 
         for keys, action in (
             ("Ctrl+1", lambda: self.show_page(TASKS)), ("Ctrl+2", lambda: self.show_page(HISTORY)),
@@ -224,6 +226,7 @@ class MainWindow(QMainWindow):
         self.add_task.setToolTip("Ctrl+N")
 
         store.link_changed.connect(self._refresh_link)
+        store.status_changed.connect(self._refresh_tokens)
         store.projects_changed.connect(self._refresh_projects)
         store.agents_changed.connect(lambda _: self._refresh_agents())
         store.tasks_changed.connect(self.refresh_tasks)
@@ -538,6 +541,7 @@ class MainWindow(QMainWindow):
         if text and store.loaded:
             text += " Данные ниже только для чтения."
         self.link.show_text(text, "danger" if link.link == Link.failed else "warn" if link.link != Link.connecting else "info")
+        self._refresh_tokens()
         differs = store.version_differs and link.service_version != self._version_hidden
         self.version_restart.setVisible(auto)
         self.version.show_text(
@@ -545,6 +549,16 @@ class MainWindow(QMainWindow):
             "Перезапустите службу, чтобы версии совпали." if differs else "")
         self._refresh_actions()
         self.refresh_tasks()
+
+    def _refresh_tokens(self) -> None:
+        status = self.store.status if self.store.online else None
+        missing = [x for x in REQUIRED if x in status.missing_tokens] if status is not None else []
+        self.restart_tokens.setVisible(self.store.bridge.autostart)
+        self.tokens.show_text(tokens_text(missing, status.env_path) if status is not None and missing else "")
+
+    def _restart_for_tokens(self) -> None:
+        self.show_page(SERVICE)  # where a refusal is shown
+        self.service.ask_restart()
 
     def _hide_version(self) -> None:
         self._version_hidden = self.store.link.service_version or ""

@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import shlex
+import stat
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -47,6 +50,21 @@ class LinkState:
     log_tail: str = ""
     detail: str = ""  # the raw system error, for the service screen
     service_version: str | None = None
+
+
+def token_file_problem(path: Path) -> str:
+    """Why the service refuses its file with the tokens, in plain words. The file is not opened."""
+    try:
+        info = path.stat()
+    except OSError:
+        return ""
+    if info.st_uid != os.getuid():
+        return f"Файл с токенами {path} принадлежит другому пользователю. Создайте его заново под своим именем."
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        return (f"Файл с токенами {path} могут открыть другие пользователи компьютера, а доступ должен быть только у владельца.\n"
+                "В файловом менеджере: правая кнопка на файле, «Свойства», вкладка «Права»; для группы и для остальных "
+                f"выберите «Нет доступа».\nИли в терминале: chmod 600 {shlex.quote(str(path))}")
+    return ""
 
 
 Launch = Callable[[Paths], Awaitable[Path]]
@@ -289,8 +307,9 @@ class Session:
             self.path = await self._launch(self.paths)
             return True
         except LaunchError as exc:
-            state = LinkState(Link.failed, f"Служба не запустилась: {exc}",
-                              log_tail=exc.log_tail or await asyncio.to_thread(self._log_tail))
+            why = await asyncio.to_thread(token_file_problem, self.paths.env_file)
+            state = LinkState(Link.failed, f"Служба не запустилась. {why}" if why else f"Служба не запустилась: {exc}",
+                              detail=str(exc) if why else "", log_tail=exc.log_tail or await asyncio.to_thread(self._log_tail))
         except Exception as exc:  # a launcher bug must not kill the connection loop
             state = LinkState(Link.failed, f"Служба не запустилась: {str(exc) or type(exc).__name__}",
                               log_tail=await asyncio.to_thread(self._log_tail))

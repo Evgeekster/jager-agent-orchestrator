@@ -7,13 +7,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from agent_orchestrator.models import STEP_ORDER, Attempt, AttemptStatus, Outcome, Project, Step, Task, TaskState
+from agent_orchestrator.models import STEP_ORDER, Agent, Attempt, AttemptStatus, Outcome, Project, Role, Step, Task, TaskState
 
 NEVER = "не выполнялся"
 FAILED = "не пройден"
 OTHER_COMMIT = "проверен другой коммит"
 NO_COMMIT = "не записано, какой коммит проверен"
 UNKNOWN = "уточняется"
+ROLE_OF = {
+    Step.TESTS: Role.tester, Step.DEV: Role.dev, Step.REVIEW: Role.reviewer, Step.SECURITY: Role.security, Step.QA: Role.qa,
+}
 
 
 def doubts(task: Task, attempts: Iterable[Attempt]) -> dict[Step, str]:
@@ -37,6 +40,25 @@ def doubts(task: Task, attempts: Iterable[Attempt]) -> dict[Step, str]:
 
 def steps_of(project: Project | None) -> list[Step]:
     return project.enabled_steps if project else [s for s in STEP_ORDER if s not in (Step.TESTS, Step.QA)]
+
+
+def missing_roles(project: Project | None, agents: Iterable[Agent], task: Task | None = None) -> list[tuple[Step, Role]]:
+    """Steps `task`, or a new one, still has ahead and the project has no agent for."""
+    if project is None or (task is not None and task.state == TaskState.HUMAN):
+        return []
+    steps = steps_of(project)
+    if task is not None:
+        at = task.blocked_step.value if task.state == TaskState.BLOCKED and task.blocked_step else task.state.value
+        steps = steps[next((i for i, s in enumerate(steps) if s.value == at), 0):]
+    there = {a.role for a in agents if a.active}
+    return [(s, ROLE_OF[s]) for s in steps if s in ROLE_OF and ROLE_OF[s] not in there]
+
+
+def missing_text(lacks: list[tuple[Step, Role]]) -> str:
+    if not lacks:
+        return ""
+    names = ", ".join(role.value for _, role in lacks)
+    return f"У проекта нет {'агента' if len(lacks) == 1 else 'агентов'} {names}: на шаге {lacks[0][0].value} задача остановится."
 
 
 def doubts_text(found: dict[Step, str], project: Project | None) -> str:

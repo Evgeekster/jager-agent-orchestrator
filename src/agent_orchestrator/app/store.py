@@ -16,7 +16,7 @@ from agent_orchestrator.models import (
 
 from .bridge import Bridge, Failure
 from .session import Link, LinkState
-from .steps import doubts
+from .steps import doubts, missing_roles
 
 
 def app_version() -> str:
@@ -82,9 +82,10 @@ class Store(QObject):
         project = self.projects.get(project_id)
         return project.name if project else f"проект {project_id}"
 
-    def lacks_security_agent(self, project_id: int) -> bool:
-        agents = self.agents.get(project_id)
-        return agents is not None and not any(a.active and a.role == Role.security for a in agents)
+    def missing_roles(self, project_id: int | None, task: Task | None = None) -> list[tuple[Step, Role]]:
+        """Empty while the agents of the project are not known."""
+        agents = self.agents.get(project_id or 0)
+        return missing_roles(self.projects.get(project_id or 0), agents, task) if agents is not None else []
 
     def is_archived(self, task: Task) -> bool:
         return self.projects_loaded and task.project_id not in self.projects

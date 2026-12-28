@@ -235,6 +235,23 @@ async def test_a_service_that_refuses_unknown_events_still_gets_its_subscription
         await until(lambda: s.seen)
 
 
+@pytest.mark.parametrize("mode,told", [(0o644, True), (0o640, True), (0o600, False)])
+async def test_a_token_file_open_to_others_is_explained_in_plain_words(paths, mode, told):
+    paths.env_file.parent.mkdir(parents=True)
+    paths.env_file.write_text("AO_GITHUB_TOKEN=very-secret-value")
+    paths.env_file.chmod(mode)
+
+    async def launch(paths):
+        raise LaunchError("сервис завершился с кодом 1", log_tail="журнал")
+
+    async with running(paths, launch=launch) as s:
+        await until(lambda: s.state.link == Link.failed)
+        text = s.state.text
+        assert "very-secret" not in str(s.state) and s.state.log_tail == "журнал"
+        assert ("только у владельца" in text and "Свойства" in text and f"chmod 600 {paths.env_file}" in text) is told
+        assert "кодом 1" in (s.state.detail if told else text)
+
+
 async def test_the_service_still_going_down_is_not_taken_for_a_new_one(paths, host):
     async with running(paths, launch=host.launch) as s:
         await until(lambda: s.state.link == Link.online)

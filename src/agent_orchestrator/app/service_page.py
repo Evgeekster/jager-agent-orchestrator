@@ -29,6 +29,16 @@ LINK = {
 }
 
 
+REQUIRED = ("CLAUDE_CODE_OAUTH_TOKEN", "AO_GITHUB_TOKEN")  # no task can be finished without them
+
+
+def tokens_text(missing: list[str], env_path: str) -> str:
+    rows = [f"{name}: {TOKENS.get(name, 'не задан')}" for name in missing]
+    return ("Не хватает токенов:\n" + "\n".join(rows)
+            + f"\nДобавьте строку ИМЯ=значение в файл {t.one_line(env_path, 400)} и перезапустите службу. "
+              "Значения вводятся только там.")
+
+
 class ServicePage(QWidget):
     def __init__(self, store: Store, ask: Confirm = confirm) -> None:
         super().__init__()
@@ -110,7 +120,7 @@ class ServicePage(QWidget):
             value.setText(shown.get(name, "—"))
         known = status if store.online else None
         self.problems.show_text("\n".join(t.one_line(x, 500) for x in known.problems) if known else "")
-        self.tokens.show_text(self._tokens_text(known.missing_tokens, known.env_path)
+        self.tokens.show_text(tokens_text(known.missing_tokens, known.env_path)
                               if known and known.missing_tokens else "")
         self.unread.show_text(f"Состояние службы не загрузилось: {store.status_error}"
                               if store.online and store.status_error else "")
@@ -126,13 +136,6 @@ class ServicePage(QWidget):
             self.tail.set_text(link.log_tail)
         self.tail.setVisible(bool(link.log_tail))
         self.tail_title.setVisible(bool(link.log_tail))
-
-    @staticmethod
-    def _tokens_text(missing: list[str], env_path: str) -> str:
-        rows = [f"{name}: {TOKENS.get(name, 'не задан')}" for name in missing]
-        return ("Не хватает токенов:\n" + "\n".join(rows)
-                + f"\nДобавьте строку ИМЯ=значение в файл {t.one_line(env_path, 400)} и перезапустите службу. "
-                  "Значения вводятся только там.")
 
     # ---- stopping ----
 

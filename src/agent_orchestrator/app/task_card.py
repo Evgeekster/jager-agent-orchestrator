@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from typing import Any
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
@@ -11,20 +12,21 @@ from PySide6.QtWidgets import QMessageBox, QPushButton, QSizePolicy, QVBoxLayout
 
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.models import (
-    Attempt, CommitRecord, ErrorReport, FindingStatus, LogLine, LogStream, Step, Task, TaskState,
+    Attempt, AttemptStatus, CommitRecord, ErrorReport, FindingStatus, LogLine, LogStream, Step, Task, TaskState, utcnow,
 )
 
 from . import text as t
 from . import theme
 from .bridge import Failure
 from .details import AttemptView, CommitView, ErrorView, ListDetail, Requests, is_security, severity_chip, tabs
-from .steps import doubts, doubts_text, pipeline
+from .steps import doubts, doubts_text, missing_text, pipeline
 from .store import Store
 from .widgets import (
-    GAP, Chip, Combo, Elided, LiveLog, Notice, Part, Row, RowList, Sections, Stateful, caption, chip_size, label, paint_chip,
+    GAP, Chip, Combo, Elided, LiveLog, Notice, Part, Row, RowList, Sections, ServiceRow, Stateful, caption, chip_size, label, paint_chip,
     panel,
 )
 
+LOG_KEPT_AT_LEAST = timedelta(days=1)  # how long exactly is a setting of the service
 REFRESH_MS = 150  # a step's end changes the task and the attempt at once: ask the service one time
 
 ACTION = {p.TASK_STOP: "остановить", p.TASK_RESUME: "продолжить", p.TASK_RETRY: "повторить"}
@@ -120,7 +122,8 @@ def log_rows(line: LogLine) -> list[str]:
     """The rows of one record. Only the first has a time: the others cannot pass for records of their own."""
     mark = {LogStream.stdout: " ", LogStream.stderr: "!", LogStream.system: "•"}[line.stream]
     first, *rest = line.text.replace("\r\n", "\n").split("\n")
-    return [f"{t.clock(line.ts)} {mark} {first}", *(f"         ┆ {x}" for x in rest)]
+    rows = [f"{t.clock(line.ts)} {mark} {first}", *(f"         ┆ {x}" for x in rest)]
+    return [ServiceRow(x) for x in rows] if line.stream == LogStream.system else rows
 
 
 def error_row(e: ErrorReport) -> Row:
@@ -158,6 +161,7 @@ class TaskLog(QWidget):
         self._requests = Requests()
         self._latest: int | None = None
         self._ended = False
+        self._started: dict[int | None, datetime] = {}
         self.attempt_id: int | None = None
         self.choice = Combo()
         self.choice.setAccessibleName("Попытка")
@@ -189,6 +193,7 @@ class TaskLog(QWidget):
         chosen = self.choice.currentData()
         names = [f"{t.attempt_name(a.step, a.number)}, {t.attempt_result(a.status, a.outcome)[1]}" for a in attempts]
         self._latest = attempts[-1].id
+        self._started = {a.id: a.started_at for a in attempts}
         items = [(f"Последняя: {names[-1]}", None), *reversed([(name, a.id) for a, name in zip(attempts, names)])]
         if items != [(self.choice.itemText(i), self.choice.itemData(i)) for i in range(self.choice.count())]:
             self.choice.clear()
@@ -219,7 +224,9 @@ class TaskLog(QWidget):
         def done() -> None:
             self._ended = True
             self._show_state()
-            self.log.view.setPlaceholderText("Лог пуст или удалён: он хранится 30 дней")
+            started = self._started.get(attempt_id)
+            recent = started is not None and utcnow() - started < LOG_KEPT_AT_LEAST
+            self.log.view.setPlaceholderText("Лог пуст" if recent else "Лог пуст или удалён: он хранится 30 дней")
 
         def failed(failure: Failure) -> None:
             self._ended = True
@@ -231,7 +238,7 @@ class TaskLog(QWidget):
 
 
 class TaskCard(QWidget):
-    new_agent = Signal(int)  # project id: it has no security agent
+    new_agent = Signal(int, object)  # project id and the Role it has no agent for
     failed_unseen = Signal(int, str)  # an action failed for a task that is not on screen any more
 
     def __init__(self, store: Store, open_url: Callable[[str], None], ask: Confirm = confirm) -> None:
@@ -253,7 +260,7 @@ class TaskCard(QWidget):
         self.steps = PipelineBar()
         self.reason = Notice("danger", "✕")
         self.no_agent = Notice("security", "!")
-        self.no_agent.add_button("Создать агента", self._new_agent)
+        self.create_agent = self.no_agent.add_button("Создать агента", self._new_agent)
         self.problem = Notice("warn", "!")
         self.problem.add_button("Скрыть", self._hide_problem)
         self.unproven = Notice("warn", "!")
@@ -333,8 +340,9 @@ class TaskCard(QWidget):
             self.body.show_message(f"Задачи #{gone} больше нет в службе", "Выберите другую задачу в списке.")
 
     def _new_agent(self) -> None:
-        if (task := self._task()) is not None:
-            self.new_agent.emit(task.project_id)
+        task = self._task()
+        if task is not None and (lacks := self._store.missing_roles(task.project_id, task)):
+            self.new_agent.emit(task.project_id, lacks[0][1])
 
     # ---- loading ----
 
@@ -435,10 +443,10 @@ class TaskCard(QWidget):
         waiting = task.state == TaskState.HUMAN and attempts is not None and not stale
         unproven = doubts_text(doubts(task, attempts or []), project) if waiting else ""
         self.unproven.show_text(f"{unproven}. Проверьте изменения сами, прежде чем сливать PR." if unproven else "")
-        self.reason.show_text(blocked_text(task) if task.state == TaskState.BLOCKED else "")
-        waits = task.state not in (TaskState.HUMAN, TaskState.PUBLISH) and store.lacks_security_agent(task.project_id)
-        self.no_agent.show_text(
-            "У проекта нет агента security: на шаге SECURITY задача остановится." if waits else "")
+        self.reason.show_text(blocked_text(task, attempts if attempts and not stale else []) if task.state == TaskState.BLOCKED else "")
+        lacks = store.missing_roles(task.project_id, task)
+        self.create_agent.setText(f"Создать агента {lacks[0][1].value}" if lacks else "Создать агента")
+        self.no_agent.show_text(missing_text(lacks))
         ready = store.online and task.id not in self._acting
         stopped = task.state in (TaskState.HUMAN, TaskState.BLOCKED)
         self.stop.setEnabled(ready and not stopped and not task.paused)
@@ -510,11 +518,21 @@ class TaskCard(QWidget):
             self, method, {"task_id": target}, lambda r: Task.model_validate(r["task"]), ok, failed)
 
 
-def blocked_text(task: Task) -> str:
+def last_error(task: Task, attempts: list[Attempt]) -> str:
+    """What the last attempt ran into, unless the reason of the block already says it, if only its beginning."""
+    ended = [a for a in attempts if a.status == AttemptStatus.finished]
+    last = max(ended, key=lambda a: a.id or 0, default=None)
+    error = t.one_line(last.error or "", 1000) if last is not None else ""
+    if last is None or not error or error[:60].rstrip("… ") in t.one_line(task.blocked_reason or "", 4000):
+        return ""
+    return f"Ошибка последней попытки, {t.attempt_name(last.step, last.number)}: {error}\n"
+
+
+def blocked_text(task: Task, attempts: list[Attempt]) -> str:
     reason = task.blocked_reason or "причина не записана"
     if task.tainted:
         after = "Отзовите секрет: он в истории ветки. Повтор начнёт с чистой ветки от базового коммита."
     else:
         step = task.blocked_step.value if task.blocked_step else "остановленного шага"
         after = f"Повтор обнулит счётчики и продолжит с шага {step}."
-    return f"Заблокирована: {t.one_line(reason, 1000)}\n{after}"
+    return f"Заблокирована: {t.one_line(reason, 1000)}\n{last_error(task, attempts)}{after}"

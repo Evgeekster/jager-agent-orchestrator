@@ -19,6 +19,7 @@ from agent_orchestrator.textsafe import hidden_part
 
 from . import text as t
 from .bridge import Failure
+from .steps import missing_text
 from .store import Store
 from .widgets import GAP, Combo, Notice, Rule, Spin, label, panel
 
@@ -189,17 +190,24 @@ class NewTask(Editor):
         for x in store.projects.values():
             self.project.addItem(x.name, x.id)
         self.choose_project(project_id)
+        self.lacks = Notice("security", "!")
         self.name_edit = QLineEdit()
         self.name_edit.setAccessibleName("Название")
         self.about = text_box("Описание", 6, self.edited, "Что сделать и зачем. Агент видит только этот текст и критерии.")
         self.criteria = text_box("Критерии приёмки", 5, self.edited, "По одному на строку, например:\nПустой список возвращает 200 и []")
         self.form.addRow(label("Проект"), self.project)
+        self.form.addRow(self.lacks)
         self.form.addRow(label("Название"), self.name_edit)
         self.form.addRow(label("Описание"), self.about)
         self.form.addRow(label("Критерии приёмки"), self.criteria)
         self.name_edit.textChanged.connect(self.edited)
         self.project.currentIndexChanged.connect(self.refresh)
+        store.agents_changed.connect(self.refresh)
         self.set_baseline()
+
+    def refresh(self) -> None:
+        self.lacks.show_text(missing_text(self.store.missing_roles(self.project.currentData())))
+        super().refresh()
 
     def choose_project(self, project_id: int | None) -> None:
         self.project.setCurrentIndex(max(self.project.findData(project_id), 0))

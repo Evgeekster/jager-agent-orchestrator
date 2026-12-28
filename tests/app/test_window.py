@@ -15,7 +15,7 @@ from agent_orchestrator.app.task_card import confirm, log_rows
 from agent_orchestrator.app.widgets import RowList, TextView, Row, tip
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.launcher import LaunchError
-from agent_orchestrator.models import AttemptStatus, LogLine, LogStream, Outcome, Step, TaskState, utcnow
+from agent_orchestrator.models import AttemptStatus, LogLine, LogStream, Outcome, Step, Task, TaskState, utcnow
 
 from .conftest import slow
 
@@ -152,8 +152,11 @@ def test_pr_opens_only_on_github(ui):
 
 def test_missing_security_agent_is_offered_with_a_prompt(ui):
     card = ui.card(12)
-    assert "нет агента security" in card.no_agent.text()
-    card.new_agent.emit(2)
+    ui.host.do(ui.host.fake.projects.__setitem__, 2, ui.host.fake.projects[2].model_copy(update={
+        "enabled_steps": ui.host.fake.projects[1].enabled_steps}))
+    ui.store.reload_projects()
+    ui.wait(lambda: "нет агента security: на шаге SECURITY" in card.no_agent.text())
+    card.create_agent.click()
     editor = ui.window.right.currentWidget()
     assert editor.value()["role"] == "security" and editor.value()["prompt"] and editor.save.isEnabled()
     editor.save.click()
@@ -592,3 +595,96 @@ def test_long_titles_can_be_read_in_full(ui):
     assert "удаление базы" in ui.window.tasks.model().index(row, 0).data(Qt.ItemDataRole.ToolTipRole)
     assert "удаление базы" in card.title.toolTip()
     ui.wait(lambda: card.brief.parts()[0].text == title)
+
+
+def test_every_missing_role_is_announced_before_the_task_starts(ui):
+    from agent_orchestrator.app.editors import NewTask
+
+    fake = ui.host.fake
+    for a in list(fake.agents.values()):
+        if a.project_id == 1 and a.role in ("dev", "reviewer"):
+            ui.host.do(fake.agents.__setitem__, a.id, a.model_copy(update={"active": False}))
+    ui.store.reload_agents(1)
+    queued = next(x.id for x in fake.tasks.values() if x.state == TaskState.QUEUED)
+    card = ui.card(queued)
+    ui.wait(lambda: "dev, reviewer" in card.no_agent.text())
+    assert "на шаге DEV" in card.no_agent.text() and "security" not in card.no_agent.text()
+    form = NewTask(ui.store, 1)
+    assert "dev, reviewer" in form.lacks.text()
+    review = next(x.id for x in fake.tasks.values() if x.state == TaskState.REVIEW)
+    card = ui.card(review)
+    assert "нет агента reviewer" in card.no_agent.text() and "dev" not in card.no_agent.text()  # DEV is behind it
+    card.create_agent.click()
+    assert ui.window.right.currentWidget().value()["role"] == "reviewer"
+
+
+def test_roles_of_the_steps_are_those_of_the_engine():
+    from agent_orchestrator.app.steps import ROLE_OF
+    from agent_orchestrator.engine.engine import ROLE_FOR_STEP
+
+    assert ROLE_OF == {step: role for step, role in ROLE_FOR_STEP.items() if role is not None}
+
+
+def test_missing_tokens_are_announced_on_every_page(ui, monkeypatch):
+    real, missing = ui.host.fake.service_status, ["AO_TELEGRAM_TOKEN"]
+
+    async def status():
+        return (await real()).model_copy(update={"missing_tokens": list(missing)})
+
+    monkeypatch.setattr(ui.host.fake, "service_status", status)
+    notice = ui.window.tokens
+    ui.store.reload_status()
+    ui.pump(0.1)
+    assert not notice.text()  # the notifications are optional
+    missing[:] = ["AO_GITHUB_TOKEN", "AO_TELEGRAM_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+    ui.store.reload_status()
+    ui.wait(lambda: notice.isVisible())
+    text = notice.text()
+    assert "AO_GITHUB_TOKEN" in text and "CLAUDE_CODE_OAUTH_TOKEN" in text and "TELEGRAM" not in text
+    assert "/home/user/.config/agent-orchestrator/env" in text
+    ui.window.show_page("history")
+    assert notice.isVisible() and ui.window.restart_tokens.text() == "Перезапустить"
+    ui.window.restart_tokens.click()
+    ui.wait(lambda: ui.asked)  # a step is running: the usual question
+    assert "Перезапустить" in ui.asked[0][0]
+
+
+def test_a_blocked_task_says_what_its_last_attempt_ran_into(ui):
+    fake = ui.host.fake
+    card = ui.card(3)
+    ui.wait(lambda: "timed out after 1800s" in card.reason.text())
+    assert "сбой шага REVIEW 3 раза подряд" in card.reason.text()
+    ui.host.do(fake._changed, fake.tasks[3], blocked_reason="сбой шага REVIEW 3 раза подряд: timed out after 1800s")
+    ui.wait(lambda: "подряд: timed" in card.reason.text() and card.detail.task.updated_at == ui.store.tasks[3].updated_at)
+    assert card.reason.text().count("timed out") == 1
+    assert "попытк" not in ui.card(4).reason.text()  # its last attempt had no error
+
+
+def test_an_error_repeated_in_part_is_not_shown_twice():
+    from agent_orchestrator.app.task_card import blocked_text
+    from agent_orchestrator.models import Attempt, AttemptStatus, Outcome
+
+    def text(reason, error):
+        task = Task(id=1, project_id=1, title="x", description="", acceptance_criteria=["x"], state=TaskState.BLOCKED,
+                     blocked_reason=reason, blocked_step=Step.DEV)
+        return blocked_text(task, [Attempt(id=1, task_id=1, step=Step.DEV, number=3, status=AttemptStatus.finished,
+                                           outcome=Outcome.crash, error=error, started_at=utcnow())])
+
+    long = "ошибка  сборки\n" + "x" * 500
+    assert text("сбой: ошибка сборки " + "x" * 200 + "…", long).count("ошибка сборки") == 1
+    assert "DEV №3: ошибка сборки" in text("сбой шага", long)
+
+
+def test_an_empty_log_of_a_recent_attempt_is_not_called_deleted(ui):
+    from datetime import timedelta
+
+    fake, now = ui.host.fake, utcnow()
+    last = max(a.id for a in fake.attempts.values() if a.task_id == 3)
+    for age, want in ((timedelta(minutes=5), "Лог пуст"), (timedelta(days=40), "Лог пуст или удалён")):
+        ui.host.do(fake.attempts.__setitem__, last, fake.attempts[last].model_copy(update={"started_at": now - age}))
+        ui.host.do(fake.logs[last].clear)
+        ui.window.card.close_task()
+        card = ui.card(3)
+        ui.wait(lambda: card.log.state.text() == "закончен")
+        said = card.log.log.view.placeholderText()
+        assert said.startswith(want) and ("удалён" in said) == ("удалён" in want)
