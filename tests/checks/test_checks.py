@@ -114,7 +114,7 @@ async def test_timeout_is_a_failure_and_kills_own_group(workspace, project, task
 async def test_checks_and_timeout_kill_use_run_as_prefix(workspace, project, task, clone, config, tmp_path):
     log = tmp_path / "wrap.log"
     wrapper = tmp_path / "wrap.sh"
-    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$1" = kill ] && exit 0\nexec "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\n[ "$1" = /bin/kill ] && exit 0\nexec "$@"\n')
     wrapper.chmod(0o755)
     config.run_as = [str(wrapper)]
     pidfile = tmp_path / "pid"
@@ -126,8 +126,8 @@ async def test_checks_and_timeout_kill_use_run_as_prefix(workspace, project, tas
     lines = log.read_text().splitlines()
     assert "/bin/sh -c echo hi" in lines
     assert any(ln.startswith("/bin/sh -c sleep 300") for ln in lines)
-    kills = [ln.split() for ln in lines if ln.startswith("kill ")]
-    assert len(kills) == 1 and kills[0][:3] == ["kill", "-KILL", "--"] and kills[0][3].startswith("-")
+    kills = [ln.split() for ln in lines if ln.startswith("/bin/kill ")]
+    assert len(kills) == 1 and kills[0][:3] == ["/bin/kill", "-KILL", "--"] and kills[0][3].startswith("-")
     assert res.outcome is Outcome.fail and "таймаут" in res.findings[0].scenario
     # the wrapper stub does not kill; our own killpg afterwards (own session only) must have
     for _ in range(50):

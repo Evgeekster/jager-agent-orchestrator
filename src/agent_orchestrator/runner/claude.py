@@ -14,6 +14,14 @@ from agent_orchestrator.runner.base import LineCallback, RunRequest, RunResult
 
 # Read-only roles (reviewer, security) get an allowlist of built-in tools, whatever their configuration says,
 # and the write tools are denied explicitly as well.
+# Programs the service runs as the agent user; absolute paths, the sudoers rule lists exactly these.
+SH_BIN = "/bin/sh"
+ENV_BIN = "/usr/bin/env"
+KILL_BIN = "/bin/kill"
+MKDIR_BIN = "/bin/mkdir"
+RM_BIN = "/bin/rm"
+CHMOD_BIN = "/bin/chmod"
+
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 KILL_GRACE_S = 5.0
@@ -49,7 +57,7 @@ def build_argv(config: Config, request: RunRequest) -> list[str]:
     """The prompt is not in argv: it goes through stdin (argv size limit, /proc visibility)."""
     snap = request.snapshot
     # sudo's env_reset drops our environment, so under run_as the extra variables travel via `env`.
-    env_prefix = ["env", *(f"{k}={v}" for k, v in request.extra_env.items())] if config.run_as and request.extra_env else []
+    env_prefix = [ENV_BIN, *(f"{k}={v}" for k, v in request.extra_env.items())] if config.run_as and request.extra_env else []
     argv = [
         *config.run_as, *env_prefix, config.claude_bin, "-p",
         "--output-format", "stream-json", "--verbose",
@@ -248,7 +256,7 @@ class ClaudeCodeRunner:
         if proc.returncode is not None:
             return problems
         if self._config.run_as:
-            cmd = [*self._config.run_as, "kill", "-KILL", "--", f"-{pgid}"]
+            cmd = [*self._config.run_as, KILL_BIN, "-KILL", "--", f"-{pgid}"]
             try:
                 killer = await asyncio.create_subprocess_exec(
                     *cmd, stdin=asyncio.subprocess.DEVNULL,

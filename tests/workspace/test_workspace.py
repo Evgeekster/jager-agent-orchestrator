@@ -178,7 +178,7 @@ async def test_run_as_prefixes_every_agent_command(tmp_path, project, task, git_
     task.base_commit = info.base_commit
     await ws.head(project, task)
     lines = log.read_text().splitlines()
-    assert lines and all(ln.split()[0] in {"git", "mkdir", "rm"} for ln in lines)
+    assert lines and all(ln.split()[0] in {"git", "/bin/mkdir", "/bin/rm"} for ln in lines)
     assert any(" clone " in f" {ln} " for ln in lines) and any("rev-parse HEAD" in ln for ln in lines)
     assert not any("fetch" in ln or "bundle create" in ln and "mirror" in ln for ln in lines)
 

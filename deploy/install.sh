@@ -13,7 +13,6 @@ if [ ! -x "$CLAUDE_BIN" ]; then
     echo "claude binary not found or not executable: $CLAUDE_BIN" >&2
     exit 1
 fi
-GIT_BIN="$(command -v git)"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # users and groups
@@ -22,21 +21,25 @@ id orchestrator >/dev/null 2>&1 || useradd --system --create-home --home-dir /va
     --shell /usr/sbin/nologin orchestrator
 id agent >/dev/null 2>&1 || useradd --create-home --home-dir /home/agent --shell /bin/bash agent
 
+# the service user must be in the UI group: it chgrps the socket to it
+usermod -aG orchestrator-ui orchestrator
+
 # sudoers: orchestrator may run only these programs, as agent, without a password.
 # !use_pty keeps agent processes out of a pty so the service can signal their process group.
 SUDOERS=/etc/sudoers.d/agent-orchestrator
 TMP="$(mktemp)"
 cat >"$TMP" <<RULES
 Defaults:orchestrator !use_pty
-orchestrator ALL=(agent) NOPASSWD: $CLAUDE_BIN, $GIT_BIN, /bin/sh, /usr/bin/env, /bin/kill
+orchestrator ALL=(agent) NOPASSWD: $CLAUDE_BIN, /usr/bin/git, /bin/sh, /usr/bin/env, /bin/kill, /bin/mkdir, /bin/rm, /bin/chmod
 RULES
 visudo -cf "$TMP"
 install -m 0440 -o root -g root "$TMP" "$SUDOERS"
 rm -f "$TMP"
 
-# directories
-install -d -m 0750 -o orchestrator -g orchestrator /var/lib/agent-orchestrator
-install -d -m 0750 -o orchestrator -g orchestrator /var/lib/agent-orchestrator/mirrors
+# directories: the agent user must traverse the state dir to reach the bundles (state.db itself stays private)
+install -d -m 0711 -o orchestrator -g orchestrator /var/lib/agent-orchestrator
+install -d -m 0711 -o orchestrator -g orchestrator /var/lib/agent-orchestrator/mirrors
+install -d -m 0755 -o orchestrator -g orchestrator /var/lib/agent-orchestrator/mirrors/bundles
 install -d -m 0755 -o root -g root /etc/agent-orchestrator
 chmod 0711 /home/agent  # the service must traverse it to reach the clones, nothing more
 install -d -m 0755 -o agent -g agent /home/agent/clones

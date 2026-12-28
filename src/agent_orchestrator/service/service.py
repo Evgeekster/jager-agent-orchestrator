@@ -152,7 +152,7 @@ class Service:
         try:
             os.chown(self.config.socket_path, -1, gid)
         except OSError as e:
-            log.warning("could not set socket group %s: %s", SOCKET_GROUP, e)
+            log.error("could not set socket group %s: %s", SOCKET_GROUP, e)
 
     async def _outbox_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():

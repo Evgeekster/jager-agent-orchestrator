@@ -104,7 +104,7 @@ async def test_json_schema_flag(config, fake_claude_env, tmp_path):
 def make_wrapper(tmp_path, log, fail_kill=False):
     """run_as stand-in: logs "<pid> <argv>" then execs the rest (or fails when asked to run `kill`)."""
     wrapper = tmp_path / "wrap.sh"
-    fail = 'if [ "$1" = kill ]; then echo "kill refused" >&2; exit 3; fi\n' if fail_kill else ""
+    fail = 'if [ "$1" = /bin/kill ]; then echo "kill refused" >&2; exit 3; fi\n' if fail_kill else ""
     wrapper.write_text(f'#!/bin/sh\necho "$$ $*" >> {log}\n{fail}exec "$@"\n')
     wrapper.chmod(0o755)
     return wrapper
@@ -117,7 +117,7 @@ async def test_run_as_prefix_and_env_argv(config, fake_claude_env, tmp_path):
     res = await ClaudeCodeRunner(cfg).run(request(tmp_path, extra_env={"AO_X": "1"}), Collector())
     assert res.exit_code == 0
     words = log.read_text().split()
-    assert words[1:5] == ["env", "AO_X=1", config.claude_bin, "-p"]
+    assert words[1:5] == ["/usr/bin/env", "AO_X=1", config.claude_bin, "-p"]
     assert "do the thing" not in log.read_text()
     assert (state / "prompt.txt").read_text() == "do the thing"
 
@@ -250,7 +250,7 @@ async def test_run_as_escalation_runs_scoped_kill_command(config, fake_claude_en
     assert res.timed_out and res.error == "timed out after 1s"
     main_line, kill_line = log.read_text().splitlines()
     pgid = main_line.split()[0]
-    assert kill_line.split()[1:] == ["kill", "-KILL", "--", f"-{pgid}"]
+    assert kill_line.split()[1:] == ["/bin/kill", "-KILL", "--", f"-{pgid}"]
 
 
 async def test_failed_kill_command_is_reported(config, fake_claude_env, tmp_path):

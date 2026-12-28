@@ -19,7 +19,7 @@ from agent_orchestrator.models import (
     Task,
 )
 
-from agent_orchestrator.runner.claude import build_env
+from agent_orchestrator.runner.claude import CHMOD_BIN, MKDIR_BIN, RM_BIN, build_env
 
 from . import git
 
@@ -93,7 +93,7 @@ class Workspace:
         existing = await self._agent_git(path, "config", "--get", BASE_COMMIT_KEY, check=False)
         if existing.code == 0 and existing.out.strip():
             return CloneInfo(path=path, branch=branch, base_commit=existing.out.strip())
-        await self._agent("rm", "-rf", "--", str(path))  # leftovers of an interrupted preparation
+        await self._agent(RM_BIN, "-rf", "--", str(path))  # leftovers of an interrupted preparation
 
         mirror = await self.sync_mirror(project)
         bundle = self._base_bundle(project, task)
@@ -102,7 +102,7 @@ class Workspace:
         await self._service_git(mirror, "bundle", "create", "-q", str(bundle), f"refs/heads/{project.base_branch}")
         os.chmod(bundle, 0o644)
 
-        await self._agent("mkdir", "-p", "--", str(path.parent))
+        await self._agent(MKDIR_BIN, "-p", "--", str(path.parent))
         await self._agent(
             self.config.git_bin, "-c", "core.hooksPath=/dev/null", "clone", "-q", "--no-tags",
             "--branch", project.base_branch, str(bundle), str(path),
@@ -196,10 +196,10 @@ class Workspace:
         """Bundle the task branch in the clone (as agent), fetch it into the mirror, return its sha."""
         clone, branch = self.clone_path(project, task), branch_name(task)
         bundle = self._task_bundle(project, task)
-        await self._agent("mkdir", "-p", "--", str(bundle.parent))
-        await self._agent("chmod", "755", "--", str(bundle.parent))
+        await self._agent(MKDIR_BIN, "-p", "--", str(bundle.parent))
+        await self._agent(CHMOD_BIN, "755", "--", str(bundle.parent))
         await self._agent_git(clone, "bundle", "create", "-q", str(bundle), f"refs/heads/{branch}")
-        await self._agent("chmod", "644", "--", str(bundle))
+        await self._agent(CHMOD_BIN, "644", "--", str(bundle))
         ref = f"refs/heads/{branch}"
         mirror = self.mirror_path(project)
         async with self._lock(project):

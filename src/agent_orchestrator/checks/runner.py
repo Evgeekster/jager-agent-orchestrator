@@ -23,7 +23,7 @@ from agent_orchestrator.models import (
 )
 from agent_orchestrator.models.entities import DETAIL_MAX
 from agent_orchestrator.runner.base import LineCallback
-from agent_orchestrator.runner.claude import build_env
+from agent_orchestrator.runner.claude import KILL_BIN, SH_BIN, build_env
 from agent_orchestrator.workspace.workspace import Workspace
 
 KILL_WAIT_S = 5.0
@@ -67,7 +67,7 @@ async def _kill_group(workspace: Workspace, pgid: int) -> None:
     if run_as:
         with contextlib.suppress(OSError):
             killer = await asyncio.create_subprocess_exec(
-                *run_as, "kill", "-KILL", "--", f"-{pgid}",
+                *run_as, KILL_BIN, "-KILL", "--", f"-{pgid}",
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             )
             await killer.wait()
@@ -89,7 +89,7 @@ async def _run_check(
 
     try:
         proc = await asyncio.create_subprocess_exec(
-            *workspace.config.run_as, "/bin/sh", "-c", check.command,
+            *workspace.config.run_as, SH_BIN, "-c", check.command,
             cwd=clone, env=build_env({}), stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             start_new_session=True,

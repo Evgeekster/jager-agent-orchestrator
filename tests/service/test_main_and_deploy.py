@@ -68,3 +68,73 @@ def test_unit_file_has_the_required_directives():
 def test_console_script_is_declared():
     toml = (Path(__file__).parents[2] / "pyproject.toml").read_text()
     assert 'agent-orchestrator = "agent_orchestrator.service.__main__:main"' in toml
+
+
+def _unit_lines():
+    return [ln.strip() for ln in (DEPLOY / "agent-orchestrator.service").read_text().splitlines()]
+
+
+def test_unit_lets_the_service_reach_the_ui_group():
+    lines = _unit_lines()
+    assert "SupplementaryGroups=orchestrator-ui" in lines
+    assert "RuntimeDirectoryMode=0755" in lines
+    assert not any("#" in ln and not ln.startswith("#") for ln in lines)  # systemd has no inline comments
+
+
+def test_install_script_state_dirs_are_traversable_by_agent():
+    text = (DEPLOY / "install.sh").read_text()
+    assert "usermod -aG orchestrator-ui orchestrator" in text
+    for spec in ("-m 0711 -o orchestrator -g orchestrator /var/lib/agent-orchestrator\n",
+                 "-m 0711 -o orchestrator -g orchestrator /var/lib/agent-orchestrator/mirrors\n",
+                 "-m 0755 -o orchestrator -g orchestrator /var/lib/agent-orchestrator/mirrors/bundles\n"):
+        assert spec in text
+
+
+def allowed_programs() -> set[str]:
+    for ln in (DEPLOY / "install.sh").read_text().splitlines():
+        if ln.startswith("orchestrator ALL=(agent) NOPASSWD:"):
+            return {p.strip() for p in ln.split("NOPASSWD:")[1].split(",")}
+    raise AssertionError("no sudoers rule")
+
+
+async def test_every_run_as_program_is_in_the_sudoers_list(config, git_remote, fake_claude_env, tmp_path):
+    from agent_orchestrator.checks import run_checks
+    from agent_orchestrator.models import AgentSnapshot, Attempt, Check, Project, Role, Step, Task
+    from agent_orchestrator.runner.base import RunRequest
+    from agent_orchestrator.runner.claude import ClaudeCodeRunner
+    from agent_orchestrator.workspace.workspace import Workspace
+
+    fake_claude_env("slow", FAKE_CLAUDE_SLEEP="30", FAKE_CLAUDE_IGNORE_TERM="1")
+    log = tmp_path / "wrap.log"
+    wrapper = tmp_path / "wrap.sh"
+    # records argv[0] of each wrapped command; stubs kill so only the service's own killpg acts
+    wrapper.write_text(f'#!/bin/sh\necho "$1" >> {log}\n[ "$1" = /bin/kill ] && exit 0\nexec "$@"\n')
+    wrapper.chmod(0o755)
+    cfg = config.model_copy(update={"run_as": [str(wrapper)]})
+    project = Project(name="demo", repo="o/d", remote_url=str(git_remote))
+    task = Task(id=7, project_id=1, title="t", description="d", acceptance_criteria=["x"])
+    ws = Workspace(cfg)
+    info = await ws.prepare_clone(project, task)
+    task.base_commit = info.base_commit
+    snap = AgentSnapshot(name="dev-1", role=Role.dev, cli="claude", model="m", prompt="p",
+                         allowed_tools=[], disallowed_tools=[], timeout_s=1)
+    (info.path / "f.txt").write_text("x\n")
+    await ws.checkpoint(project, task, Attempt(id=1, task_id=7, step=Step.DEV, number=1), snap)
+    await ws.export_branch(project, task)
+    await run_checks(ws, project, task, [Check(project_id=1, position=0, name="slow", command="sleep 300", timeout_s=1)])
+    await ClaudeCodeRunner(cfg, kill_grace_s=0.3).run(
+        RunRequest(snapshot=snap, prompt="p", cwd=info.path, extra_env={"AO_X": "1"}), _Sink()
+    )
+
+    used = set(log.read_text().split("\n")) - {""}
+    prod = {cfg.claude_bin: "/usr/local/bin/claude", cfg.git_bin: "/usr/bin/git"}
+    used = {prod.get(u, u) for u in used}
+    allowed = allowed_programs() | {"/usr/local/bin/claude"}  # install.sh substitutes $CLAUDE_BIN
+    allowed.discard("$CLAUDE_BIN")
+    assert {"/bin/mkdir", "/bin/rm", "/bin/chmod", "/bin/kill", "/bin/sh", "/usr/bin/env"} <= used
+    assert used <= allowed, sorted(used - allowed)
+
+
+class _Sink:
+    async def __call__(self, stream, text):
+        pass
