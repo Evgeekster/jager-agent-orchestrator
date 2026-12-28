@@ -114,10 +114,15 @@ async def test_service_quits_when_its_socket_disappears_or_is_replaced(paths):
     for replace in (False, True):
         await ensure_running(paths)
         pid = (await status(paths.socket))["pid"]
+        r, w = await asyncio.open_unix_connection(str(paths.socket))
+        w.write(p.encode(p.Request(id=1, method=p.SUBSCRIBE)))
+        await r.readline(), await r.readline()
         paths.socket.unlink()
         if replace:
             paths.socket.write_text("not ours")
         await gone(pid)
+        assert await r.read() == b"", "nobody asked for this stop: clients should start the service again"
+        w.close()
         paths.socket.unlink(missing_ok=True)
 
 

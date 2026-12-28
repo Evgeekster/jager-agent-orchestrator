@@ -20,8 +20,10 @@ KEY_MAX = 20_000  # characters between BEGIN and END
 _BEGIN = re.compile(KEY_HEADER)
 _END = re.compile(KEY_HEADER.replace("BEGIN", "END"))
 # What follows a header whose END is missing: base64 lines, real or JSON-escaped newlines, diff marks.
-_KEY_BODY = re.compile(r"(?:(?:\s|\\[nrt]|[+ -])*[A-Za-z0-9+/=]{16,})+")
-_KEY_LINE = re.compile(r"[+\- ]?\s*(?:[A-Za-z0-9+/=]*|(?:Proc-Type|DEK-Info|Version|Comment): .*)\s*")
+# Agents write this text: no two branches may match the same character, or a crafted line never ends.
+_KEY_GAP = re.compile(r"(?:[\s+-]|\\[nrt])*")
+_KEY_CHUNK = re.compile(r"[A-Za-z0-9+/=]{16,}")
+_KEY_LINE = re.compile(r"[+-]?(?:[A-Za-z0-9+/=]*|(?:Proc-Type|DEK-Info|Version|Comment): .*)")  # stripped
 _ESCAPE = re.compile(r"\\u00([0-7][0-9a-fA-F])|\\(/)")
 M = TypeVar("M", bound=BaseModel)
 
@@ -75,8 +77,9 @@ class Redactor:
             ):
                 stop = end.end()
             else:
-                body = _KEY_BODY.match(text, begin.end())
-                stop = body.end() if body else begin.end()
+                stop = begin.end()
+                while chunk := _KEY_CHUNK.match(text, _KEY_GAP.match(text, stop).end()):  # type: ignore[union-attr]
+                    stop = chunk.end()
             out += [text[done:begin.start()], MASK]
             done = stop
         return "".join([*out, text[done:]]) if out else text
@@ -91,7 +94,7 @@ class Redactor:
                 if _END.search(line):
                     inside = False
                     return MASK
-                if _KEY_LINE.fullmatch(line):
+                if _KEY_LINE.fullmatch(line.strip()):
                     return MASK
                 inside = False
             begins = list(_BEGIN.finditer(line))

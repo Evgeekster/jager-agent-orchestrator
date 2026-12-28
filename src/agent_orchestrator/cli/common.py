@@ -76,7 +76,7 @@ def call_service(args: argparse.Namespace, body: Callable[[ApiClient], Awaitable
         except OSError as exc:
             raise CliError(f"служба недоступна (сокет {args.socket}): {exc.strerror or exc}") from exc
         except ProtocolMismatch as exc:
-            raise CliError(f"служба другой версии, остановите её и повторите: {exc}") from exc
+            raise CliError(f"служба другой версии, выполните `ao service stop` и повторите: {exc}") from exc
         try:
             return await body(client)
         finally:

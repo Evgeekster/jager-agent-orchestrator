@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 
 from agent_orchestrator.models import Task
 from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, fenced, task_block
@@ -60,8 +61,16 @@ def system_prompt(project_prompt: str) -> str:
     return SCOPE + (PROJECT_NOTES + project_prompt if project_prompt.strip() else "")
 
 
-def build_security_prompt(task: Task, diff: str) -> str:
-    return task_block(task) + "\n## Diff to judge\n" + fenced(diff) + "\n## End of the diff\nReport the security findings."
+def build_security_prompt(task: Task, diff: str, commits: Sequence[tuple[str, str]] = ()) -> str:
+    """`commits`: (sha, diff) of each commit of the branch, if there is more than one."""
+    parts = [task_block(task), "\n## Diff to judge\n", fenced(diff)]
+    if commits:
+        parts.append(
+            "\n## Commits of the branch\nThe diff above is their sum, but each of them is published too. A credential or "
+            f'personal data in any of them is leaked even if a later one removes it: report it, a credential as "{SECRET}".\n'
+        )
+        parts += [f"\n### {sha}\n{fenced(text)}" for sha, text in commits]
+    return "".join(parts) + "\n## End of the data\nReport the security findings."
 
 
 # Offered for a project that has no security agent yet.

@@ -87,3 +87,26 @@ def test_models_are_redacted_whole(r):
     got = r.model(res)
     assert TOKEN not in got.model_dump_json() and got.outcome is Outcome.fail and isinstance(got, StepResult)
     assert r.known(f"{TOKEN} {keys.GITHUB}") == f"*** {keys.GITHUB}"
+
+
+PROBE = """
+import time
+from agent_orchestrator.security.redact import Redactor
+from tests.security.keys import PEM_HEAD
+gap = " " * 100_000
+for tail in (".", "\\\\n.", "+ - ."):
+    Redactor([]).redact(PEM_HEAD + gap + tail)
+    Redactor([]).redact(PEM_HEAD + "+ -" * 30_000 + tail)
+    feed = Redactor([]).line_filter()
+    feed(PEM_HEAD)
+    feed(gap + tail)
+    feed(PEM_HEAD)
+    feed("Comment: " + gap + tail)
+"""
+
+
+def test_a_key_header_followed_by_spaces_does_not_hang():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", PROBE], check=True, timeout=10)  # a stuck regex cannot be interrupted

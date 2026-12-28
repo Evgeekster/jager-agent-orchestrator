@@ -179,8 +179,8 @@ class ReviewExecutor(_Base):
     def _snapshot(self, snapshot: AgentSnapshot) -> AgentSnapshot:
         return snapshot
 
-    def _prompt(self, task: Task, diff: str) -> str:
-        return build_review_prompt(task, diff)
+    async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
+        return build_review_prompt(task, await self.workspace.diff(ctx.project, task, reviewed))
 
     def _parse(self, res: RunResult) -> list[FindingIn]:
         findings = parse_findings(res)
@@ -195,10 +195,9 @@ class ReviewExecutor(_Base):
         task = await self._prepare(ctx)
         reviewed = await self._reset_to_head(ctx, task)  # the sha the reviewer sees; blame targets it
         self.db.set_attempt_commits(ctx.attempt.id, reviewed, None)  # type: ignore[arg-type]
-        diff = await self.workspace.diff(ctx.project, task, reviewed)
         request = RunRequest(
             snapshot=self._snapshot(snapshot),
-            prompt=self._prompt(task, diff),
+            prompt=await self._prompt(ctx, task, reviewed),
             cwd=self.workspace.clone_path(ctx.project, task),
             ro_paths=_tool_paths(ctx),
             json_schema=self.schema,
@@ -241,8 +240,14 @@ class SecurityExecutor(ReviewExecutor):
     def _snapshot(self, snapshot: AgentSnapshot) -> AgentSnapshot:
         return snapshot.model_copy(update={"prompt": system_prompt(snapshot.prompt)})
 
-    def _prompt(self, task: Task, diff: str) -> str:
-        return build_security_prompt(task, diff)
+    async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
+        diff = await self.workspace.diff(ctx.project, task, reviewed)
+        commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
+        if len(commits) < 2:
+            return build_security_prompt(task, diff)
+        return build_security_prompt(task, diff, [
+            (sha, await self.workspace.commit_diff(ctx.project, task, parent, sha)) for parent, sha in commits
+        ])
 
     def _parse(self, res: RunResult) -> list[FindingIn]:
         findings = parse_findings(res)

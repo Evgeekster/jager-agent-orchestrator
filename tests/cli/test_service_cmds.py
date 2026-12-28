@@ -266,3 +266,26 @@ async def test_checked_commit_is_not_called_the_culprit(server, sock, facade, ca
     assert await asyncio.to_thread(run, "--socket", str(sock), "task", "errors", "1") == 0
     out = capsys.readouterr().out
     assert "проверенный коммит, виновник не установлен" in out and "abcdef1" in out and "dev-1" not in out
+
+
+async def test_stop_works_on_a_service_of_another_version(sock, capsys):
+    asked = []
+
+    async def handle(r, w):
+        w.write(p.encode(p.Event(event=p.HELLO, data={"protocol": 999, "service_version": "9"})))
+        if line := await r.readline():
+            asked.append(p.decode(line))
+            if not asked[-1].params["force"]:
+                w.write(p.encode(p.Response(id=1, error=p.ErrorBody(code=p.INVALID_STATE, message="идёт шаг"))))
+        w.close()
+
+    server = await asyncio.start_unix_server(handle, path=str(sock))
+    try:
+        assert await asyncio.to_thread(run, "--socket", str(sock), "project", "list") == 1
+        assert "ao service stop" in capsys.readouterr().err
+        assert await asyncio.to_thread(run, "--socket", str(sock), "service", "stop") == 1
+        assert "--force" in capsys.readouterr().err
+        assert await asyncio.to_thread(run, "--socket", str(sock), "service", "stop", "--force") == 0
+        assert [a.method for a in asked] == [p.SERVICE_STOP] * 2
+    finally:
+        server.close()

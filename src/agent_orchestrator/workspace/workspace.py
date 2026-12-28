@@ -260,6 +260,13 @@ class Workspace:
         """For the history: the whole change of one DEV commit. The caller redacts and truncates."""
         return (await self._clone_git(self.clone_path(project, task), *DIFF, "--text", parent, sha, "--")).out
 
+    async def branch_commits(self, project: Project, task: Task, rev: str) -> list[tuple[str, str]]:
+        """(parent, sha) of every commit publishing `rev` would add to the base, oldest first."""
+        out = (await self._clone_git(
+            self.clone_path(project, task), "rev-list", "--reverse", "--parents", f"{self._base(task)}..{rev}", "--"
+        )).out
+        return [(row.split()[1], row.split()[0]) for row in out.splitlines()]
+
     async def commit_files(self, project: Project, task: Task, parent: str, sha: str) -> list[CommitFile]:
         """For the history: files of one DEV commit with their line counts (None: binary)."""
         out = (await self._clone_git(self.clone_path(project, task), *DIFF, "--numstat", "-z", parent, sha, "--")).out

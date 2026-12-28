@@ -102,6 +102,7 @@ class Service:
         self.env_file = env_file or Paths.from_env().env_file
         self.started_at = utcnow()
         self._stop: asyncio.Event | None = None
+        self._socket_lost = False
         self.outbox_interval_s = OUTBOX_INTERVAL_S
         self._http: httpx.AsyncClient | None = None
         self._githost_factory = githost_factory or self._default_githost
@@ -175,7 +176,8 @@ class Service:
         ]
         try:
             await stop.wait()
-            await self.api.announce_stop()
+            if not self._socket_lost:  # that is no wish of the user: clients should start a new service
+                await self.api.announce_stop()
         finally:
             engine.cancel()  # interrupts a running attempt; the task keeps its state and the step re-runs
             for t in side:
@@ -202,6 +204,7 @@ class Service:
         ours = identity()
         while ours is not None and identity() == ours:
             await asyncio.sleep(SOCKET_CHECK_S)
+        self._socket_lost = True
         log.warning("the socket %s is gone, stopping", self.config.socket_path)
         stop.set()
 

@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from agent_orchestrator.api import protocol as p
-from agent_orchestrator.api.client import ApiClient, ConnectionLost
+from agent_orchestrator.api.client import ApiClient, ConnectionLost, ProtocolMismatch
 from agent_orchestrator.launcher import answers, config_problem, service_socket
 from agent_orchestrator.models import Config
 from agent_orchestrator.paths import Paths
@@ -251,6 +251,26 @@ def _alive(pid: int) -> bool:
         return False
 
 
+async def _stop_other_version(socket: Path, force: bool) -> None:
+    """ApiClient does not talk to it, but `service.stop` is how one gets rid of it after an upgrade."""
+    reader, writer = await asyncio.open_unix_connection(str(socket), limit=p.MAX_REPLY_BYTES)
+    try:
+        await reader.readline()  # hello
+        writer.write(p.encode(p.Request(id=1, method=p.SERVICE_STOP, params={"force": force})))
+        async with asyncio.timeout(STOP_WAIT_S):
+            while line := await reader.readline():
+                msg = p.decode(line)
+                if isinstance(msg, p.Response) and msg.error is not None:
+                    hint = "" if force else "; чтобы остановить всё равно, добавьте --force"
+                    raise CliError(f"сервис другой версии не остановился: {msg.error.message}{hint}")
+    except ConnectionError:
+        pass  # it is gone
+    except (TimeoutError, p.ProtocolError):
+        raise CliError("сервис другой версии не ответил на просьбу остановиться, завершите его процесс вручную") from None
+    finally:
+        writer.transport.abort()
+
+
 def stop(args: argparse.Namespace) -> int:
     async def request(client: ApiClient, force: bool) -> None:
         with contextlib.suppress(ConnectionLost):  # it went down before we read the reply
@@ -278,7 +298,14 @@ def stop(args: argparse.Namespace) -> int:
         emit(args, {"stopped": True}, "Сервис остановлен.")
         return 0
 
-    return _without_start(args, body, 0)
+    try:
+        return _without_start(args, body, 0)
+    except CliError as e:
+        if not isinstance(e.__cause__, ProtocolMismatch):
+            raise
+    asyncio.run(_stop_other_version(Path(args.socket), args.force))
+    emit(args, {"stopped": True}, "Сервис остановлен.")
+    return 0
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:

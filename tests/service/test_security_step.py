@@ -127,3 +127,30 @@ async def test_without_a_security_agent_the_task_stops_with_a_reason(svc, git_re
 async def test_security_cannot_be_switched_off(svc, git_remote):
     with pytest.raises((ApiError, ValueError)):
         await setup_project(svc, git_remote, enabled_steps=[Step.DEV, Step.CHECKS, Step.REVIEW, Step.PUBLISH])
+
+
+async def test_security_sees_what_an_earlier_commit_of_the_branch_contained(svc, git_remote, fake_claude_env, githost):
+    """Every commit of the branch is published, so a password removed in a later round is still leaked."""
+    state = fake_claude_env("write", FAKE_CLAUDE_CONTENT="password = 'hunter2-old'")
+    project = await setup_project(svc, git_remote)
+    task = await step_until(svc, (await add(svc, project)).id, states=(TaskState.REVIEW,))
+    fake_claude_env("findings_high")
+    task = await svc.engine.run_one_step(task)
+    fake_claude_env("write", FAKE_CLAUDE_CONTENT="password = ask()")
+    task = await step_until(svc, task.id, states=(TaskState.REVIEW,))
+    fake_claude_env("findings_none")
+    task = await svc.engine.run_one_step(task)
+    assert "hunter2-old" not in await svc.workspace.diff(project, task, task.head_commit)
+    fake_claude_env("security_secret")
+    task = await svc.engine.run_one_step(task)
+    assert "hunter2-old" in (state / "prompt.txt").read_text()
+    assert task.state == TaskState.BLOCKED and task.tainted
+    abandoned = task.head_commit
+
+    await svc.retry_task(task.id)  # the new branch does not contain the old commits: they are not shown any more
+    fake_claude_env("write", FAKE_CLAUDE_CONTENT="password = ask()")
+    task = await step_until(svc, task.id, states=(TaskState.REVIEW,))
+    fake_claude_env("findings_none")
+    task = await step_until(svc, task.id, states=(TaskState.PUBLISH,))
+    prompt = (state / "prompt.txt").read_text()
+    assert "hunter2-old" not in prompt and abandoned not in prompt and "ask()" in prompt
