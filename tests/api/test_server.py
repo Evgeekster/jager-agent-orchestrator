@@ -46,13 +46,64 @@ async def test_socket_mode_and_stale_file(sock, facade, bus):
     first = ApiServer(sock, facade, bus)
     await first.start()
     assert stat.S_IMODE(os.stat(sock).st_mode) == 0o660
-    first._server.close()  # simulate a crash: the socket file stays behind
+    first._server.close()  # simulate a crash: the socket file stays behind, nobody listens
     second = ApiServer(sock, facade, bus)
     await second.start()
     async with ApiClient(sock) as c:
         assert (await c.call(p.PROJECT_LIST))["projects"][0]["name"] == "demo"
     await second.stop()
     await first.stop()
+
+
+async def test_refuses_to_replace_live_server(server, sock, facade, bus):
+    with pytest.raises(RuntimeError, match="сервис уже запущен"):
+        await ApiServer(sock, facade, bus).start()
+    async with ApiClient(sock) as c:  # the running server was not disturbed
+        assert await c.call(p.PROJECT_LIST)
+
+
+async def test_socket_never_wider_than_660(sock, facade, bus, monkeypatch):
+    modes = []
+    real_chmod = os.chmod
+
+    def spy(path, mode, *a, **kw):
+        modes.append(stat.S_IMODE(os.stat(path).st_mode))  # mode right before our chmod
+        return real_chmod(path, mode, *a, **kw)
+
+    monkeypatch.setattr(os, "chmod", spy)
+    old = os.umask(0o022)
+    try:
+        srv = ApiServer(sock, facade, bus)
+        await srv.start()
+        assert os.umask(old) == 0o022  # umask restored
+    finally:
+        os.umask(old)
+    assert modes and modes[0] & 0o007 == 0 and modes[0] & ~0o660 == 0
+    assert stat.S_IMODE(os.stat(sock).st_mode) == 0o660
+    await srv.stop()
+
+
+async def test_call_after_peer_closes_raises(tmp_path_factory):
+    path = tmp_path_factory.mktemp("s") / "h.sock"
+    writers = []
+
+    async def peer(_, w):
+        w.write(p.encode(p.hello_event("x")))
+        await w.drain()
+        w.write_eof()  # half-close: we stop sending, but the client socket stays writable
+        writers.append(w)
+
+    srv = await asyncio.start_unix_server(peer, path=str(path))
+    c = ApiClient(path)
+    await c.connect()
+    await asyncio.sleep(0.1)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(c.call(p.PROJECT_LIST), 2)
+    await c.close()
+    for w in writers:
+        w.close()
+    srv.close()
+    await srv.wait_closed()
 
 
 async def test_version_mismatch(tmp_path_factory):
@@ -191,7 +242,7 @@ async def test_slow_subscriber_disconnected_others_keep_working(server, sock, bu
 
 
 async def start_server(sock, facade, bus):
-    srv = ApiServer(sock, facade, bus, client_queue_max=1000)
+    srv = ApiServer(sock, facade, bus)
     await srv.start()
     return srv
 
@@ -243,3 +294,32 @@ async def test_follow_log_ends_when_attempt_finishes(server, sock, facade, bus):
 def EventBus_():
     from agent_orchestrator.engine.events import EventBus
     return EventBus(queue_size=100)
+
+
+async def test_follow_log_ends_if_attempt_already_finished(server, sock, facade):
+    facade.log_lines = [log_line(1), log_line(2)]
+    facade.attempt_status = AttemptStatus.finished
+    async def collect():
+        return [ln.seq async for ln in follow_log(sock, 7, 1)]
+
+    got = await asyncio.wait_for(collect(), 5)
+    assert got == [1, 2]
+
+
+async def test_follow_log_ends_after_attempt_finished_while_disconnected(sock, facade):
+    bus = EventBus_()
+    facade.log_lines = [log_line(1)]
+    srv = await start_server(sock, facade, bus)
+    it = follow_log(sock, 7, 1, reconnect_delay=0.02)
+    assert (await asyncio.wait_for(anext(it), 5)).seq == 1
+    nxt = asyncio.create_task(anext(it))
+    await asyncio.sleep(0.05)
+    await srv.stop()
+    facade.log_lines.append(log_line(2))
+    facade.attempt_status = AttemptStatus.finished
+    await asyncio.sleep(0.1)
+    srv = await start_server(sock, facade, bus)
+    assert (await asyncio.wait_for(nxt, 5)).seq == 2
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(it), 5)
+    await srv.stop()

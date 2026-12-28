@@ -6,7 +6,7 @@ from typing import Any
 
 from agent_orchestrator.api.protocol import ApiError, LogPage, TaskDetail
 from agent_orchestrator.models import (
-    Agent, Attempt, AttributionKind, Check, ErrorReport, FindingStatus, LogLine, LogStream, Project,
+    Agent, Attempt, AttemptStatus, AttributionKind, Check, ErrorReport, FindingStatus, LogLine, LogStream, Project,
     Role, Severity, Step, Task, TaskState,
 )
 
@@ -40,6 +40,7 @@ class FakeFacade:
         self.errors = [make_error()]
         self.log_lines: list[LogLine] = []
         self.fail_with: Exception | None = None
+        self.attempt_status = AttemptStatus.running
 
     def _rec(self, name: str, *a: Any, **kw: Any) -> None:
         self.calls.append((name, a, kw))
@@ -107,7 +108,8 @@ class FakeFacade:
     async def read_log(self, attempt_id: int, from_seq: int, limit: int) -> LogPage:
         self._rec("read_log", attempt_id, from_seq, limit)
         lines = [ln for ln in self.log_lines if ln.attempt_id == attempt_id and ln.seq >= from_seq][:limit]
-        return LogPage(lines=lines, next_seq=lines[-1].seq + 1 if lines else from_seq)
+        return LogPage(lines=lines, next_seq=lines[-1].seq + 1 if lines else from_seq,
+                       attempt_status=self.attempt_status)
 
 
 def log_line(seq: int, attempt_id: int = 7) -> LogLine:

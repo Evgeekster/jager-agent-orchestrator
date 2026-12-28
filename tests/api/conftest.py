@@ -23,7 +23,7 @@ def bus():
 
 @pytest.fixture
 async def server(sock, facade, bus):
-    srv = ApiServer(sock, facade, bus, client_queue_max=5)
+    srv = ApiServer(sock, facade, bus)
     await srv.start()
     yield srv
     await srv.stop()

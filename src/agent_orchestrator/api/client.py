@@ -34,6 +34,7 @@ class ApiClient:
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._events: asyncio.Queue[Any] = asyncio.Queue()
         self._next_id = 1
+        self._closed = False  # set once the read loop ended: the peer is gone
 
     async def connect(self) -> None:
         self._reader, self._writer = await asyncio.open_unix_connection(
@@ -108,11 +109,12 @@ class ApiClient:
         except (ConnectionError, ValueError, asyncio.IncompleteReadError):
             pass
         finally:
+            self._closed = True
             self._fail_pending()
             self._events.put_nowait(_CLOSED)
 
     async def call(self, method: str, **params: Any) -> Any:
-        if self._writer is None or self._writer.is_closing():
+        if self._writer is None or self._writer.is_closing() or self._closed:
             raise ConnectionLost("not connected")
         req_id = self._next_id
         self._next_id += 1
@@ -158,10 +160,13 @@ async def follow_log(
     next_seq = from_seq
     failures = 0
 
+    status = AttemptStatus.running
+
     async def history(client: ApiClient) -> AsyncIterator[LogLine]:
-        nonlocal next_seq
+        nonlocal next_seq, status
         while True:
             page = await client.call(p.LOG_READ, attempt_id=attempt_id, from_seq=next_seq, limit=page_size)
+            status = AttemptStatus(page["attempt_status"])
             if not page["lines"]:
                 return
             for raw in page["lines"]:
@@ -178,6 +183,8 @@ async def follow_log(
             await client.call(p.SUBSCRIBE)
             async for line in history(client):
                 yield line
+            if stop_when_finished and status != AttemptStatus.running:
+                return  # attempt is over and its log is drained (also covers finishing while disconnected)
             finished = False
             async for ev in client.events():
                 if ev.event == p.LOG and ev.data.get("attempt_id") == attempt_id:

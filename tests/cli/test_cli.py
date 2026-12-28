@@ -176,3 +176,12 @@ async def test_log_follow_until_attempt_finishes(ao, facade, bus):
     code, out, _ = await asyncio.wait_for(ao("log", "7", "--follow"), 10)
     await prod
     assert code == 0 and out.splitlines() == ["[0] line 0", "[1] line 1"]
+
+
+async def test_log_follow_on_finished_attempt_exits(ao, facade):
+    from agent_orchestrator.models import AttemptStatus
+
+    facade.log_lines = [log_line(0), log_line(1)]
+    facade.attempt_status = AttemptStatus.finished
+    code, out, _ = await asyncio.wait_for(ao("log", "7", "--follow"), 10)
+    assert code == 0 and out.splitlines() == ["[0] line 0", "[1] line 1"]

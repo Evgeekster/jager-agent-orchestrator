@@ -76,13 +76,11 @@ class ApiServer:
         socket_path: Path,
         facade: p.ServiceFacade,
         bus: EventBus,
-        client_queue_max: int = 1000,
         service_version: str = "0.1.0",
     ) -> None:
         self.socket_path = Path(socket_path)
         self.facade = facade
         self.bus = bus
-        self.client_queue_max = client_queue_max
         self.service_version = service_version
         self._server: asyncio.AbstractServer | None = None
         self._writers: set[asyncio.StreamWriter] = set()
@@ -103,10 +101,14 @@ class ApiServer:
         }
 
     async def start(self) -> None:
-        self._remove_stale_socket()
-        self._server = await asyncio.start_unix_server(
-            self._handle_connection, path=str(self.socket_path), limit=MAX_LINE_BYTES
-        )
+        await self._remove_stale_socket()
+        old_umask = os.umask(0o117)  # the socket is never even briefly wider than 0o660
+        try:
+            self._server = await asyncio.start_unix_server(
+                self._handle_connection, path=str(self.socket_path), limit=MAX_LINE_BYTES
+            )
+        finally:
+            os.umask(old_umask)
         os.chmod(self.socket_path, SOCKET_MODE)
 
     async def stop(self) -> None:
@@ -119,14 +121,21 @@ class ApiServer:
             self._server = None
         self.socket_path.unlink(missing_ok=True)
 
-    def _remove_stale_socket(self) -> None:
+    async def _remove_stale_socket(self) -> None:
         try:
             mode = self.socket_path.lstat().st_mode
         except FileNotFoundError:
             return
         if not stat.S_ISSOCK(mode):
             raise RuntimeError(f"{self.socket_path} exists and is not a socket")
-        self.socket_path.unlink()
+        try:
+            _, w = await asyncio.open_unix_connection(str(self.socket_path))
+        except (ConnectionRefusedError, FileNotFoundError):
+            self.socket_path.unlink(missing_ok=True)  # nobody listens: stale
+            return
+        w.close()
+        await w.wait_closed()
+        raise RuntimeError(f"сервис уже запущен (сокет {self.socket_path} занят)")
 
     # --- connection handling -------------------------------------------------
 

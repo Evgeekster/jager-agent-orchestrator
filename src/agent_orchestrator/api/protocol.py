@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, StrictInt, ValidationError
 from agent_orchestrator.models import (
     Agent,
     Attempt,
+    AttemptStatus,
     Check,
     ErrorReport,
     LogLine,
@@ -143,6 +144,7 @@ class TaskDetail(BaseModel):
 class LogPage(BaseModel):
     lines: list[LogLine]
     next_seq: int
+    attempt_status: AttemptStatus  # lets followers stop once the log is drained and the attempt is over
 
 
 class ServiceFacade(Protocol):
