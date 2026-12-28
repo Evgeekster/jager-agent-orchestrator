@@ -190,3 +190,19 @@ def test_new_columns_round_trip(tmp_path):
     assert db.list_findings(t.id)[0].category == db.task_errors(t.id)[0].category == "injection"
     assert json.loads(db._conn.execute("SELECT sandbox_ro_paths FROM projects").fetchone()[0]) == []
     db.close()
+
+
+def test_tasks_past_review_go_back_to_security(v2_path):
+    """Code that never saw the SECURITY step must not be published after the upgrade."""
+    c = sqlite3.connect(v2_path)
+    for tid, state, step in ((2, "PUBLISH", None), (3, "QA", None), (4, "BLOCKED", "PUBLISH"), (5, "BLOCKED", "DEV"),
+                             (6, "HUMAN", None)):
+        c.execute(
+            "INSERT INTO tasks(id, project_id, title, description, acceptance_criteria, state, blocked_step,"
+            " created_at, updated_at) VALUES (?, 1, 'T', 'd', '[\"ok\"]', ?, ?, ?, ?)", (tid, state, step, TS, TS))
+    c.commit()
+    c.close()
+    db = migrated(v2_path)
+    got = {t.id: (t.state.value, t.blocked_step and t.blocked_step.value) for t in db.list_tasks()}
+    assert got == {1: ("REVIEW", None), 2: ("SECURITY", None), 3: ("SECURITY", None), 4: ("BLOCKED", "SECURITY"),
+                   5: ("BLOCKED", "DEV"), 6: ("HUMAN", None)}

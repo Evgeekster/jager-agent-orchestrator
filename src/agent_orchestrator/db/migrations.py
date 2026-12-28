@@ -94,6 +94,9 @@ def _v2_to_v3(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
     for pid, steps in conn.execute("SELECT id, enabled_steps FROM projects").fetchall():
         conn.execute("UPDATE projects SET enabled_steps=? WHERE id=?", (json.dumps(_with_security(json.loads(steps))), pid))
+    # unpublished code that was already past REVIEW has not been through SECURITY
+    conn.execute("UPDATE tasks SET state='SECURITY' WHERE state IN ('QA', 'PUBLISH')")
+    conn.execute("UPDATE tasks SET blocked_step='SECURITY' WHERE state='BLOCKED' AND blocked_step IN ('QA', 'PUBLISH')")
     conn.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
 
 
