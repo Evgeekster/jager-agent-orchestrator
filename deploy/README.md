@@ -1,24 +1,49 @@
-# Развёртывание
+# Установка
 
-Файлы здесь написаны, но не запускались ни разу. Все шаги выполняет человек.
+Всё работает от вашего обычного пользователя, права администратора нужны только пакетному менеджеру, если в системе нет
+`bubblewrap`, `slirp4netns`, `iproute2` или `git`. Агенты, проверки проекта и git в рабочих папках запускаются в песочнице
+`bubblewrap`; выключить её нельзя.
 
 ## Шаги
 
-1. Установить пакет и `claude`: `uv sync` в `/opt/agent-orchestrator`, `claude` по пути из `config.toml`
-   (`claude_bin` должен совпадать с путём в sudoers: абсолютный путь).
-2. `sudo deploy/install.sh /usr/local/bin/claude`. Скрипт создаёт пользователей `orchestrator` и `agent`,
-   группу `orchestrator-ui`, правило sudoers, каталоги и unit.
-   Правило: `orchestrator` без пароля запускает от `agent` только `claude`, `git`, `/bin/sh`, `/usr/bin/env`
-   и `/bin/kill`; `Defaults:orchestrator !use_pty` оставляет процессы агента без pty.
-3. Один раз войти под `agent` и выполнить `claude` для авторизации (подписка, не API-ключ).
-4. Заполнить `/etc/agent-orchestrator/env`: `AO_GITHUB_TOKEN` (права на PR и push), `AO_TELEGRAM_TOKEN`.
-5. Проверить конфиг: `agent-orchestrator check-config --config /etc/agent-orchestrator/config.toml`.
-6. Добавить пользователей приложения в группу сокета: `sudo usermod -aG orchestrator-ui <user>`.
-7. `sudo systemctl enable --now agent-orchestrator`, затем `ao project list`.
+1. Поставить зависимости проекта: `uv sync`.
+2. `uv run ao setup`. Команда создаёт каталоги, `config.toml`, пустой файл `env` и ярлык приложения. Существующее не меняет.
+3. Выполнить `claude setup-token` и записать токены в `~/.config/agent-orchestrator/env` (права 0600):
 
-## Заметки
+       CLAUDE_CODE_OAUTH_TOKEN=...
+       AO_GITHUB_TOKEN=...
+       AO_TELEGRAM_TOKEN=...
 
-- Сокет `/run/agent-orchestrator/api.sock` с правами 0660 и группой `orchestrator-ui` (группа ставится при старте, если она есть).
-- Токены только в `env`, не в `config.toml`. В логи они не попадают.
-- Остановка (`systemctl stop`): текущая попытка прерывается, состояние задачи не меняется, шаг идёт заново после старта.
-- Сообщение о падении сервиса: раскомментировать `OnFailure=` в unit и создать `agent-orchestrator-failed@.service`.
+   `AO_GITHUB_TOKEN` нужен для push и PR, `AO_TELEGRAM_TOKEN` для уведомлений.
+4. `uv run ao doctor`. Команда запускает настоящую песочницу и проверяет сеть, `claude`, git и наличие токенов.
+5. `uv run ao project save docs/examples/project.toml` со своим проектом. Сервис запустится сам.
+
+## Где что лежит
+
+| Что | Где |
+| --- | --- |
+| `config.toml`, `env` | `~/.config/agent-orchestrator` |
+| База, зеркала, рабочие папки, `service.log` | `~/.local/state/agent-orchestrator` |
+| Сокет | `$XDG_RUNTIME_DIR/agent-orchestrator/api.sock` |
+
+Переменные `XDG_CONFIG_HOME`, `XDG_STATE_HOME` и `XDG_RUNTIME_DIR` учитываются.
+
+## Сервис
+
+- `ao` и приложение запускают сервис сами. Если задан `AO_SOCKET` или `--socket`, автозапуска нет.
+- `ao service status` показывает состояние, `ao service stop` останавливает. Прерванный шаг начнётся заново после запуска.
+- После изменения `env` или `config.toml` сервис надо перезапустить.
+
+## Проект
+
+- `remote_url` только `https://github.com/владелец/репозиторий` или абсолютный путь к локальному репозиторию.
+- Инструменты вне `/usr` перечисляются в `sandbox_ro_paths`, например `~/.local/bin/uv`. Они видны только на чтение.
+  Домашняя папка целиком, `~/.ssh`, `~/.config`, `~/.claude` и похожие места запрещены.
+- Кеша между запусками нет: зависимости ставятся заново при каждой проверке.
+- `protected_paths`: шаблоны файлов, которые задача не должна менять; `каталог/` защищает всё внутри. Укажите там тесты и
+  скрипты, которые запускают проверки.
+
+## Чего песочница не закрывает
+
+- Побег из неё даёт права вашего пользователя.
+- Агент видит токен Claude и имеет выход в интернет.

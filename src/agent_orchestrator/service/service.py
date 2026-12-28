@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import grp
 import logging
-import os
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 
@@ -50,6 +49,9 @@ from agent_orchestrator.notify.base import Notifier
 from agent_orchestrator.publish import GitHubHost
 from agent_orchestrator.runner.base import AgentRunner
 from agent_orchestrator.runner.claude import ClaudeCodeRunner
+from agent_orchestrator.sandbox.base import Sandbox, SandboxError
+from agent_orchestrator.sandbox.bwrap import resolve_ro_paths
+from agent_orchestrator.sandbox.runner import BwrapSandbox
 from agent_orchestrator.workspace.git import GitError, remote_url_problem
 from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
@@ -59,7 +61,6 @@ from .fake_githost import FileGitHost
 
 log = logging.getLogger(__name__)
 
-SOCKET_GROUP = "orchestrator-ui"
 OUTBOX_INTERVAL_S = 5.0
 PURGE_INTERVAL_S = 24 * 3600.0
 STOP_WAIT_S = 30.0
@@ -77,6 +78,7 @@ class Service:
         self,
         config: Config,
         *,
+        sandbox: Sandbox | None = None,
         runner: AgentRunner | None = None,
         githost_factory: GitHostFactory | None = None,
         notifier_factory: NotifierFactory | None = None,
@@ -84,8 +86,10 @@ class Service:
         self.config = config
         self.db = Database(config.db_path, log_cap_bytes=config.log_cap_bytes)
         self.bus = EventBus(queue_size=config.client_queue_max)
-        self.workspace = Workspace(config)
-        self.runner = runner or ClaudeCodeRunner(config)
+        self.private_dirs = [config.db_path.parent, config.clone_root, config.mirror_root, config.socket_path.parent]
+        self.sandbox = sandbox or BwrapSandbox(self.private_dirs)
+        self.workspace = Workspace(config, self.sandbox)
+        self.runner = runner or ClaudeCodeRunner(config, self.sandbox)
         self.outbox_interval_s = OUTBOX_INTERVAL_S
         self._http: httpx.AsyncClient | None = None
         self._githost_factory = githost_factory or self._default_githost
@@ -148,7 +152,6 @@ class Service:
         self.db.migrate()
         await self.engine.recover()
         await self.api.start()
-        self._apply_socket_group()
         engine = asyncio.create_task(self.engine.run_forever(stop), name="engine")
         side = [
             asyncio.create_task(self._outbox_loop(stop), name="outbox"),
@@ -167,17 +170,6 @@ class Service:
 
     def close(self) -> None:
         self.db.close()
-
-    def _apply_socket_group(self) -> None:
-        try:
-            gid = grp.getgrnam(SOCKET_GROUP).gr_gid
-        except KeyError:
-            log.info("group %s does not exist; socket keeps its owner group", SOCKET_GROUP)
-            return
-        try:
-            os.chown(self.config.socket_path, -1, gid)
-        except OSError as e:
-            log.error("could not set socket group %s: %s", SOCKET_GROUP, e)
 
     async def _outbox_loop(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -209,6 +201,10 @@ class Service:
             raise ApiError("validation_error", str(e)) from None
         if (problem := remote_url_problem(project.remote_url)) is not None:
             raise ApiError("validation_error", problem)
+        try:
+            resolve_ro_paths([Path(p) for p in project.sandbox_ro_paths], protected=self.private_dirs)
+        except SandboxError as e:
+            raise ApiError("validation_error", str(e)) from None
         unsupported = [s.value for s in project.enabled_steps if s not in STAGE1_STEPS]
         if unsupported:
             raise ApiError("validation_error", f"шаги пока не поддерживаются: {unsupported}")

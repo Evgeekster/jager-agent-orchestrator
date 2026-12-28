@@ -8,6 +8,7 @@ import pytest
 from agent_orchestrator.models import AttributionKind, Config
 from agent_orchestrator.workspace import git
 from agent_orchestrator.workspace.workspace import Workspace
+from tests.fakes.direct_sandbox import DirectSandbox
 from tests.workspace.conftest import make_attempt, sh
 
 
@@ -166,26 +167,6 @@ async def test_sync_mirror_picks_up_new_base_commits(workspace, project, git_rem
     assert sh(mirror, "git", "rev-parse", "main").strip() != before
 
 
-async def test_run_as_prefixes_every_agent_command(tmp_path, project, task, git_remote):
-    """A recording `run_as` wrapper must see every command touching the clone."""
-    log = tmp_path / "run_as.log"
-    wrapper = tmp_path / "wrap.sh"
-    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexec "$@"\n')
-    wrapper.chmod(0o755)
-    cfg = Config(
-        db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c2",
-        mirror_root=tmp_path / "m2", run_as=[str(wrapper)],
-    )
-    ws = Workspace(cfg)
-    info = await ws.prepare_clone(project, task)
-    task.base_commit = info.base_commit
-    await ws.head(project, task)
-    lines = log.read_text().splitlines()
-    assert lines and all(ln.split()[0] in {"git", "/bin/mkdir", "/bin/rm"} for ln in lines)
-    assert any(" clone " in f" {ln} " for ln in lines) and any("rev-parse HEAD" in ln for ln in lines)
-    assert not any("fetch" in ln or "bundle create" in ln and "mirror" in ln for ln in lines)
-
-
 # --- credentials: the token never reaches argv, URLs, errors or surviving files -----------
 
 def test_credentials_only_for_https_and_cleaned_up():
@@ -222,7 +203,7 @@ async def test_token_stays_out_of_argv_and_errors(tmp_path, monkeypatch, project
     )
     (cfg.mirror_root / "demo.git").mkdir(parents=True)
     proj = project.model_copy(update={"remote_url": "https://github.com/owner/demo.git"})
-    ws = Workspace(cfg)
+    ws = Workspace(cfg, DirectSandbox())
     with pytest.raises(git.GitError) as e:
         await ws.sync_mirror(proj)
     assert "ghp_SECRET123" not in str(e.value) and "***" in str(e.value)
@@ -251,41 +232,6 @@ async def test_blame_survives_commit_subject_failure(workspace, project, task, c
     assert attr.commit_subject is None and attr.snippet == "# test repo"
 
 
-def _env_dumping_wrapper(tmp_path):
-    log, envlog = tmp_path / "wrap.log", tmp_path / "wrap.env"
-    wrapper = tmp_path / "wrap.sh"
-    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\nenv >> {envlog}\nexec "$@"\n')
-    wrapper.chmod(0o755)
-    return wrapper, log, envlog
-
-
-async def test_agent_side_env_has_no_secrets(tmp_path, project, task, monkeypatch):
-    monkeypatch.setenv("AO_GITHUB_TOKEN", "ghp_SECRET123")
-    monkeypatch.setenv("AO_TELEGRAM_TOKEN", "tg_SECRET456")
-    wrapper, log, envlog = _env_dumping_wrapper(tmp_path)
-    cfg = Config(
-        db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c2",
-        mirror_root=tmp_path / "m2", run_as=[str(wrapper)],
-    )
-    ws = Workspace(cfg)
-    info = await ws.prepare_clone(project, task)
-    task.base_commit = info.base_commit
-    (info.path / "x.txt").write_text("x\n")
-    await ws.checkpoint(project, task, make_attempt(), snapshot_for(), info.base_commit)
-    env = envlog.read_text()
-    assert "PATH=" in env and "AO_GITHUB_TOKEN" not in env and "AO_TELEGRAM_TOKEN" not in env
-    assert "SECRET" not in env
-
-
-def snapshot_for():
-    from agent_orchestrator.models import AgentSnapshot, Role
-
-    return AgentSnapshot(
-        name="dev-1", role=Role.dev, cli="claude", model="sonnet", prompt="p",
-        allowed_tools=[], disallowed_tools=[], timeout_s=60,
-    )
-
-
 async def test_push_branch_token_stays_out_of_argv_errors_and_files(tmp_path, monkeypatch, project, task, snapshot):
     monkeypatch.setenv("AO_GITHUB_TOKEN", "ghp_SECRET123")
     record = tmp_path / "record"
@@ -303,7 +249,7 @@ async def test_push_branch_token_stays_out_of_argv_errors_and_files(tmp_path, mo
     )
     proj = project.model_copy(update={"remote_url": "https://github.com/owner/demo.git"})
     with pytest.raises(git.GitError) as e:
-        await Workspace(cfg).push_branch(proj, task)
+        await Workspace(cfg, DirectSandbox()).push_branch(proj, task)
     assert "ghp_SECRET123" not in str(e.value) and "***" in str(e.value)
     argv = Path(f"{record}.argv").read_text()
     assert "push" in argv and "ghp_SECRET123" not in argv
@@ -429,10 +375,7 @@ async def test_prepare_clone_with_unavailable_base_fails_clearly(workspace, proj
 
 # --- remote_url: never an option, token only for GitHub ---------------------------------------
 
-@pytest.mark.parametrize("url", [
-    "https://github.com/owner/repo.git", "https://git.example.com:8443/a/b", "ssh://git@github.com/o/r.git",
-    "ssh://host.example/srv/repo.git", "git@github.com:owner/repo.git", "git@host.example:/srv/repo.git", "/srv/git/repo.git",
-])
+@pytest.mark.parametrize("url", ["https://github.com/owner/repo.git", "https://github.com/o/r", "/srv/git/repo.git"])
 def test_remote_url_accepted(url):
     assert git.remote_url_problem(url) is None
 
@@ -441,10 +384,21 @@ def test_remote_url_accepted(url):
     "--upload-pack=touch X; false", "-oProxyCommand=x", "u", "relative/path", "file:///srv/repo.git",
     "https://user:pw@github.com/o/r.git", "https://tok@github.com/o/r.git", "https://github.com/o/r .git",
     "/srv/repo\n.git", "/srv/re\tpo", "ext::sh -c touch% X", "git@-oProxyCommand=x:path", "http://github.com/o/r",
-    "ssh://-oProxyCommand=x/r", "",
+    "ssh://-oProxyCommand=x/r", "", "https://git.example.com/a/b", "https://github.com.evil.example/o/r.git",
+    "https://github.com:8443/o/r", "https://github.com/o/r/../../x", "ssh://host.example/srv/repo.git", "git@host.example:/srv/repo.git",
 ])
 def test_remote_url_rejected(url):
     assert git.remote_url_problem(url)
+
+
+@pytest.mark.parametrize("url", ["git@github.com:owner/repo.git", "ssh://git@github.com/owner/repo.git"])
+def test_ssh_remote_gets_a_hint(url):
+    assert "https://github.com/owner/repo.git" in git.remote_url_problem(url)
+
+
+async def test_a_project_saved_with_an_ssh_remote_is_never_fetched(workspace, project):
+    with pytest.raises(git.GitError, match="https://github.com/o/r"):
+        await workspace.sync_mirror(project.model_copy(update={"remote_url": "git@github.com:o/r"}))
 
 
 async def test_option_like_remote_url_is_never_run(workspace, project, tmp_path):
@@ -464,7 +418,7 @@ async def test_push_puts_the_remote_after_double_dash(tmp_path, project, task):
         db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c",
         mirror_root=tmp_path / "m", git_bin=str(fake),
     )
-    await Workspace(cfg).push_branch(project, task)
+    await Workspace(cfg, DirectSandbox()).push_branch(project, task)
     assert f"push -q -- {project.remote_url} " in record.read_text()
 
 

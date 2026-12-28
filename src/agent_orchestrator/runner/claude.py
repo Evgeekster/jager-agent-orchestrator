@@ -5,28 +5,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
+import shutil
 from collections import deque
+from pathlib import Path
 
 from agent_orchestrator.models import Config, LogStream, Role
 from agent_orchestrator.runner.base import EventCallback, LineCallback, RunRequest, RunResult
+from agent_orchestrator.runner.lines import read_lines
+from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxSpec, sandbox_failure
+from agent_orchestrator.sandbox.bwrap import HOME
 
 # Read-only roles (reviewer, security) get an allowlist of built-in tools, whatever their configuration says,
 # and the write tools are denied explicitly as well.
-# Programs the service runs as the agent user; absolute paths, the sudoers rule lists exactly these.
-SH_BIN = "/bin/sh"
-ENV_BIN = "/usr/bin/env"
-KILL_BIN = "/bin/kill"
-MKDIR_BIN = "/bin/mkdir"
-RM_BIN = "/bin/rm"
-CHMOD_BIN = "/bin/chmod"
-
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 KILL_GRACE_S = 5.0
-SECRET_ENV = ("AO_GITHUB_TOKEN", "AO_TELEGRAM_TOKEN")
-STREAM_LIMIT = 64 * 1024 * 1024  # a single stream-json line (e.g. a big tool result) can be large
+CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
+MAX_LINE = 64 * 1024 * 1024  # a single stream-json line (e.g. a big tool result) can be large
+RAW_LINE_MAX = 4000  # a line that is not stream-json, shown as it is
 TOOL_RESULT_MAX = 500
 TOOL_INPUT_MAX = 150
 TEXT_MAX = 1000
@@ -53,16 +49,24 @@ def build_tool_args(request: RunRequest) -> list[str]:
     return args
 
 
-def build_argv(config: Config, request: RunRequest) -> list[str]:
+def find_claude(name: str) -> Path | None:
+    """The real path of `claude`, looked up for every run: its updates replace the file. A desktop session may
+    lack ~/.local/bin in PATH, so the native installer's place is tried as well."""
+    found = shutil.which(name)
+    if found is None and name == "claude":
+        found = shutil.which(str(Path.home() / ".local/bin/claude"))
+    return Path(found).resolve() if found else None
+
+
+def build_argv(claude: str, request: RunRequest) -> list[str]:
     """The prompt is not in argv: it goes through stdin (argv size limit, /proc visibility)."""
     snap = request.snapshot
-    # sudo's env_reset drops our environment, so under run_as the extra variables travel via `env`.
-    env_prefix = [ENV_BIN, *(f"{k}={v}" for k, v in request.extra_env.items())] if config.run_as and request.extra_env else []
     argv = [
-        *config.run_as, *env_prefix, config.claude_bin, "-p",
+        claude, "-p",
         "--output-format", "stream-json", "--verbose",
         "--model", snap.model,
         "--setting-sources", "user",
+        "--strict-mcp-config",  # no servers from a .mcp.json the dev agent may have written
         "--no-session-persistence",
         "--append-system-prompt", snap.prompt,
         *build_tool_args(request),
@@ -72,9 +76,11 @@ def build_argv(config: Config, request: RunRequest) -> list[str]:
     return argv
 
 
-def build_env(extra: dict[str, str]) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
-    env.update(extra)
+def build_env(token: str | None, extra: dict[str, str]) -> dict[str, str]:
+    """Added to the sandbox's own allowlist; the author's settings, hooks and plugins stay outside."""
+    env = {"CLAUDE_CONFIG_DIR": f"{HOME}/.claude", "DISABLE_AUTOUPDATER": "1", **extra}
+    if token:
+        env[CLAUDE_TOKEN] = token
     return env
 
 
@@ -94,9 +100,9 @@ def render_line(line: str) -> str | None:
     try:
         d = json.loads(line)
     except json.JSONDecodeError:
-        return line
+        return _short(line, RAW_LINE_MAX)
     if not isinstance(d, dict):
-        return line
+        return _short(line, RAW_LINE_MAX)
     kind, sub = d.get("type"), d.get("subtype")
     if kind == "system":
         if sub in ("hook_started", "hook_response"):
@@ -123,7 +129,7 @@ def render_line(line: str) -> str | None:
         return "\n".join(parts) if parts else None
     elif kind == "result":
         return f"result: {_short(d.get('result', ''), TEXT_MAX)}"
-    return line
+    return _short(line, RAW_LINE_MAX)
 
 
 class StreamParser:
@@ -152,28 +158,30 @@ class StreamParser:
 
 
 class ClaudeCodeRunner:
-    def __init__(self, config: Config, kill_grace_s: float = KILL_GRACE_S) -> None:
+    def __init__(self, config: Config, sandbox: Sandbox, kill_grace_s: float = KILL_GRACE_S) -> None:
         self._config = config
+        self._sandbox = sandbox
         self._grace = kill_grace_s
 
     async def run(
         self, request: RunRequest, on_line: LineCallback, on_event: EventCallback | None = None
     ) -> RunResult:
         # on_event is accepted but not called yet: the event parser arrives with the history stream
-        argv = build_argv(self._config, request)
+        claude = await asyncio.to_thread(find_claude, self._config.claude_bin)
+        if claude is None:
+            return RunResult(exit_code=None, error=f"не найден claude: {self._config.claude_bin}")
+        token = self._config.claude_token()
+        spec = SandboxSpec(
+            profile=Profile.review if request.snapshot.role.read_only else Profile.dev,
+            clone=request.cwd, argv=build_argv(str(claude), request), env=build_env(token, request.extra_env),
+            ro_paths=[claude, *request.ro_paths],
+        )
+        pipe = asyncio.subprocess.PIPE
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=request.cwd,
-                env=build_env(request.extra_env),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-                limit=STREAM_LIMIT,
-            )
-        except OSError as e:
-            return RunResult(exit_code=None, error=f"failed to start {argv[0]}: {e}")
+            process = await self._sandbox.start(spec, stdin=pipe, stdout=pipe, stderr=pipe, limit=2**20)
+        except SandboxError as e:
+            return RunResult(exit_code=None, error=str(e))
+        proc = process.proc
         parser = StreamParser()
         stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL)
 
@@ -186,8 +194,7 @@ class ClaudeCodeRunner:
                 pass  # the child exited without reading its prompt; its exit status says why
 
         async def pump(stream: asyncio.StreamReader, kind: LogStream) -> None:
-            async for raw in stream:
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            async for line in read_lines(stream, MAX_LINE):
                 if kind is LogStream.stdout:
                     parser.feed(line)
                     text = render_line(line)
@@ -197,35 +204,35 @@ class ClaudeCodeRunner:
                 if text is not None:
                     await on_line(kind, text)
 
-        async def drive() -> int:
-            await asyncio.gather(feed_stdin(), pump(proc.stdout, LogStream.stdout), pump(proc.stderr, LogStream.stderr))
-            return await proc.wait()
-
-        task = asyncio.ensure_future(drive())
-        timed_out = False
+        work = asyncio.gather(
+            feed_stdin(), pump(proc.stdout, LogStream.stdout), pump(proc.stderr, LogStream.stderr), proc.wait()
+        )
         problems: list[str] = []
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=request.snapshot.timeout_s)
-        except TimeoutError:
-            timed_out = True
-        except BaseException:
+            done, _ = await asyncio.wait({work}, timeout=request.snapshot.timeout_s)
+            timed_out = not done
+            if timed_out:
+                problems = await process.terminate(self._grace)
+                await asyncio.wait({work}, timeout=5)
+                for msg in problems:
+                    with contextlib.suppress(Exception):  # a failing log store must not hide the kill result
+                        await on_line(LogStream.system, msg)
+            else:
+                await process.close()  # leftovers of the agent
+                work.result()  # raises what a callback raised
+        except asyncio.CancelledError:
             with contextlib.suppress(Exception):
-                await self._terminate(proc, on_line)
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
+                await process.terminate(self._grace)
             raise
-        if timed_out:
-            problems = await self._terminate(proc, on_line)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(task, timeout=5)
-            task.cancel()
-        else:
-            await kill_group(self._config.run_as, proc.pid)  # leftovers the agent left in its group
+        finally:
+            work.cancel()
+            await process.close()
 
         exit_code = proc.returncode
         error: str | None = None
-        if timed_out:
+        if (failure := sandbox_failure(process)) is not None:
+            error = failure
+        elif timed_out:
             error = f"timed out after {request.snapshot.timeout_s}s"
         elif exit_code != 0:
             tail = "\n".join(stderr_tail)
@@ -234,67 +241,11 @@ class ClaudeCodeRunner:
             error = f"claude reported an error: {parser.result_text}"
         elif not parser.seen_result:
             error = "claude exited without a result line"
+        if error is not None and not timed_out and not token:
+            error += f" ({CLAUDE_TOKEN} не задан: создайте токен командой `claude setup-token`)"
         if problems:
             error = "; ".join(filter(None, [error, *problems]))
         return RunResult(
             exit_code=exit_code, result_text=parser.result_text, structured=parser.structured,
             cost_usd=parser.cost_usd, timed_out=timed_out, error=error,
         )
-
-    async def _terminate(self, proc: asyncio.subprocess.Process, on_line: LineCallback) -> list[str]:
-        """SIGTERM, grace, then KILL the whole group even if the leader already exited (members that
-        ignore SIGTERM outlive it); every signal is scoped to the child's own process group."""
-        pgid = proc.pid  # start_new_session=True makes the child its own group leader
-        problems: list[str] = []
-        try:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except PermissionError as e:
-                problems.append(f"SIGTERM to process group {pgid} failed: {e}")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=self._grace)
-        finally:
-            problems += await kill_group(self._config.run_as, pgid)
-        for msg in problems:
-            with contextlib.suppress(Exception):  # a failing log store must not hide the kill result
-                await on_line(LogStream.system, msg)
-        return problems
-
-
-def _group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # members run as another user (run_as)
-    return True
-
-
-async def kill_group(run_as: list[str], pgid: int) -> list[str]:
-    """SIGKILL process group `pgid` as the agent (run_as `kill`) and as ourselves; never anything broader.
-    Returns problems, but only for a group that existed when we started (an empty group is the normal case)."""
-    existed = _group_exists(pgid)
-    problems: list[str] = []
-    if run_as:
-        cmd = [*run_as, KILL_BIN, "-KILL", "--", f"-{pgid}"]
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                *cmd, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            _, err = await killer.communicate()
-            if killer.returncode != 0:
-                detail = err.decode(errors="replace").strip()
-                problems.append(f"{' '.join(cmd)} failed with exit code {killer.returncode}: {detail}")
-        except OSError as e:
-            problems.append(f"{' '.join(cmd)} could not run: {e}")
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError as e:
-        problems.append(f"SIGKILL to process group {pgid} failed: {e}")
-    return problems if existed else []

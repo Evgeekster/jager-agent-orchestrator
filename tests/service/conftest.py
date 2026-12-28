@@ -35,8 +35,8 @@ def notifier() -> FakeNotifier:
 
 
 @pytest.fixture
-def svc(cfg, githost, notifier):
-    s = StubbedSecurityService(cfg, githost_factory=lambda: githost, notifier_factory=lambda project: notifier)
+def svc(cfg, sandbox, githost, notifier):
+    s = StubbedSecurityService(cfg, sandbox=sandbox, githost_factory=lambda: githost, notifier_factory=lambda project: notifier)
     s.db.migrate()
     yield s
     s.db.close()

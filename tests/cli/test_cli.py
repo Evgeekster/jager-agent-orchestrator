@@ -156,7 +156,8 @@ async def test_default_socket_from_env(monkeypatch):
     monkeypatch.setenv("AO_SOCKET", "/tmp/x.sock")
     assert default_socket() == "/tmp/x.sock"
     monkeypatch.delenv("AO_SOCKET")
-    assert default_socket() == "/run/agent-orchestrator/api.sock"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/7")
+    assert default_socket() == "/run/user/7/agent-orchestrator/api.sock"
 
 
 async def test_log_follow_until_attempt_finishes(ao, facade, bus):

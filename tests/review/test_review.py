@@ -7,6 +7,7 @@ from agent_orchestrator.review.findings import ReviewParseError, parse_findings,
 from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, build_dev_prompt, build_review_prompt
 from agent_orchestrator.runner.base import RunResult, RunRequest
 from agent_orchestrator.runner.claude import ClaudeCodeRunner
+from tests.fakes.direct_sandbox import DirectSandbox
 
 from tests.runner.test_claude import Collector, request
 
@@ -62,7 +63,7 @@ def test_schema_shape():
 
 async def run_scenario(config, fake_claude_env, tmp_path, scenario):
     fake_claude_env(scenario)
-    return await ClaudeCodeRunner(config).run(request(tmp_path, json_schema=FINDINGS_SCHEMA), Collector())
+    return await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path, json_schema=FINDINGS_SCHEMA), Collector())
 
 
 async def test_parse_high(config, fake_claude_env, tmp_path):

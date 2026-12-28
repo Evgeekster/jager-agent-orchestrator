@@ -4,11 +4,12 @@
 [project]
 name = "my-service"                       # lowercase letters, digits, dashes
 repo = "my-org/my-service"
-remote_url = "git@github.com:my-org/my-service.git"
+remote_url = "https://github.com/my-org/my-service.git"  # or an absolute path; ssh is not accepted
 base_branch = "main"
-enabled_steps = ["TESTS", "DEV", "CHECKS", "REVIEW", "SECURITY", "QA", "PUBLISH"]
-protected_paths = [".github/", "Makefile"]
+enabled_steps = ["DEV", "CHECKS", "REVIEW", "SECURITY", "PUBLISH"]
+protected_paths = [".github/", "Makefile"]  # globs; "dir/" is everything inside
 max_returns = 3
+# sandbox_ro_paths = ["~/.local/bin/uv"]  # tools outside /usr, visible to agents and checks read-only
 # notify_channel = "-1001234567890"
 
 # Checks run in the listed order after DEV.

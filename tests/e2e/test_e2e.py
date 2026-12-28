@@ -8,7 +8,7 @@ import pytest
 from agent_orchestrator.api import protocol as p
 from agent_orchestrator.api.client import follow_log
 
-from .conftest import PRODUCTION_ENTRY, git_out, make_remote
+from .conftest import git_out, make_remote
 
 pytestmark = pytest.mark.e2e
 
@@ -31,8 +31,7 @@ async def test_task_reaches_pr(harness, git_remote):
 
 
 async def test_production_service_blocks_without_a_security_executor(harness, git_remote):
-    harness.entry = PRODUCTION_ENTRY
-    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE=HAPPY)
+    await harness.start_ready("sequence", FAKE_CLAUDE_SEQUENCE=HAPPY, E2E_REAL_SECURITY="1")
     pid = await harness.save_project("demo", git_remote, [("tests", "make test")])
     tid = await harness.add_task(pid)
 

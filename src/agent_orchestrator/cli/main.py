@@ -21,7 +21,7 @@ UNKNOWN_TEXT = "не определено"
 
 
 def default_socket() -> str:
-    return os.environ.get("AO_SOCKET") or str(Config.production_defaults().socket_path)
+    return os.environ.get("AO_SOCKET") or str(Config.with_defaults().socket_path)
 
 
 # --- rendering ---------------------------------------------------------------

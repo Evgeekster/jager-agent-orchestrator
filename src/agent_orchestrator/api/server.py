@@ -18,7 +18,7 @@ from agent_orchestrator.models import Agent, Check, HistoryKind, Project, TaskSt
 
 log = logging.getLogger(__name__)
 
-SOCKET_MODE = 0o660
+SOCKET_MODE = 0o600
 OVERFLOW_POLL_S = 0.05  # how often a connection stuck in a blocked write checks for overflow
 
 
@@ -152,7 +152,7 @@ class ApiServer:
     async def start(self) -> None:
         self._closing = False
         await self._remove_stale_socket()
-        old_umask = os.umask(0o117)  # the socket is never even briefly wider than 0o660
+        old_umask = os.umask(0o177)  # the socket is never even briefly wider than 0o600
         try:
             self._server = await asyncio.start_unix_server(
                 self._handle_connection, path=str(self.socket_path), limit=p.MAX_REQUEST_BYTES

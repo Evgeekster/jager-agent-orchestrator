@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from agent_orchestrator.checks import run_checks
 from agent_orchestrator.db import Database
@@ -37,6 +38,10 @@ def _run_error(res: RunResult) -> str | None:
     if res.timed_out:
         return res.error or "агент превысил таймаут"
     return res.error
+
+
+def _tool_paths(ctx: StepContext) -> list[Path]:
+    return [Path(p) for p in ctx.project.sandbox_ro_paths]
 
 
 class _Base:
@@ -85,6 +90,7 @@ class DevExecutor(_Base):
             snapshot=snapshot,
             prompt=build_dev_prompt(task, ctx.findings),
             cwd=self.workspace.clone_path(ctx.project, task),
+            ro_paths=_tool_paths(ctx),
         )
         res = await self.runner.run(request, ctx.log)
         if (error := _run_error(res)) is not None:
@@ -103,7 +109,7 @@ class ChecksExecutor(_Base):
         task = await self._prepare(ctx)
         head = await self._reset_to_head(ctx, task)
         self.db.set_attempt_commits(ctx.attempt.id, head, None)  # type: ignore[arg-type]
-        result = await run_checks(self.workspace, ctx.project, task, ctx.checks, ctx.log)
+        result = await run_checks(self.workspace, ctx.project, task, ctx.checks, ctx.log, head)
         if result.findings:
             attempts = self._attempt_commits(task)
             subject = await self.workspace.commit_subject(ctx.project, task, head)
@@ -140,11 +146,12 @@ class ReviewExecutor(_Base):
         task = await self._prepare(ctx)
         reviewed = await self._reset_to_head(ctx, task)  # the sha the reviewer sees; blame targets it
         self.db.set_attempt_commits(ctx.attempt.id, reviewed, None)  # type: ignore[arg-type]
-        diff = await self.workspace.diff(ctx.project, task)
+        diff = await self.workspace.diff(ctx.project, task, reviewed)
         request = RunRequest(
             snapshot=snapshot,
             prompt=build_review_prompt(task, diff),
             cwd=self.workspace.clone_path(ctx.project, task),
+            ro_paths=_tool_paths(ctx),
             json_schema=FINDINGS_SCHEMA,
         )
         res = await self.runner.run(request, ctx.log)

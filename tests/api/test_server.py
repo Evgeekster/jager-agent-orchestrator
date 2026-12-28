@@ -46,7 +46,7 @@ async def test_socket_mode_and_stale_file(sock, facade, bus):
     sock.unlink()
     first = ApiServer(sock, facade, bus)
     await first.start()
-    assert stat.S_IMODE(os.stat(sock).st_mode) == 0o660
+    assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600
     first._server.close()  # simulate a crash: the socket file stays behind, nobody listens
     second = ApiServer(sock, facade, bus)
     await second.start()
@@ -79,8 +79,8 @@ async def test_socket_never_wider_than_660(sock, facade, bus, monkeypatch):
         assert os.umask(old) == 0o022  # umask restored
     finally:
         os.umask(old)
-    assert modes and modes[0] & 0o007 == 0 and modes[0] & ~0o660 == 0
-    assert stat.S_IMODE(os.stat(sock).st_mode) == 0o660
+    assert modes and modes[0] & 0o077 == 0 and modes[0] & ~0o600 == 0
+    assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600
     await srv.stop()
 
 

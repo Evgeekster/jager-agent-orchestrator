@@ -36,15 +36,9 @@ def check_config(path: str) -> int:
         print(problem, file=sys.stderr)
     if problems:
         return 1
-    if not config.run_as:
-        print(
-            "ВНИМАНИЕ: run_as пуст — агенты и проверки будут работать от пользователя оркестратора",
-            file=sys.stderr,
-        )
     print("OK")
     print(f"  db: {config.db_path}\n  socket: {config.socket_path}")
     print(f"  clones: {config.clone_root}\n  mirrors: {config.mirror_root}")
-    print(f"  run_as: {' '.join(config.run_as) or '(нет)'}")
     print(f"  токен GitHub: {'задан' if config.github_token() else 'НЕ задан (PUBLISH будет падать)'}")
     print(f"  токен Telegram: {'задан' if config.telegram_token() else 'не задан (уведомлений не будет)'}")
     return 0
