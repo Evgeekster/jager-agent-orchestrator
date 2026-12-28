@@ -142,6 +142,7 @@ class DiffRenderer(DiffReader):
             if mark == "-":  # the new content must stay visible
                 self._removed_binary = True
                 self._body = [x for x in self._body if x[0] != "-"]
+                self._stored = sum(len(data) for _, data in self._body)  # room for what is still to come
             else:
                 self._binary, self._body = True, []
         if not self._binary and not (mark == "-" and self._removed_binary):

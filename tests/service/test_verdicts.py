@@ -268,3 +268,26 @@ async def test_a_project_may_not_mount_the_services_own_directories(make, git_re
     with pytest.raises(ApiError) as e:
         await setup_project(svc, git_remote, sandbox_ro_paths=[str(svc.config.clone_root)])
     assert e.value.code == "validation_error"
+
+
+async def test_a_secret_removed_in_a_later_round_is_still_a_leak(make, git_remote):
+    """At the head README.md:1 is the old line again, but the commit that held the password would be published."""
+    value = "correct horse battery"
+    high = dict(category="injection", severity="high", title="t", scenario="s")
+
+    def dev(clone, n):
+        old = (clone / "README.md").read_text()
+        write("README.md", f'pw = "{value}"\n{old}' if n == 1 else old.split("\n", 1)[1])(clone, n)
+
+    svc = make(agents := Agents(dev, lambda n: [high] if n == 1 else [leak("README.md")]))
+    _, task = await go(svc, git_remote)
+    assert value in agents.prompts(Role.security)[1]
+    assert task.state == TaskState.BLOCKED and task.tainted
+    assert value not in "\n".join(svc.db._conn.iterdump())
+
+
+async def test_an_old_line_named_in_a_changed_file_excuses_nothing(make, git_remote):
+    svc = make(Agents(lambda clone, n: write("README.md", (clone / "README.md").read_text() + "pw = 1\n")(clone, n),
+                      lambda n: [leak("README.md", 1)]))
+    _, task = await go(svc, git_remote)
+    assert task.state == TaskState.BLOCKED and task.tainted

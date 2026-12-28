@@ -410,6 +410,13 @@ class Workspace:
         )).out
         return [(row.split()[1], row.split()[0]) for row in out.splitlines()]
 
+    async def branch_touches(self, project: Project, task: Task, rev: str, file: str) -> bool:
+        """Whether any commit publishing `rev` would add changes `file`, even if a later one undoes it."""
+        out = (await self._clone_git(
+            self.clone_path(project, task), "--literal-pathspecs", "rev-list", "-1", f"{self._base(task)}..{rev}", "--", file
+        )).out
+        return bool(out.strip())
+
     async def commit_files(self, project: Project, task: Task, parent: str, sha: str) -> list[CommitFile]:
         """For the history: files of one DEV commit and how many lines of each `commit_diff` shows (None: binary)."""
         clone, renderer = self.clone_path(project, task), DiffRenderer(0)

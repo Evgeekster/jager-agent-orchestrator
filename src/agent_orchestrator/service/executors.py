@@ -374,13 +374,16 @@ class SecurityExecutor(ReviewExecutor):
         return _leak_reason(f" ({where})" if where else "")
 
     async def _known_sample(self, ctx: StepContext, task: Task, reviewed: str, f: FindingIn) -> bool:
-        """Declared an exception by the owner, or older than the task: another branch would not help. It stays a
+        """Declared an exception by the owner, or in a file older than the task and untouched by it: another branch would not help. It stays a
         finding, but does not stop the task. One of the service's own tokens is a leak wherever it is."""
         if f.file is None:
             return False
         if path_excepted(f.file, ctx.project.secret_exceptions):
             why = "файл в исключениях проекта"
-        elif f.attribution is not None and f.attribution.kind == AttributionKind.preexisting:
+        elif (  # the old line alone proves nothing: an earlier commit of the branch may have held the secret there
+            f.attribution is not None and f.attribution.kind == AttributionKind.preexisting
+            and not await self.workspace.branch_touches(ctx.project, task, reviewed, f.file)
+        ):
             why = "строка была в проекте до задачи"
         else:
             return False
@@ -393,8 +396,10 @@ class SecurityExecutor(ReviewExecutor):
         """No pattern knows this secret, so what the database keeps of it has to be masked by hand."""
         if not f.file or not f.line:
             return
-        if line := await self.workspace.raw_line(ctx.project, task, reviewed, f.file, f.line):
-            await asyncio.to_thread(self.db.hide_line, task.id, line)
+        commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
+        for _, sha in commits:  # the line may be meant in any of them
+            if line := await self.workspace.raw_line(ctx.project, task, sha, f.file, f.line):
+                await asyncio.to_thread(self.db.hide_line, task.id, line)
 
 
 def _as_in(f: Finding) -> FindingIn:

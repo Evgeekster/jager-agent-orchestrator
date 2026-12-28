@@ -256,3 +256,12 @@ async def test_a_large_change_needs_little_memory(workspace, project, task, snap
     got = await workspace.rendered_diff(project, task, clone.base_commit, head, 100_000)
     assert got.size > 30_000_000 and len(got.text) < 110_000 and got.largest[0][0] == "big.csv"
     assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 150_000  # KB; the change is 92 MB
+
+
+async def test_a_large_removed_text_leaves_room_for_what_was_added(workspace, project, task, snapshot, clone):
+    (clone.path / "f").write_bytes(b"text\n" * 5000 + b"\0\n")
+    first = await commit(workspace, project, task, snapshot, clone)
+    (clone.path / "f").write_text("os.system('evil')\n")
+    second = await commit(workspace, project, task, snapshot, clone, 2, first)
+    got = await workspace.rendered_diff(project, task, first, second, 10_000)
+    assert "+os.system('evil')" in got.text and got.size < 10_000
