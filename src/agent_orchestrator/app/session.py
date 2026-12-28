@@ -44,6 +44,7 @@ class LinkState:
     link: Link
     text: str = ""
     log_tail: str = ""
+    detail: str = ""  # the raw system error, for the service screen
     service_version: str | None = None
 
 
@@ -162,6 +163,7 @@ class Session:
 
     async def _connect(self) -> ApiClient:
         while True:
+            detail = ""
             if self._stopped:
                 self._set(LinkState(Link.stopped, "Служба остановлена. Агенты не работают."))
                 await self._pause(None)
@@ -183,17 +185,14 @@ class Session:
                 reason = "служба не отвечает"
             except p.ApiError as exc:
                 reason = exc.message
-            except FileNotFoundError:
-                reason = "она не запущена"
-            except ConnectionRefusedError:
-                reason = "она не отвечает"
-            except PermissionError:
-                reason = "нет прав на сокет"
             except OSError as exc:
-                reason = exc.strerror or str(exc)
+                detail = str(exc)
+                reason = ("она не запущена" if isinstance(exc, FileNotFoundError)
+                          else "она не отвечает" if isinstance(exc, ConnectionRefusedError)
+                          else "нет прав на сокет" if isinstance(exc, PermissionError) else "ошибка соединения")
             if self._gave_up or not self.autostart:
                 if not self._gave_up:
-                    self._set(LinkState(Link.offline, f"Нет связи со службой ({reason}), переподключаюсь…"))
+                    self._set(LinkState(Link.offline, f"Нет связи со службой ({reason}), переподключаюсь…", detail=detail))
                 await self._pause(self._retry_s)
             elif not self._may_launch():
                 self._gave_up = True

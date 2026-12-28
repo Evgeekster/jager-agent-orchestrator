@@ -37,6 +37,7 @@ class ServicePage(QWidget):
         self._busy = False
         self.chip = Chip()
         self.link_text = label(wrap=True, quiet=True)
+        self.detail = label(wrap=True, quiet=True, selectable=True)
         self.values = {k: label("—", selectable=True, wrap=True) for k in (
             "Сейчас выполняет", "Запущена", "Версия службы", "Версия приложения", "Протокол", "PID", "Сокет")}
         form = QFormLayout()
@@ -66,7 +67,7 @@ class ServicePage(QWidget):
         column.setSpacing(10)
         head = panel(label("Служба", bold=True, larger=2), self.chip, across=True, spacing=GAP)
         head.layout().addStretch(1)  # type: ignore[union-attr]
-        for w in (head, self.link_text, self.message, self.problems, self.tokens, facts, buttons, label(
+        for w in (head, self.link_text, self.detail, self.message, self.problems, self.tokens, facts, buttons, label(
                 "Закрытие окна не останавливает службу: агенты продолжают работать.", quiet=True, wrap=True),
                 self.tail_title):
             column.addWidget(w)
@@ -88,6 +89,8 @@ class ServicePage(QWidget):
         self.chip.set(*LINK[link.link])
         self.link_text.setText(t.clean(link.text))
         self.link_text.setVisible(bool(link.text))
+        self.detail.setText(f"Системная ошибка: {t.one_line(link.detail)}")
+        self.detail.setVisible(bool(link.detail))
         status = store.status
         shown = {"Версия приложения": app_version() or "неизвестна", "Сокет": str(store.bridge.socket),
                  "Версия службы": link.service_version or "—"}

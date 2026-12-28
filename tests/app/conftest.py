@@ -88,3 +88,83 @@ async def until(check, timeout=5.0):
     while not check():
         assert time.monotonic() < end, "condition not reached"
         await asyncio.sleep(0.01)
+
+
+# ---- the window ----
+
+class Ui:
+    """A MainWindow on FakeService. Nothing here opens links or modal dialogs: they are recorded."""
+
+    def __init__(self, host: Host, paths: Paths, **session) -> None:
+        from functools import partial
+
+        from agent_orchestrator.app.bridge import Bridge
+        from agent_orchestrator.app.main_window import MainWindow
+        from agent_orchestrator.app.session import Session
+        from agent_orchestrator.app.store import Store
+
+        self.host = host
+        self.opened: list[str] = []
+        self.asked: list[tuple] = []  # (title, text, action, accepted)
+        self.bridge = Bridge(partial(Session, paths, **{"launch": host.launch, "retry_s": 0.02, **session}))
+        self.bridge.start()
+        self.store = Store(self.bridge)
+        self.window = MainWindow(self.store, self.opened.append, lambda parent, *rest: self.asked.append(rest))
+        self.window.show()
+
+    def pump(self, seconds: float = 0.05) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.002)
+
+    def wait(self, check, timeout: float = 5.0) -> None:
+        end = time.monotonic() + timeout
+        while not check():
+            assert time.monotonic() < end, "condition not reached"
+            self.pump(0.005)
+
+    def ready(self):
+        self.wait(lambda: self.store.loaded and self.store.running and self.store.status
+                  and len(self.store.agents) == 2)
+        return self
+
+    def card(self, task_id: int):
+        self.window.show_task(task_id)
+        card = self.window.card
+        self.wait(lambda: card.detail is not None and card.detail.task.id == task_id)
+        return card
+
+    def close(self) -> None:
+        self.bridge.close()
+        self.window.deleteLater()
+        self.pump(0.02)
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    return app
+
+
+@pytest.fixture
+def make_ui(qapp, host, paths):
+    made = []
+
+    def make(**session) -> Ui:
+        made.append(Ui(host, paths, **session))
+        return made[-1]
+
+    yield make
+    for ui in made:
+        ui.close()
+
+
+@pytest.fixture
+def ui(make_ui):
+    return make_ui().ready()

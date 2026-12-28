@@ -23,7 +23,7 @@ from .widgets import GAP, Notice, Rule, label, panel
 READ_TOOLS = ("Read", "Grep", "Glob")
 OTHER_TOOLS = ("WebFetch", "WebSearch")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")  # the service refuses them to read-only roles
-DEFAULT_MODEL = {True: "claude-opus-4-5", False: "claude-sonnet-4-5"}  # by Role.read_only
+MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2")  # the first is the default
 NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 SECURITY_AGENT_PROMPT = """\
@@ -56,6 +56,7 @@ class Editor(QWidget):
     changed = Signal()  # dirtiness or title
     closed = Signal()  # drop me
     saved = Signal(object)
+    place: tuple[int | None, int | None] = (None, None)  # project and agent to mark in the sidebar
 
     def __init__(self, store: Store, title: str, save_text: str = "Сохранить") -> None:
         super().__init__()
@@ -488,8 +489,8 @@ class AgentEditor(Editor):
         self.model = QComboBox()
         self.model.setEditable(True)
         self.model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        known = {a.model for agents in store.agents.values() for a in agents} | set(DEFAULT_MODEL.values())
-        self.model.addItems(sorted(known))
+        used = {a.model for agents in store.agents.values() for a in agents}
+        self.model.addItems([*MODELS, *sorted(used - set(MODELS))])
         self.active = QCheckBox("Работает в проекте")
         self.replaces = label(quiet=True, wrap=True)
         self.timeout = QSpinBox()
@@ -531,7 +532,6 @@ class AgentEditor(Editor):
         if agent is None and role is not None:
             self.role.setCurrentIndex(self.role.findData(role))  # a preset is an edit: it is worth saving
             self.name_edit.setText(role.value)
-            self.model.setEditText(DEFAULT_MODEL[role.read_only])
             if role == Role.security:
                 self.prompt.setPlainText(SECURITY_AGENT_PROMPT)
                 self.hint.setText("Промпт готов к работе. Можно дописать, где в проекте проверяются права и какие данные "
@@ -539,7 +539,7 @@ class AgentEditor(Editor):
         store.agents_changed.connect(self._outside)
 
     def _fill(self, a: Agent | None) -> None:
-        a = a or Agent(project_id=self.project_id, name="", role=Role.dev, model=DEFAULT_MODEL[False], prompt="",
+        a = a or Agent(project_id=self.project_id, name="", role=Role.dev, model=MODELS[0], prompt="",
                        allowed_tools=[*READ_TOOLS, "Edit", "Write", "Bash"])
         self._seconds = a.timeout_s
         self.name_edit.setText(a.name)

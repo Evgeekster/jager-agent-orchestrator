@@ -7,7 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
-from PySide6.QtWidgets import QComboBox, QMainWindow, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QMainWindow, QMenu, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from agent_orchestrator.models import STEP_ORDER, Agent, Project, Role, Step, Task, TaskState, utcnow
 
@@ -18,7 +18,7 @@ from .service_page import ServicePage
 from .session import Link
 from .store import Store, app_version
 from .task_card import Confirm, TaskCard, confirm, task_chip
-from .widgets import GAP, Elided, Notice, Row, RowList, Rule, Stateful, label, panel
+from .widgets import GAP, Elided, Notice, Row, RowList, Rule, Stateful, caption, label, panel
 
 NOW_MS = 20_000
 TASKS, HISTORY, SERVICE = "tasks", "history", "service"
@@ -129,11 +129,11 @@ class MainWindow(QMainWindow):
         self.agents.clicked.connect(lambda index: self._open_agent(self.agents.rows()[index.row()].key))
         self.projects_state, self.agents_state = Stateful(self.projects), Stateful(self.agents)
         self.edit = QPushButton("Настроить")
-        self.edit.clicked.connect(lambda: self.edit_project(self.project_id) if self.project_id else None)
+        self.edit.clicked.connect(lambda: self._with_project(self.edit, self.edit_project))
         self.add_project = QPushButton("+ Проект")
         self.add_project.clicked.connect(lambda: self.edit_project(None))
         self.add_agent = QPushButton("+ Агент")
-        self.add_agent.clicked.connect(lambda: self.new_agent(self.project_id))
+        self.add_agent.clicked.connect(lambda: self._with_project(self.add_agent, self.new_agent))
         side = panel(
             self.nav, Rule(), self._heading("Проекты"), (self.projects_state, 3),
             panel(self.add_project, self.edit, across=True, margins=(8, 4, 8, 8), spacing=6), Rule(),
@@ -289,6 +289,9 @@ class MainWindow(QMainWindow):
                 rows.append(Row(a.id, t.one_line(a.name, 80), chip="" if a.active else "выключен",
                                 sub=" · ".join(x for x in (t.ROLE[a.role], where) if x), data=a))
         self.agents.set_rows(rows)
+        editor = self.right.currentWidget()
+        if isinstance(editor, Editor) and editor.place[1] is not None:
+            self.agents.pick(editor.place[1], silent=True)
         if rows:
             self.agents_state.show_view()
         elif self.project_id:
@@ -298,11 +301,25 @@ class MainWindow(QMainWindow):
 
     def _refresh_actions(self) -> None:
         online = self.store.online
-        self.edit.setEnabled(self.project_id is not None)
+        some = bool(self.store.projects)
+        self.edit.setEnabled(some)
+        for button in (self.edit, self.add_agent):
+            button.setText(button.text().removesuffix("…") + ("" if self.project_id or not some else "…"))
+            button.setToolTip("" if self.project_id else "Спросит, какой проект" if some else "Сначала добавьте проект")
         self.add_project.setEnabled(online)
-        self.add_agent.setEnabled(online and self.project_id is not None)
-        self.add_agent.setToolTip("" if self.project_id else "Сначала выберите проект")
-        self.add_task.setEnabled(online and bool(self.store.projects))
+        self.add_agent.setEnabled(online and some)
+        self.add_task.setEnabled(online and some)
+
+    def _with_project(self, button: QPushButton, action: Callable[[int], None]) -> None:
+        """Run `action` for the chosen project; with all projects shown, ask which one."""
+        if self.project_id is not None:
+            action(self.project_id)
+            return
+        menu = QMenu(button)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for project in self.store.projects.values():
+            menu.addAction(caption(project.name)).triggered.connect(lambda _=False, i=project.id: action(i))
+        menu.popup(button.mapToGlobal(button.rect().topLeft()))
 
     # ---- tasks ----
 
@@ -354,24 +371,28 @@ class MainWindow(QMainWindow):
 
     def edit_project(self, project_id: int | None) -> None:
         project: Project | None = self.store.projects.get(project_id) if project_id else None
-        self._edit(("project", project_id), lambda: ProjectEditor(self.store, project))
+        self._edit(("project", project_id), lambda: ProjectEditor(self.store, project), project_id)
 
     def new_agent(self, project_id: int | None, role: Role | None = None) -> None:
         if project_id is not None:
-            self._edit(("agent", project_id, role), lambda: AgentEditor(self.store, project_id, None, role))
+            self._edit(("agent", project_id, role), lambda: AgentEditor(self.store, project_id, None, role),
+                       project_id)
 
     def _open_agent(self, agent_id: int) -> None:
         agent: Agent | None = next(
             (a for agents in self.store.agents.values() for a in agents if a.id == agent_id), None)
         if agent is not None:
             self._edit(("agent", agent.project_id, agent_id),
-                       lambda: AgentEditor(self.store, agent.project_id, agent))
+                       lambda: AgentEditor(self.store, agent.project_id, agent), agent.project_id, agent_id)
 
-    def _edit(self, key: Hashable, make: Callable[[], Editor]) -> None:
+    def _edit(self, key: Hashable, make: Callable[[], Editor], project_id: int | None = None,
+              agent_id: int | None = None) -> None:
+        """`project_id` and `agent_id` are what the sidebar marks while the form is open."""
         editor = self._drafts.get(key)
         if editor is None:
             editor = make()
             self._drafts[key] = editor
+            editor.place = (project_id, agent_id)
             self.right.addWidget(editor)
             editor.changed.connect(self._refresh_drafts)
             editor.closed.connect(lambda: self._drop(key))
@@ -388,10 +409,19 @@ class MainWindow(QMainWindow):
         self.right.setCurrentWidget(widget)
         if widget is not self.card:
             self.tasks.unpick()
+        self._mark_open(widget)
         for key, editor in list(self._drafts.items()):
             if editor is not widget and not editor.dirty() and not editor._busy:
                 self._drop(key)
         self._refresh_drafts()
+
+    def _mark_open(self, widget: QWidget) -> None:
+        """The sidebar shows whose form is open."""
+        project_id, agent_id = widget.place if isinstance(widget, Editor) else (None, None)
+        if project_id is not None and project_id != self.project_id:
+            self.projects.pick(project_id)
+        if agent_id is None or not self.agents.pick(agent_id, silent=True):
+            self.agents.unpick()
 
     def _drop(self, key: Hashable) -> None:
         editor = self._drafts.pop(key, None)
@@ -399,6 +429,7 @@ class MainWindow(QMainWindow):
             return
         if self.right.currentWidget() is editor:
             self.right.setCurrentWidget(self.card)
+            self.agents.unpick()
             if self.card.task_id is not None:
                 self.tasks.pick(self.card.task_id, silent=True)
         self.right.removeWidget(editor)
@@ -418,10 +449,12 @@ class MainWindow(QMainWindow):
             self.store.reload_projects()
             if editor is not None and key == ("project", None):  # it has an id from now on
                 self._drafts[("project", result.id)] = self._drafts.pop(key)
+                editor.place = (result.id, None)
                 editor.closed.connect(lambda: self._drop(("project", result.id)))
         elif isinstance(result, Agent):
             self.store.reload_agents(result.project_id)
             if editor is not None and key != (new := ("agent", result.project_id, result.id)):
+                editor.place = (result.project_id, result.id)
                 self._drafts[new] = self._drafts.pop(key)
                 editor.closed.connect(lambda: self._drop(new))
         self._refresh_drafts()

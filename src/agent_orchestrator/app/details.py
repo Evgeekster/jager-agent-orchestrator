@@ -171,15 +171,30 @@ class EventsView(QWidget):
         event: AttemptEvent = row.data
         body = t.payload_text(event.payload) if event.kind == EventKind.tool_use else event.payload
         note = "[Обрезано при записи: показано только начало]\n" if event.truncated else ""
+        if is_service_note(event):
+            note += "[Заметка службы, не текст агента]\n"
         self.payload.set_text(note + body)
 
 
+def is_service_note(e: AttemptEvent) -> bool:
+    """The service's own remark in the feed, such as "recording stopped"; agents have no tool of that name."""
+    return e.kind == EventKind.text and e.tool == "orchestrator"
+
+
 def event_row(e: AttemptEvent) -> Row:
+    if is_service_note(e):
+        return Row(key=e.seq, title="Заметка службы", sub=t.one_line(e.payload, 200), right=t.clock(e.ts),
+                   chip="не от агента", tone="info", data=e)
     name = t.EVENT_KIND[e.kind] + (f" {t.one_line(e.tool, 60)}" if e.tool else "")
     body = t.payload_text(e.payload[:2000]) if e.kind == EventKind.tool_use else e.payload
     return Row(
         key=e.seq, title=name + (f"  {t.one_line(e.file, 200)}" if e.file else ""), sub=t.one_line(body, 200),
         right=t.clock(e.ts), chip="обрезано" if e.truncated else "", tone="warn", data=e)
+
+
+def omitted(model: Any, field: str) -> int:
+    """How many entries the service left out of a long list; an older service does not say."""
+    return getattr(model, field, 0) or 0
 
 
 def file_text(f: CommitFile) -> str:
@@ -234,12 +249,14 @@ class CommitView(QWidget):
     def show_commit(self, c: CommitDetail) -> None:
         self._requests.drop()
         self.commit = c
+        more = omitted(c, "files_omitted")
         self.title.setText(t.one_line(c.subject))
         self.info.setText(f"{c.sha[:10]} · {t.one_line(c.agent_name, 60)} · {t.when(c.created_at)} · "
-                          + t.plural(len(c.files), "файл", "файла", "файлов"))
-        self.files.set_rows([Row(key=f.path, title=t.one_line(f.path), chip=file_text(f)) for f in c.files])
+                          + t.plural(len(c.files) + more, "файл", "файла", "файлов"))
+        self.files.set_rows([Row(key=f.path, title=t.one_line(f.path), chip=file_text(f)) for f in c.files]
+                            + ([Row(key=None, title=f"ещё {more}", header=True)] if more else []))
         self.files.unpick()
-        self.files.setVisible(len(c.files) > 1)
+        self.files.setVisible(len(c.files) > 1 or more > 0)
         shown = min(len(c.files), 4)
         height = self.files.sizeHintForRow(0) * shown + 4 if c.files else 0
         self.split.setSizes([height, 400])
@@ -284,7 +301,8 @@ def attempt_text(a: AttemptDetail) -> str:
     if a.prompt is None:
         out.append(f"ВХОДНЫЕ ЗАМЕЧАНИЯ\n{t.NOT_RECORDED}" if a.step == Step.DEV else "")
     elif a.input_findings:
-        out.append("ВХОДНЫЕ ЗАМЕЧАНИЯ\n" + "\n\n".join(finding_text(e) for e in a.input_findings))
+        out.append("ВХОДНЫЕ ЗАМЕЧАНИЯ\n" + "\n\n".join(finding_text(e) for e in a.input_findings)
+                   + (f"\n\nещё {more}" if (more := omitted(a, "input_findings_omitted")) else ""))
     return "\n\n".join(x for x in out if x)
 
 

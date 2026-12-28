@@ -247,7 +247,7 @@ class TaskLog(QWidget):
             self.body.failed(failure.text, lambda: self._open(attempt_id))
 
         self._requests.begin(self._store.bridge.follow(
-            self, attempt_id, lambda lines: self.log.view.add_lines([log_line(x) for x in lines]), done, failed))
+            self, attempt_id, log_line, self.log.view.add_lines, done, failed))
 
 
 class TaskCard(QWidget):
@@ -332,7 +332,7 @@ class TaskCard(QWidget):
         self.log.reset()
         for page in (self.errors, self.commits, self.attempts):
             page.reset()
-        self._counts(None, None, None)
+        self._counts("", 0, 0)
         self._refresh_head()
         self.body.show_view()
         self._load()
@@ -385,7 +385,8 @@ class TaskCard(QWidget):
         self._store.put_task(detail.task)
         self.body.show_view()
         errors.sort(key=lambda e: e.status != FindingStatus.open)
-        self._counts(sum(e.status == FindingStatus.open for e in errors), len(commits), len(detail.attempts))
+        open_errors = sum(e.status == FindingStatus.open for e in errors)
+        self._counts(f"{open_errors} из {len(errors)}" if errors else "", len(commits), len(detail.attempts))
         self.log.set_attempts(detail.attempts)
         self.errors.set_rows([error_row(e) for e in errors])
         self.commits.set_rows([commit_row(c) for c in reversed(commits)])
@@ -406,7 +407,8 @@ class TaskCard(QWidget):
                 or before.task.acceptance_criteria != task.acceptance_criteria:
             self.brief.set_text(brief)
 
-    def _counts(self, errors: int | None, commits: int | None, attempts: int | None) -> None:
+    def _counts(self, errors: str, commits: int, attempts: int) -> None:
+        """Errors: open ones out of all in the list."""
         for page, name, count in ((self.errors, "Ошибки", errors), (self.commits, "Коммиты", commits),
                                   (self.attempts, "Попытки", attempts)):
             self.pages.setTabText(self.pages.indexOf(page), f"{name} {count}" if count else name)

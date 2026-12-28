@@ -173,17 +173,20 @@ class Bridge(QObject):
         return self.run(owner, work, ok, failed)
 
     def follow(
-        self, owner: QObject, attempt_id: int, lines: Callable[[list[LogLine]], None],
+        self, owner: QObject, attempt_id: int, show: Callable[[LogLine], str], lines: Callable[[list[str]], None],
         done: Callable[[], None], failed: Callable[[Failure], None],
     ) -> Call:
-        """Live log of an attempt until it ends or the call is cancelled."""
+        """Live log of an attempt until it ends or the call is cancelled. `show` runs on the worker thread."""
         call = Call(owner)
+
+        def deliver(batch: list[LogLine]) -> None:
+            text = [show(line) for line in batch]
+            self._post(lambda: lines(text) if call.wanted else None)
 
         async def body() -> None:
             assert self._session is not None
             try:
-                await self._session.follow(
-                    attempt_id, lambda batch: self._post(lambda: lines(batch) if call.wanted else None))
+                await self._session.follow(attempt_id, deliver)
             except Exception as exc:
                 error = failure(exc)
                 self._post(lambda: failed(error) if call.wanted else None)

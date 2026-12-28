@@ -483,7 +483,7 @@ class RowList(QListView):
             if any(r.key == before.key for r in self.rows()):
                 self.pick(before.key, silent=True)
             else:
-                self.selectionModel().clear()
+                self.unpick()
                 self.picked.emit(None)
 
     def current(self) -> Row | None:
