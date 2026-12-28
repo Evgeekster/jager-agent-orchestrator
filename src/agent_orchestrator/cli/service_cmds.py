@@ -47,7 +47,7 @@ log_cap_bytes = 5242880
 log_retention_days = 30
 client_queue_max = 1000
 poll_interval_s = 1.0
-review_max_bytes = 300000  # a larger change is not reviewed: the task stops and says so
+review_max_bytes = 300000  # a larger change is not reviewed: DEV has to make it smaller, or the task stops
 
 # Tokens are NOT set here: they live in the `env` file next to this one (mode 0600).
 '''

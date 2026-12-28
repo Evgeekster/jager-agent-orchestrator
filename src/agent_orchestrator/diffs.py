@@ -89,7 +89,7 @@ class Binary:
 class RenderedDiff:
     text: str
     size: int  # in bytes, of all of it, even if `text` was cut
-    largest: list[tuple[str, int]] = field(default_factory=list)
+    sizes: dict[str, int] = field(default_factory=dict)  # of the whole diff, by file
 
 
 class DiffRenderer(DiffReader):
@@ -100,7 +100,7 @@ class DiffRenderer(DiffReader):
         super().__init__()
         self.parts: list[str | Binary] = []
         self.size = 0
-        self.largest: list[tuple[str, int]] = []
+        self.sizes: dict[str, int] = {}
         self.lines: dict[str, list[int]] = {}  # file -> added, deleted
         self.hidden: dict[str, str] = {}  # file -> "all" or "removed": lines not shown because they are binary
         self._room = limit
@@ -170,9 +170,39 @@ class DiffRenderer(DiffReader):
         if self._room is not None:
             self._room = max(0, self._room - size)
         self.size += size
-        self.largest = sorted([*self.largest, (self.file, size)], key=lambda x: -x[1])[:5]
+        self.sizes[self.file] = self.sizes.get(self.file, 0) + size
         self._reset()
 
     def close(self) -> None:
         super().close()
         self._finish()
+
+
+_GENERATED = {"node_modules", "vendor", ".venv", "venv", "site-packages", "__pycache__", "dist", "build", "target",
+              "coverage", ".next", ".gradle", ".cache", "bower_components"}
+_MOST = 0.9
+
+
+def contributors(sizes: dict[str, int], count: int = 3) -> list[tuple[str, int, int]]:
+    """(path, bytes, files) of what a change mostly consists of. A directory stands for all in it (its path ends in
+    `/`): three small files say nothing about the thousands beside them. A directory that holds little but one other
+    is left out in favour of that one, unless its name says already that nobody wrote the content by hand."""
+    groups: dict[str, dict[str, int]] = {}
+    for path, size in sizes.items():
+        parts = path.split("/")
+        depth = next((i for i, p in enumerate(parts[:-1]) if p in _GENERATED), 0)
+        groups.setdefault("/".join(parts[:depth + 1]) + ("/" if len(parts) > depth + 1 else ""), {})[path] = size
+    found = []
+    for name, files in sorted(groups.items(), key=lambda g: -sum(g[1].values()))[:count]:
+        total = sum(files.values())
+        while name.endswith("/") and name.rsplit("/", 2)[-2] not in _GENERATED:
+            inner: dict[str, dict[str, int]] = {}
+            for path, size in files.items():
+                head, slash, _ = path[len(name):].partition("/")
+                inner.setdefault(name + head + slash, {})[path] = size
+            best = max(inner, key=lambda k: sum(inner[k].values()))
+            if sum(inner[best].values()) < _MOST * total:
+                break
+            name, files = best, inner[best]
+        found.append((name, sum(files.values()), len(files)))
+    return found

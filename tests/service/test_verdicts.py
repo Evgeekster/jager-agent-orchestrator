@@ -1,12 +1,16 @@
 """Leaks, exceptions, unreadable trees and lost networks, with agents written in Python."""
 from __future__ import annotations
 
+import asyncio
+import os
 import subprocess
+from datetime import timedelta
 
 import pytest
 
-from agent_orchestrator.api.protocol import ApiError
-from agent_orchestrator.models import FindingStatus, Outcome, Role, Severity, Step, TaskState
+from agent_orchestrator.api.protocol import TASK_CHANGED, ApiError
+from agent_orchestrator.cli.main import render_tasks
+from agent_orchestrator.models import FindingStatus, Outcome, Role, Severity, Step, TaskState, utcnow
 from agent_orchestrator.runner.base import RunResult
 from agent_orchestrator.service import executors
 from agent_orchestrator.service.service import Service
@@ -160,15 +164,137 @@ async def test_reviewers_see_every_line_whatever_the_redactor_would_mask(make, g
     assert "+os.system('evil')" in svc.db.attempt_detail(svc.db.list_attempts(task.id)[2].id).prompt
 
 
-async def test_a_change_too_big_to_review_stops_the_task(make, git_remote, githost):
+async def test_a_change_too_big_to_review_goes_back_once_and_then_stops(make, git_remote, githost):
     svc = make(agents := Agents(write("big.csv", "a,b,c\n" * 5000)), review_max_bytes=20_000)
     _, task = await go(svc, git_remote)
-    assert (task.state, task.blocked_step) == (TaskState.BLOCKED, Step.REVIEW)
-    assert "big.csv" in task.blocked_reason and "review_max_bytes" in task.blocked_reason
-    assert agents.prompts(Role.reviewer) == [] and githost.calls == []
+    assert (task.state, task.blocked_step, task.returns) == (TaskState.BLOCKED, Step.REVIEW, 1)
+    assert agents.prompts(Role.reviewer) == [] and githost.calls == [] and len(agents.prompts(Role.dev)) == 2
+    told = agents.prompts(Role.dev)[1]
+    assert "big.csv" in told and "35 КБ при пределе 20 КБ" in told and "ao service" not in told
+    for word in ("big.csv", "35 КБ", "review_max_bytes", "ao service stop", f"ao task retry {task.id}"):
+        assert word in task.blocked_reason
+    await svc.retry_task(task.id)  # nothing has changed: no agent is paid for finding that out
+    assert (await step_until(svc, task.id)).state == TaskState.BLOCKED and len(agents.requests) == 2
     svc.config.review_max_bytes = 100_000
     await svc.retry_task(task.id)
-    assert (await step_until(svc, task.id)).state == TaskState.HUMAN and len(agents.prompts(Role.dev)) == 1
+    assert (await step_until(svc, task.id)).state == TaskState.HUMAN and len(agents.prompts(Role.dev)) == 2
+
+
+async def test_dependencies_committed_by_mistake_leave_the_branch(make, git_remote):
+    def dev(clone, n):
+        if n == 1:
+            write("src/a.py", "work\n")(clone, n)
+            for i in range(60):
+                write(f"web/node_modules/p{i}/index.js", "x = 1;\n" * 100)(clone, n)
+        else:
+            assert (clone / "src/a.py").exists() and (clone / "web/node_modules/p1/index.js").exists()
+            write(".gitignore", "node_modules/\n")(clone, n)
+
+    svc = make(agents := Agents(dev), review_max_bytes=20_000)
+    _, task = await go(svc, git_remote)
+    assert (task.state, task.returns) == (TaskState.HUMAN, 1)
+    told = agents.prompts(Role.dev)[1]
+    assert "web/node_modules/ (" in told and "файлов: 60" in told and "index.js" not in told
+    [prompt] = agents.prompts(Role.security)
+    assert "+work" in prompt and "+node_modules/" in prompt and "x = 1" not in prompt
+    assert len(await svc.workspace.branch_commits(svc.db.get_project(task.project_id), task, task.head_commit)) == 1
+
+
+async def test_the_sum_of_the_commits_is_checked_before_review_is_paid_for(make, git_remote):
+    high = dict(category="injection", severity="high", title="t", scenario="s")
+    svc = make(agents := Agents(lambda clone, n: write("a.csv", f"{n},b,c\n" * 1000)(clone, n) if n < 3 else None,
+                                lambda n: [high] if n == 1 else []), review_max_bytes=14_000)
+    _, task = await go(svc, git_remote)
+    assert (task.state, task.returns) == (TaskState.HUMAN, 2)
+    assert [len(agents.prompts(r)) for r in (Role.dev, Role.reviewer, Role.security)] == [3, 2, 2]
+    assert "сложит её в один коммит" in agents.prompts(Role.dev)[2]
+    assert "Commits of the branch" not in agents.prompts(Role.security)[1]
+
+
+async def test_a_change_too_big_at_the_last_return_says_what_to_do(make, git_remote):
+    svc = make(Agents(write("big.csv", "a,b,c\n" * 5000)), review_max_bytes=20_000)
+    _, task = await go(svc, git_remote, max_returns=0)
+    assert (task.blocked_step, task.returns) == (Step.REVIEW, 0) and "review_max_bytes" in task.blocked_reason
+
+
+def test_what_a_change_mostly_consists_of():
+    from agent_orchestrator.diffs import contributors
+
+    assert contributors({"a/b/c/x.txt": 100, "a/b/y.txt": 1}) == [("a/b/c/x.txt", 100, 1)]
+    assert contributors({"a/b/x": 50, "a/b/y": 50, "z": 3}) == [("a/b/", 100, 2), ("z", 3, 1)]
+    assert contributors({"node_modules/ts/lib.js": 99, "node_modules/b/x": 1}) == [("node_modules/", 100, 2)]
+    assert contributors({"p/w/dist/a": 5, "p/w/src/a": 4}) == [("p/w/dist/", 5, 1), ("p/w/src/a", 4, 1)]
+    assert contributors({}) == []
+
+
+async def test_every_agent_is_looked_for_before_the_first_is_paid(make, git_remote):
+    svc = make(agents := Agents(write("a", "1")))
+    project = await setup_project(svc, git_remote)
+    sec = svc.db.active_agent(project.id, Role.security)
+    await svc.save_agent(sec.model_copy(update={"active": False}))
+    task = await step_until(svc, (await add(svc, project)).id)
+    assert (task.state, task.blocked_step, task.cost_usd) == (TaskState.BLOCKED, Step.DEV, 0) and agents.requests == []
+    assert "нет активного агента роли security" in task.blocked_reason
+    await svc.save_agent(sec)
+    await svc.retry_task(task.id)
+    assert (await step_until(svc, task.id)).state == TaskState.HUMAN
+
+
+async def test_a_secret_without_a_file_is_not_blamed_on_one(make, git_remote):
+    svc = make(Agents(write("a", "1"), lambda n: [dict(category="secret", severity="high", title="t", scenario="s")]))
+    _, task = await go(svc, git_remote)
+    assert task.state == TaskState.BLOCKED and task.tainted
+    assert "отзовите" in task.blocked_reason and "замечания задачи" in task.blocked_reason
+    assert "добавьте" not in task.blocked_reason and "файл в исключения" not in task.blocked_reason
+
+
+async def test_checks_share_one_budget(make, git_remote, monkeypatch):
+    from agent_orchestrator.checks import runner
+
+    monkeypatch.setattr(runner.run_checks, "__defaults__", (None, None, 1.5))
+    svc = make(Agents(write("a", "1")))
+    project = await setup_project(svc, git_remote, checks=["true", "sleep 20", "true"])
+    task = await step_until(svc, (await add(svc, project)).id, states=(TaskState.CHECKS,))
+    task = await svc.engine.run_one_step(task)
+    assert (task.state, task.returns, task.crashes) == (TaskState.DEV, 1, 0)
+    [f] = svc.db.list_findings(task.id)
+    assert "check1" in f.title and "1.5 с" in f.scenario and "не запускались: check2" in f.scenario
+
+
+async def test_a_protected_path_in_a_directory_that_is_no_text(make, git_remote):
+    def dev(clone, n):
+        where = os.fsencode(clone) + b"/d\xff"
+        os.makedirs(where, exist_ok=True)
+        with open(where + b"/conftest.py", "w") as f:
+            f.write(f"{n}\n")
+
+    svc = make(agents := Agents(dev))
+    _, task = await go(svc, git_remote, protected_paths=["*conftest.py"], max_returns=2)
+    assert task.state == TaskState.BLOCKED and task.blocked_reason == "лимит возвратов"
+    assert {a.outcome for a in svc.db.list_attempts(task.id)} == {Outcome.ok, Outcome.fail}
+    assert "d\\xff/conftest.py" in agents.prompts(Role.dev)[1]
+
+
+async def test_a_task_that_hangs_in_recovery_does_not_stop_the_start(make, git_remote, monkeypatch, caplog):
+    svc = make(Agents(write("a", "1")))
+    project = await setup_project(svc, git_remote)
+    ids = []
+    for error in ("hang", "raise"):
+        task = await step_until(svc, (await add(svc, project)).id, states=(TaskState.CHECKS,))
+        ids.append(svc.db.start_attempt(task.id, Step.CHECKS, None).id)
+    seen = []
+
+    async def reset_to(project, task, sha):
+        seen.append(task.id)
+        if len(seen) == 1:
+            await asyncio.sleep(60)
+        raise OSError("boom")
+
+    monkeypatch.setattr(svc.workspace, "reset_to", reset_to)
+    svc.engine.recover_timeout_s = 0.2
+    async with asyncio.timeout(5):
+        await svc.engine.recover()
+    assert len(seen) == 2 and svc.db.running_attempts() == []
 
 
 async def test_a_binary_file_is_named_but_not_poured_into_the_prompt(make, git_remote):
@@ -216,18 +342,33 @@ async def test_a_lost_network_is_waited_out(make, git_remote, monkeypatch):
     monkeypatch.setattr(executors, "claude_reachable", reachable)
     agents.error = "API Error: Unable to connect to API (ENOTFOUND)"
     project = await setup_project(svc, git_remote)
+    heard = svc.bus.subscribe()
     task = await svc.engine.run_one_step(await add(svc, project))
+    assert (await svc.get_task(task.id)).task.waiting_until is None
     for _ in range(5):
         task = await svc.engine.run_one_step(task)
         assert svc.db.next_runnable_task([*svc.engine._waiting]) is None
     assert (task.state, task.crashes) == (TaskState.DEV, 0)
     last = svc.db.list_attempts(task.id)[-1]
     assert "нет связи с api.anthropic.com" in last.error and "через 600 с" in last.error
+    [listed], detail = await svc.list_tasks(), (await svc.get_task(task.id)).task
+    for t in (listed, detail):
+        assert "нет связи с api.anthropic.com" in t.waiting_reason
+        assert timedelta(seconds=590) < t.waiting_until - utcnow() <= timedelta(seconds=600)
+    assert "no network, next try" in render_tasks([listed.model_dump(mode="json")])
+    assert [m.event for m in svc.db.pending_outbox(10)] == ["waiting"]
+    told = []
+    while not heard.empty:
+        kind, data = await heard.get()
+        if kind == TASK_CHANGED:
+            told.append(data.waiting_until is not None)
+    assert told[-1] and told.count(True) == 5 and False in told[-3:]  # cleared while an attempt runs
     online = True  # the agent's word alone does not make an attempt free
     task = await svc.engine.run_one_step(task)
     assert task.crashes == 1
     agents.error = None
     assert (await step_until(svc, task.id)).state == TaskState.HUMAN and svc.engine._waiting == {}
+    assert (await svc.get_task(task.id)).task.waiting_until is None
 
 
 async def test_an_unreachable_remote_is_no_crash_of_the_task(make, git_remote, monkeypatch):

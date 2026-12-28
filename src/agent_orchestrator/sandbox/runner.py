@@ -22,7 +22,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from .base import SandboxError, SandboxSpec
+from .base import SandboxError, SandboxSpec, without_noise
 from .bwrap import DNS, SYSTEM_PATH, build
 
 HELPER = Path(__file__).with_name("helper.py")
@@ -63,7 +63,14 @@ async def host_networks() -> list[str]:
         _programs()["ip"], "-j", "-4", "addr", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env={"PATH": SYSTEM_PATH},
     )
-    out, _ = await proc.communicate()
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), SETUP_TIMEOUT_S)
+    except BaseException as e:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        if isinstance(e, TimeoutError):
+            raise SandboxError(f"команда ip не ответила за {SETUP_TIMEOUT_S:g} с") from None
+        raise
     try:
         found = [
             ipaddress.ip_interface(f"{a['local']}/{a['prefixlen'] if a['prefixlen'] >= 8 else 32}")
@@ -267,7 +274,7 @@ async def _error_text(proc: asyncio.subprocess.Process) -> str:
         return ""
     with contextlib.suppress(TimeoutError):
         async with asyncio.timeout(2):
-            return (await stream.read(ERROR_MAX)).decode(errors="replace").strip()
+            return without_noise((await stream.read(ERROR_MAX)).decode(errors="replace")).strip()
     return ""
 
 

@@ -30,10 +30,10 @@ from agent_orchestrator.models import (
 
 from agent_orchestrator.security.redact import Redactor
 from agent_orchestrator.security.secrets import OWN_TOKEN, OwnTokenSearch, SecretHit, SecretScanner
-from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxProcess, SandboxSpec
+from agent_orchestrator.sandbox.base import Profile, Sandbox, SandboxError, SandboxProcess, SandboxSpec, without_noise
 
 from . import git
-from .worktree import nested_repositories, remove_tree
+from .worktree import remove_special, remove_tree, scan
 
 BASE_COMMIT_KEY = "ao.baseCommit"
 GITLINK = "160000"
@@ -108,6 +108,7 @@ class Workspace:
         self.config = config
         self.sandbox = sandbox
         self._locks: dict[str, asyncio.Lock] = {}
+        self.git_timeout_s = git.TIMEOUT_S
 
     # --- paths -------------------------------------------------------------------------
     def mirror_path(self, project: Project) -> Path:
@@ -132,7 +133,7 @@ class Workspace:
     ) -> git.GitResult:
         return await git.run(
             [self.config.git_bin, *git.HARDENED, "-C", str(repo), *args], env=env, secrets=secrets, check=check,
-            redact=self.redactor.redact,
+            redact=self.redactor.redact, timeout_s=self.git_timeout_s,
         )
 
     async def _start(
@@ -156,11 +157,21 @@ class Workspace:
         with _input(data) as stdin:
             process = await self._start(clone, argv, stdin, asyncio.subprocess.PIPE if stdout is None else stdout, ro_binds)
         try:
-            out, err = await process.proc.communicate()
+            async with asyncio.timeout(self.git_timeout_s):
+                out, err = await process.proc.communicate()
+        except TimeoutError:
+            raise self._too_slow(argv) from None
         finally:
             await process.close()
-        return git.result_of(argv, process.proc.returncode, out, err,  # type: ignore[arg-type]
+        return git.result_of(argv, process.proc.returncode, out, self._quiet(err),  # type: ignore[arg-type]
                              check=check, redact=self.redactor.redact)
+
+    def _too_slow(self, argv: Sequence[str]) -> git.GitError:
+        return git.GitError(self.redactor.redact(str(git.too_slow(argv, self.git_timeout_s))))
+
+    @staticmethod
+    def _quiet(err: bytes) -> bytes:
+        return without_noise(err.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
 
     async def _clone_git(
         self, clone: Path, *args: str, check: bool = True, ro_binds: tuple[Path, ...] = (), stdout: int | None = None,
@@ -175,14 +186,17 @@ class Workspace:
         process = await self._start(clone, argv, asyncio.subprocess.DEVNULL, asyncio.subprocess.PIPE)
         errors = asyncio.create_task(process.proc.stderr.read())  # type: ignore[union-attr]
         try:
-            while chunk := await process.proc.stdout.read(CHUNK):  # type: ignore[union-attr]
-                await asyncio.to_thread(reader.feed, chunk)
-            await asyncio.to_thread(reader.close)
-            code, err = await process.proc.wait(), await errors
+            async with asyncio.timeout(self.git_timeout_s):
+                while chunk := await process.proc.stdout.read(CHUNK):  # type: ignore[union-attr]
+                    await asyncio.to_thread(reader.feed, chunk)
+                await asyncio.to_thread(reader.close)
+                code, err = await process.proc.wait(), await errors
+        except TimeoutError:
+            raise self._too_slow(argv) from None
         finally:
             errors.cancel()
             await process.close()
-        git.result_of(argv, code, b"", err, redact=self.redactor.redact)
+        git.result_of(argv, code, b"", self._quiet(err), redact=self.redactor.redact)
 
     # --- mirror ------------------------------------------------------------------------
     async def sync_mirror(self, project: Project) -> Path:
@@ -192,7 +206,8 @@ class Workspace:
             mirror = self.mirror_path(project)
             if not mirror.exists():
                 mirror.parent.mkdir(parents=True, exist_ok=True)
-                await git.run([self.config.git_bin, "init", "-q", "--bare", "-b", project.base_branch, str(mirror)])
+                await git.run([self.config.git_bin, "init", "-q", "--bare", "-b", project.base_branch, str(mirror)],
+                              timeout_s=self.git_timeout_s)
             ref = f"refs/heads/{project.base_branch}"
             token = self.config.github_token()
             with git.credentials(project.remote_url, token) as env:
@@ -265,7 +280,7 @@ class Workspace:
     async def _no_nested_repositories(self, clone: Path) -> None:
         """git would run inside a nested repository with that repository's own, agent-written configuration,
         and would commit it as an opaque link: refuse before any git command looks at the tree."""
-        if nested := await asyncio.to_thread(nested_repositories, clone):
+        if nested := (await asyncio.to_thread(scan, clone)).nested:
             names = ", ".join(map(_printable, nested[:5]))
             raise TreeRefused(f"вложенный git-репозиторий не принимается, удалите его каталог .git: {names}")
 
@@ -273,7 +288,7 @@ class Workspace:
         """Build tools leave checkouts in ignored directories. Those cannot reach the commit, but `add` would
         still look into them: remove their `.git`. The walk follows no symlink, so every path is really inside
         the clone, and the sandbox has nothing else to delete from."""
-        nested = await asyncio.to_thread(nested_repositories, clone)
+        nested = (await asyncio.to_thread(scan, clone)).nested
         if not nested:
             return
         listed = await self._clone_git(clone, "check-ignore", "-z", "--stdin", check=False,
@@ -285,8 +300,21 @@ class Workspace:
         for i in range(0, len(paths), 100):
             await self._clone_run(clone, ["/bin/rm", "-rf", "--", *paths[i:i + 100]])
 
+    async def drop_special(self, clone: Path) -> list[str]:
+        """Remove FIFOs, sockets and devices: git waits forever for a FIFO named .gitignore or .gitattributes, and
+        no commit can hold any of them. Returns their names."""
+        special = (await asyncio.to_thread(scan, clone)).special
+        await asyncio.to_thread(remove_special, clone, special)
+        return special
+
     async def _stage(self, clone: Path, task: Task, base: str) -> None:
         """Index = exactly the working tree, on the task branch at `base`."""
+        if special := await self.drop_special(clone):
+            # git gives the names back byte for byte; reading a tree object does not touch the working tree
+            tracked = set((await self._clone_git(clone, "ls-tree", "-r", "-t", "-z", "--name-only", base)).raw.split(b"\0"))
+            if lost := [n for n in special if os.fsencode(n) in tracked]:
+                raise TreeRefused("файлы проекта заменены каналом, сокетом или устройством, верните обычные файлы: "
+                                  + ", ".join(map(_printable, lost[:5])))
         await self._drop_ignored_repositories(clone)
         await self._no_nested_repositories(clone)
         await self._on_task_branch(clone, task, base)
@@ -350,7 +378,9 @@ class Workspace:
 
     async def reset_to(self, project: Project, task: Task, sha: str) -> None:
         clone = self.clone_path(project, task)
-        await asyncio.to_thread(nested_repositories, clone)  # an unreadable directory would stop `clean`
+        await self.drop_special(clone)  # makes everything readable as well, or `clean` would stop
+        for lock in (*(clone / ".git").glob("*.lock"), *(clone / ".git/refs/heads").rglob("*.lock")):
+            lock.unlink(missing_ok=True)  # of a git that was killed: only the service writes there, one step at a time
         await self._on_task_branch(clone, task, sha)
         await self._clone_git(clone, "reset", "-q", "--hard", sha)
         await self._clone_git(clone, "clean", "-q", "-ffdx")  # the second f: nested repositories too
@@ -365,6 +395,7 @@ class Workspace:
         """base..rev, or base..working tree without `rev`."""
         clone, base = self.clone_path(project, task), self._base(task)
         if rev is None:
+            await self.drop_special(clone)
             await self._no_nested_repositories(clone)
             await self._clone_git(clone, "add", "-A", "-N")  # make new files visible to `git diff`
         return (await self._clone_git(clone, *DIFF, *options, base, *([rev] if rev else []), "--")).out
@@ -388,7 +419,7 @@ class Workspace:
             return (f"[binary file, its content is NOT SHOWN: {known[part.blob][-1]} bytes, git blob {known[part.blob][0]}. "
                     "Source code, scripts and configuration are never binary: such a file is a finding]\n")
 
-        return RenderedDiff("".join(map(text, renderer.parts)), renderer.size, renderer.largest)
+        return RenderedDiff("".join(map(text, renderer.parts)), renderer.size, renderer.sizes)
 
     async def diff(self, project: Project, task: Task, rev: str | None = None) -> str:
         if rev is None:

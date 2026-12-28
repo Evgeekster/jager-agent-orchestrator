@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .git import GitError
@@ -16,38 +17,58 @@ def _open_dir(path: str) -> None:
         os.chmod(path, stat.S_IMODE(mode) | 0o700)
 
 
-def _open_file(path: str) -> None:
-    info = os.lstat(path)
-    if stat.S_ISREG(info.st_mode) and not info.st_mode & stat.S_IRUSR:
-        os.chmod(path, stat.S_IMODE(info.st_mode) | 0o600)
+def _open_file(path: str) -> bool:
+    """False: neither a file nor a symlink."""
+    mode = os.lstat(path).st_mode
+    if stat.S_ISREG(mode) and not mode & stat.S_IRUSR:
+        os.chmod(path, stat.S_IMODE(mode) | 0o600)
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
-def nested_repositories(clone: Path) -> list[str]:
-    """Directories below the clone that hold a `.git`, relative to it; makes everything readable on the way."""
+def _holds_repository(dirs: list[str], files: list[str]) -> bool:
+    return ".git" in dirs or ".git" in files
+
+
+@dataclass
+class Tree:
+    nested: list[str] = field(default_factory=list)  # directories below the clone that hold a `.git`
+    special: list[str] = field(default_factory=list)  # FIFOs, sockets, devices: git or anybody else may hang on them
+
+
+def scan(clone: Path) -> Tree:
+    """What git must not meet in the working tree, relative to it; makes everything readable on the way."""
 
     def fail(error: OSError) -> None:
         raise GitError(f"не удалось прочитать рабочую папку: {error}")
 
-    found = []
+    found = Tree()
     _open_dir(str(clone))
     for root, dirs, files in os.walk(clone, followlinks=False, onerror=fail):
         top = root == str(clone)
         if top and ".git" in dirs:
             dirs.remove(".git")
-        elif ".git" in dirs or ".git" in files:
-            found.append(os.path.relpath(root, clone))
+        elif _holds_repository(dirs, files):
+            found.nested.append(os.path.relpath(root, clone))
         for name in dirs:
             _open_dir(os.path.join(root, name))
         for name in files:
-            _open_file(os.path.join(root, name))
-    return sorted(found)
+            if not _open_file(path := os.path.join(root, name)):
+                found.special.append(os.path.relpath(path, clone))
+    found.nested.sort()
+    found.special.sort()
+    return found
+
+
+def remove_special(clone: Path, special: list[str]) -> None:
+    for name in special:  # nothing of the agent runs any more, and the walk went through no symlink
+        (clone / name).unlink(missing_ok=True)
 
 
 def remove_tree(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.exists():
-        nested_repositories(path)  # for its side effect: every directory becomes writable
+        scan(path)  # for its side effect: every directory becomes writable
         shutil.rmtree(path)
 
 

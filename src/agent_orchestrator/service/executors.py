@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
 from agent_orchestrator.checks import run_checks
 from agent_orchestrator.db import Database
 from agent_orchestrator.db.history import DIFF_MAX_BYTES, cut_utf8
+from agent_orchestrator.diffs import RenderedDiff, contributors
 from agent_orchestrator.engine import StepContext
+from agent_orchestrator.engine.engine import role_for
 from agent_orchestrator.models import (
+    STEP_ORDER,
     AgentSnapshot,
+    Attempt,
     Attribution,
     AttributionKind,
     CommitDetail,
@@ -75,8 +80,38 @@ async def _agent_crash(error: str, cost: float) -> StepResult:
     return StepResult(outcome=Outcome.crash, error=error, cost_usd=cost, offline=offline)
 
 
+TOO_BIG = "изменение слишком велико для проверки"  # the summary of an attempt that sent the task back for it
+
+
 class _TooBig(Exception):
     """Nobody may take a change that was not shown for a reviewed one."""
+
+    def __init__(self, size: int, limit: int, sizes: dict[str, int], only_history: bool) -> None:
+        what = ", ".join(f"{name} ({_kb(n)}" + (f", файлов: {files})" if name.endswith("/") else ")")
+                         for name, n, files in contributors(sizes))
+        self.what, self.limit = what, limit
+        self.numbers = f"{_kb(size)} при пределе {_kb(limit)}" + (" (считая каждый коммит ветки)" if only_history else "")
+        self.only_history = only_history
+        super().__init__(f"{TOO_BIG}: {self.numbers}; больше всего занимают: {what}")
+
+    def for_dev(self) -> FindingIn:
+        todo = (
+            "Само изменение в предел укладывается, велика история его правок: сервис сложит её в один коммит. "
+            "Уберите лишнее, если оно есть, остальное не трогайте" if self.only_history else
+            "Уберите из рабочей папки всё, чего не требует задача: зависимости, результаты сборки, сгенерированные файлы "
+            "(и добавьте их в .gitignore); остальное сделайте компактнее"
+        )
+        return FindingIn(severity=Severity.high, title=TOO_BIG,
+                         scenario=f"{self.numbers}, поэтому его никто не проверил. Больше всего занимают: {self.what}. {todo}")
+
+    def for_owner(self, task_id: int | None) -> str:
+        return (f"{self}. Оно никем не проверено. Увеличьте review_max_bytes (сейчас {self.limit}) в config.toml, выполните "
+                f"`ao service stop` (сервис запустится сам при следующей команде) и `ao task retry {task_id}`; "
+                "либо создайте задачу поменьше")
+
+
+def _kb(size: int) -> str:
+    return f"{-(-size // 1024)} КБ"
 
 
 def _secret_findings(hits: list[SecretHit]) -> list[FindingIn]:
@@ -110,10 +145,24 @@ class _Base:
         self._ready = ready
 
     def _not_ready(self, ctx: StepContext) -> StepResult | None:
-        """Before anything is paid for: a missing token would only show up at the end."""
-        if (problem := self._ready(ctx.project)) is None:
+        """Before anything is paid for: a missing token or agent would only show up later."""
+        if (problem := self._ready(ctx.project) or self._no_agent(ctx)) is None:
             return None
         return StepResult(outcome=Outcome.crash, error=problem, block_reason=problem, blocked_step=ctx.attempt.step)
+
+    def _no_agent(self, ctx: StepContext) -> str | None:
+        now = STEP_ORDER.index(ctx.attempt.step)
+        missing = [
+            f"{role.value} (шаг {step.value})" for step in STEP_ORDER[now:] if step in ctx.project.enabled_steps
+            and (role := role_for(step)) and self.db.active_agent(ctx.project.id, role) is None  # type: ignore[arg-type]
+        ]
+        return f"нет активного агента роли {', '.join(missing)}: добавьте в проект и повторите задачу" if missing else None
+
+    def _judged_too_big(self, task: Task) -> Attempt | None:
+        """The attempt of the last reviewer who gave a verdict, if the verdict was TOO_BIG."""
+        verdicts = [a for a in self.db.list_attempts(task.id)  # type: ignore[arg-type]
+                    if a.step in (Step.REVIEW, Step.SECURITY) and a.outcome in (Outcome.ok, Outcome.fail)]
+        return verdicts[-1] if verdicts and verdicts[-1].summary == TOO_BIG else None
 
     async def _prepare(self, ctx: StepContext) -> Task:
         """Make sure the clone exists and the task knows its branch and base commit."""
@@ -153,6 +202,10 @@ class DevExecutor(_Base):
             return stop
         task = await self._prepare(ctx)
         base = await self._reset_to_head(ctx, task)
+        if (judged := self._judged_too_big(task)) is not None and judged.base_sha == base:
+            # Reviewers see every commit of the branch: what is too big has to leave its history as well. The agent
+            # goes on from the same files, but its commit replaces all earlier ones.
+            base = task.base_commit  # type: ignore[assignment]
         self.db.set_attempt_commits(ctx.attempt.id, base, None)  # type: ignore[arg-type]
         to_fix = [f.id for f in dev_findings(ctx.findings) if f.id is not None]
         request = RunRequest(
@@ -239,21 +292,28 @@ class ReviewExecutor(_Base):
     def _snapshot(self, ctx: StepContext, snapshot: AgentSnapshot) -> AgentSnapshot:
         return snapshot
 
-    async def _diffs(self, ctx: StepContext, task: Task, *ranges: tuple[str, str]) -> list[str]:
-        """What a reviewer reads: not redacted, or an agent could hide code behind something that looks secret."""
+    async def _diffs(self, ctx: StepContext, task: Task, reviewed: str) -> tuple[str, list[tuple[str, str]]]:
+        """What reviewers read: the whole change and, if there are several commits, (sha, diff) of each. Not redacted,
+        or an agent could hide code behind something that looks secret. Raises _TooBig for either reviewer: what
+        SECURITY could not read is not worth paying REVIEW for."""
         limit = self.workspace.config.review_max_bytes
-        diffs = [await self.workspace.rendered_diff(ctx.project, task, old, new, limit) for old, new in ranges]
-        if (size := sum(d.size for d in diffs)) > limit:
-            files = ", ".join(f"{name} ({n // 1024} КБ)" for name, n in max(diffs, key=lambda d: d.size).largest[:3])
-            raise _TooBig(
-                f"изменение слишком велико для проверки: {size // 1024} КБ, предел {limit // 1024} КБ; больше всего: {files}. "
-                "Оно никем не проверено. Разбейте задачу на части или увеличьте review_max_bytes в config.toml, "
-                "перезапустите сервис и повторите задачу"
-            )
-        return [d.text for d in diffs]
+
+        async def fitting(ranges: list[tuple[str, str]], only_history: bool) -> list[RenderedDiff]:
+            diffs, room = [], limit
+            for old, new in ranges:
+                diffs.append(await self.workspace.rendered_diff(ctx.project, task, old, new, room))
+                room = max(0, room - diffs[-1].size)
+            if (size := sum(d.size for d in diffs)) > limit:
+                raise _TooBig(size, limit, dict(sum((Counter(d.sizes) for d in diffs), Counter())), only_history)
+            return diffs
+
+        [whole] = await fitting([(task.base_commit, reviewed)], False)  # type: ignore[list-item]
+        commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
+        each = await fitting(commits, True) if len(commits) > 1 else []
+        return whole.text, [(sha, d.text) for (_, sha), d in zip(commits, each)]
 
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
-        [diff] = await self._diffs(ctx, task, (task.base_commit, reviewed))  # type: ignore[arg-type]
+        diff, _ = await self._diffs(ctx, task, reviewed)
         return build_review_prompt(task, diff, str(self.workspace.clone_path(ctx.project, task)))
 
     async def _judge(self, ctx: StepContext, task: Task, reviewed: str, findings: list[FindingIn]) -> str | None:
@@ -282,7 +342,10 @@ class ReviewExecutor(_Base):
         try:
             prompt = await self._prompt(ctx, task, reviewed)
         except _TooBig as e:
-            return StepResult(outcome=Outcome.crash, error=str(e), block_reason=str(e), blocked_step=self.step)
+            if self._judged_too_big(task) is None and task.returns < ctx.project.max_returns:
+                return StepResult(outcome=Outcome.fail, summary=TOO_BIG, findings=[e.for_dev()])
+            reason = e.for_owner(task.id)
+            return StepResult(outcome=Outcome.crash, error=reason, block_reason=reason, blocked_step=self.step)
         request = RunRequest(
             snapshot=self._snapshot(ctx, snapshot),
             prompt=prompt,
@@ -316,9 +379,20 @@ class ReviewExecutor(_Base):
         return await self.workspace.blame(ctx.project, task, reviewed, f.file, f.line, attempts)
 
 
-def _leak_reason(places: str = "") -> str:
-    return (f"в коммите задачи найден секрет{places}: отзовите его. Ветка не опубликована, повтор начнёт её заново. "
-            "Если это не настоящий секрет, добавьте файл в исключения проекта (secret_exceptions)")
+def _leak_reason(leaks: list[FindingIn] | None = None) -> str:
+    """`leaks`: None if they are not known any more."""
+    files = list(dict.fromkeys(f.file for f in leaks or [] if f.file))
+    where = ", ".join(f"{f.file}:{f.line}" if f.line else f.file for f in (leaks or [])[:5] if f.file)
+    text = (f"в коммите задачи найден секрет{f' ({where})' if where else ''}: отзовите его. "
+            "Ветка не опубликована, повтор начнёт её заново. ")
+    if files:
+        named = ", ".join(f'"{f}"' for f in files[:3]) + ("" if len(files) <= 3 else ", …")
+        text += f"Если это не настоящий секрет, добавьте {named} в исключения проекта (secret_exceptions)"
+    if leaks and any(f.file is None for f in leaks):
+        text += (". К" if files else "К") + (
+            "акой файл, агент не назвал, посмотрите замечания задачи. Если это не настоящий секрет, просто повторите "
+            "задачу; чтобы агент не счёл его секретом снова, впишите в secret_exceptions сам текст")
+    return text.strip()
 
 
 def _tainted() -> StepResult:
@@ -339,11 +413,8 @@ class SecurityExecutor(ReviewExecutor):
         return f"[системный промпт]\n{request.snapshot.prompt}\n\n[промпт]\n{request.prompt}"
 
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
-        [diff] = await self._diffs(ctx, task, (task.base_commit, reviewed))  # type: ignore[arg-type]
-        commits = await self.workspace.branch_commits(ctx.project, task, reviewed)
-        each = await self._diffs(ctx, task, *commits) if len(commits) > 1 else []
-        return build_security_prompt(task, diff, str(self.workspace.clone_path(ctx.project, task)),
-                                     [(sha, text) for (_, sha), text in zip(commits, each)])
+        diff, commits = await self._diffs(ctx, task, reviewed)
+        return build_security_prompt(task, diff, str(self.workspace.clone_path(ctx.project, task)), commits)
 
     def _parse(self, res: RunResult) -> list[FindingIn]:
         findings = parse_findings(res)
@@ -370,8 +441,7 @@ class SecurityExecutor(ReviewExecutor):
         for f in findings:  # another finding may quote the same line
             if (f.file, f.line) in places and f.attribution is not None and f.attribution.snippet:
                 f.attribution.snippet = "***"
-        where = ", ".join(f"{f.file}:{f.line}" if f.line else f.file for f in leaks[:5] if f.file)
-        return _leak_reason(f" ({where})" if where else "")
+        return _leak_reason(leaks)
 
     async def _known_sample(self, ctx: StepContext, task: Task, reviewed: str, f: FindingIn) -> bool:
         """Declared an exception by the owner, or in a file older than the task and untouched by it: another branch would not help. It stays a
