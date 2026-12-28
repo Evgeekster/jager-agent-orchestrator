@@ -41,6 +41,7 @@ from agent_orchestrator.workspace.githost import GitHost
 from agent_orchestrator.workspace.workspace import Workspace
 
 from .executors import ChecksExecutor, DevExecutor, PublishExecutor, ReviewExecutor
+from .fake_githost import FileGitHost
 
 log = logging.getLogger(__name__)
 
@@ -92,6 +93,9 @@ class Service:
         return self._http
 
     def _default_githost(self) -> GitHost | None:
+        if self.config.githost == "fake-file":  # test-only option, see Config.githost
+            assert self.config.fake_githost_path is not None
+            return FileGitHost(self.config.fake_githost_path)
         token = self.config.github_token()
         return GitHubHost(token, self._client()) if token else None
 

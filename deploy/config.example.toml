@@ -15,4 +15,8 @@ log_retention_days = 30
 client_queue_max = 1000
 poll_interval_s = 1.0
 
+# TEST-ONLY, never in production: record PRs into a JSON file instead of calling GitHub (used by tests/e2e).
+# githost = "fake-file"
+# fake_githost_path = "/tmp/prs.json"
+
 # Secrets are NOT set here: AO_GITHUB_TOKEN and AO_TELEGRAM_TOKEN live in /etc/agent-orchestrator/env.

@@ -20,3 +20,14 @@ def test_production_defaults_and_tokens(monkeypatch):
     monkeypatch.setenv("AO_GITHUB_TOKEN", "x")
     monkeypatch.setenv("AO_TELEGRAM_TOKEN", "y")
     assert c.github_token() == "x" and c.telegram_token() == "y"
+
+
+def test_fake_githost_option(tmp_path):
+    import pytest
+    from pydantic import ValidationError
+
+    base = dict(db_path="/a/s.db", socket_path="/a/s", clone_root="/c", mirror_root="/m")
+    assert Config(**base).githost == "github"
+    assert Config(**base, githost="fake-file", fake_githost_path=tmp_path / "prs.json").githost == "fake-file"
+    with pytest.raises(ValidationError):
+        Config(**base, githost="fake-file")

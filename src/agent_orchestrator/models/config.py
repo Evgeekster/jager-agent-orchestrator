@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Config(BaseModel):
@@ -21,6 +22,16 @@ class Config(BaseModel):
     log_retention_days: int = 30
     client_queue_max: int = 1000
     poll_interval_s: float = 1.0
+    # TEST-ONLY: githost = "fake-file" records PRs as JSON in fake_githost_path instead of calling GitHub.
+    # Never set it in production; the default is the real GitHub host.
+    githost: Literal["github", "fake-file"] = "github"
+    fake_githost_path: Path | None = None
+
+    @model_validator(mode="after")
+    def _fake_githost_needs_path(self) -> Config:
+        if self.githost == "fake-file" and self.fake_githost_path is None:
+            raise ValueError('githost = "fake-file" requires fake_githost_path')
+        return self
 
     @classmethod
     def load(cls, path: str | Path) -> Config:
