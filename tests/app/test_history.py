@@ -140,7 +140,8 @@ def test_crash_shows_the_text_and_the_last_actions(ui, history):
     ui.wait(lambda: history._rows[0].key == ("crash", str(aid)))
     history.list.pick(("crash", str(aid)))
     out = history.attempt.outcome
-    ui.wait(lambda: [x.title for x in out.parts()] == ["Сбой", "Последние действия перед сбоем"])
+    ui.wait(lambda: [x.title for x in out.parts()] == [
+        "Сбой", "Последние действия перед сбоем (по отчёту самого агента, это не доказательство)"])
     crash, last = (x.text for x in out.parts())
     assert crash == "лимит <b>токенов</b>" and "шаг 299" in last and "шаг 100" not in last
 

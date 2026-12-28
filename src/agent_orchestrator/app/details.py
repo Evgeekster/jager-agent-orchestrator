@@ -24,7 +24,7 @@ from .widgets import (
 NOT_RECORDED_WHY = "Попытка была до появления истории."
 PURGED_WHY = "Действия агента хранятся 30 дней; у старых попыток их не было вовсе."
 INCOMPLETE = "Действия этой попытки записаны не полностью: часть ленты отсутствует."
-CLAIM = "По отчёту самого агента, это не доказательство."  # with Bash an agent can write any line into this feed
+CLAIM = "по отчёту самого агента, это не доказательство"  # with Bash an agent can write any line into this feed
 BASH_NOTE = "Правки через Bash не называют файл: они видны только в полной ленте."
 SERVICE_NOTE = "Заметка службы, не текст агента."
 CUT = "Обрезано при записи: показано только начало."
@@ -127,7 +127,7 @@ class EventsView(QWidget):
         self.only_file.setVisible(file is not None)
         old_name = f"В этом коммите файл назывался {t.one_line(file, 200)}." if file and renamed else ""
         self.note.setText("\n".join(x for x in (
-            CLAIM, INCOMPLETE if incomplete else "", old_name, BASH_NOTE if file else "") if x))
+            f"{CLAIM.capitalize()}.", INCOMPLETE if incomplete else "", old_name, BASH_NOTE if file else "") if x))
         self.head.show()
         self._restart()
 
@@ -465,7 +465,7 @@ class AttemptView(QWidget):
 
     def _show_tail(self, events: list[AttemptEvent]) -> None:
         body = "\n".join(f"{t.clock(e.ts)}  {(r := event_row(e)).title}  {r.sub}" for e in events)
-        self.outcome.add(Part(LAST_ACTIONS, body) if body else Part(f"{LAST_ACTIONS}: {t.NOT_RECORDED.lower()}"))
+        self.outcome.add(Part(f"{LAST_ACTIONS} ({CLAIM})", body) if body else Part(f"{LAST_ACTIONS}: {t.NOT_RECORDED.lower()}"))
 
     def _lazy(self) -> None:
         a = self.attempt
