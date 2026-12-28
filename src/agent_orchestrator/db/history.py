@@ -5,9 +5,12 @@ Every agent-made text goes through `Database._scrub` (redaction first) before it
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import sqlite3
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, TypeVar
 
@@ -18,12 +21,15 @@ from ..models import (
     AttemptDetail,
     AttemptEvent,
     AttemptEventIn,
+    AttributionKind,
     CommitDetail,
     CommitFile,
     CommitRecord,
+    ErrorContext,
     ErrorReport,
     EventKind,
-    utcnow,
+    HistoryItem,
+    HistoryKind,
 )
 
 DIFF_MAX_BYTES = 2 * 1024 * 1024
@@ -39,9 +45,41 @@ TEXT_MAX_BYTES = 64 * 1024  # summary, error, scenario
 TITLE_MAX_BYTES = 2000
 CUT_MARK = "… [обрезано]"
 EVENT_PAGE_MAX_BYTES = 8 * 1024 * 1024  # of JSON on the wire
+CONTEXT_MAX_BYTES = 60 * 1024 * 1024  # the same, for a whole ErrorContext
+CONTEXT_MAX_EVENTS = 100
+HISTORY_TITLE_MAX = 500  # characters
 
 _COMMIT_COLUMNS = "sha, parent, task_id, attempt_id, subject, agent_name, files, created_at"
 _EVENT_SIZE = "LENGTH(CAST(payload AS BLOB)) + LENGTH(CAST(COALESCE(file, '') AS BLOB)) + ?"
+
+# Sort keys only, so a page never reads diffs and prompts of the rows it skips. All three kinds are dated by the end
+# of their attempt: new rows always sort above the ones already shown.
+_HISTORY_KEYS = """
+SELECT a.finished_at AS ts, 'commit' AS kind, c.attempt_id AS id, a.id AS attempt_id, a.task_id AS task_id,
+       c.agent_name AS agent, 0 AS security
+FROM commits c JOIN attempts a ON a.id = c.attempt_id
+UNION ALL
+SELECT a.finished_at, 'finding', f.id, a.id, a.task_id,
+       CASE WHEN f.attribution = 'blame' THEN json_extract(ia.agent_snapshot, '$.name') END,
+       a.step = 'SECURITY' OR f.category IS NOT NULL
+FROM findings f JOIN attempts a ON a.id = f.attempt_id LEFT JOIN attempts ia ON ia.id = f.introduced_attempt_id
+UNION ALL
+SELECT a.finished_at, 'crash', a.id, a.id, a.task_id, json_extract(a.agent_snapshot, '$.name'), 0
+FROM attempts a WHERE a.outcome = 'crash'
+"""
+
+_HISTORY_SELECT = """
+SELECT k.ts, k.kind, k.id, k.attempt_id, k.task_id, k.agent AS agent_name, k.security,
+       t.project_id, t.title AS task_title, a.step, c.sha, f.severity, f.file, f.line, f.attribution,
+       CASE k.kind WHEN 'commit' THEN c.subject WHEN 'finding' THEN f.title
+                   ELSE COALESCE(a.error, a.summary, '') END AS title
+FROM ({keys}) k
+JOIN attempts a ON a.id = k.attempt_id
+JOIN tasks t ON t.id = k.task_id
+LEFT JOIN commits c ON k.kind = 'commit' AND c.attempt_id = k.id
+LEFT JOIN findings f ON k.kind = 'finding' AND f.id = k.id
+ORDER BY k.ts DESC, k.kind DESC, k.id DESC
+"""
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -61,6 +99,25 @@ def cut_marked(text: str, limit: int) -> str:
 
 def wire_size(model: BaseModel) -> int:
     return len(model.model_dump_json().encode("utf-8"))
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _encode_cursor(ts: str, kind: str, row_id: int) -> str:
+    return base64.urlsafe_b64encode(json.dumps([ts, kind, row_id]).encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[str, str, int]:
+    try:
+        ts, kind, row_id = json.loads(base64.b64decode(cursor.encode("ascii"), altchars=b"-_", validate=True))
+        if type(row_id) is not int or not 0 <= row_id < 2**63 or not isinstance(ts, str):
+            raise ValueError(cursor)
+        return datetime.fromisoformat(ts).astimezone(UTC).isoformat(), HistoryKind(kind).value, row_id
+    except (ValueError, TypeError, OverflowError, RecursionError, binascii.Error):
+        raise ValueError("неверный cursor") from None
 
 
 def _files_json(files: list[CommitFile]) -> str:
@@ -219,4 +276,59 @@ class HistoryStore:
         rows = self._all("SELECT * FROM commits WHERE sha>=? AND sha<? ORDER BY sha LIMIT 2", (prefix, prefix + "g"))
         return [self._commit(CommitDetail, r) for r in rows]
 
+    # ---- queries ----
 
+    def list_history(
+        self, project_id: int | None = None, task_id: int | None = None, agent: str | None = None,
+        kind: HistoryKind | None = None, security: bool | None = None, cursor: str | None = None, limit: int = 50,
+    ) -> tuple[list[HistoryItem], str | None]:
+        """Newest first, and the cursor of the next page. ValueError: `cursor` did not come from here."""
+        where, params = ["1"], []
+        for clause, value in (
+            ("k.task_id IN (SELECT id FROM tasks WHERE project_id=?)", project_id), ("k.task_id=?", task_id),
+            ("k.agent=?", agent), ("k.kind=?", kind and HistoryKind(kind).value),
+            ("k.security=?", None if security is None else int(security)),
+        ):
+            if value is not None:
+                where.append(clause)
+                params.append(value)
+        if cursor is not None:
+            where.append("(k.ts, k.kind, k.id) < (?, ?, ?)")
+            params += _decode_cursor(cursor)
+        keys = (f"SELECT * FROM ({_HISTORY_KEYS}) k WHERE {' AND '.join(where)}"
+                " ORDER BY k.ts DESC, k.kind DESC, k.id DESC LIMIT ?")
+        rows = self._all(_HISTORY_SELECT.format(keys=keys), (*params, limit + 1))
+        items = []
+        for r in rows[:limit]:
+            d = dict(r)
+            row_id, sha = d.pop("id"), d.pop("sha")
+            d["title"] = _one_line(d["title"], HISTORY_TITLE_MAX)
+            d["task_title"] = _one_line(d["task_title"], HISTORY_TITLE_MAX)
+            items.append(HistoryItem(ref=sha or str(row_id), **d))
+        last = rows[limit - 1] if len(rows) > limit else None
+        return items, _encode_cursor(last["ts"], last["kind"], last["id"]) if last else None
+
+    def error_context(
+        self, finding_id: int, max_events: int = CONTEXT_MAX_EVENTS, max_bytes: int = CONTEXT_MAX_BYTES
+    ) -> ErrorContext | None:
+        """A finding and what led to it. Only a proven or a checked commit is shown, never a guess."""
+        found = self._errors("f.id=?", (finding_id,))
+        if not found:
+            return None
+        error = found[0]
+        found_by = self.attempt_detail(error.attempt_id)
+        assert found_by is not None  # a foreign key
+        ctx = ErrorContext(error=error, found_by=found_by)
+        by = error.introduced_attempt_id
+        if by is None or error.attribution not in (AttributionKind.blame, AttributionKind.checked_commit):
+            return ctx
+        ctx.introduced_by = self.attempt_detail(by)
+        row = self._one("SELECT * FROM commits WHERE attempt_id=?", (by,))
+        ctx.commit = self._commit(CommitDetail, row) if row else None
+        ctx.events_recorded = self._one("SELECT 1 FROM attempt_events WHERE attempt_id=? LIMIT 1", (by,)) is not None
+        room = min(EVENT_PAGE_MAX_BYTES, max_bytes - wire_size(ctx))
+        if error.file and room > 0:
+            events = self.read_events(by, 0, max_events, file=error.file, max_bytes=room)
+            # read_events gives one event even if it is too large; here the rest comes from attempt.events
+            ctx.file_events = events if sum(map(wire_size, events)) <= room else []
+        return ctx

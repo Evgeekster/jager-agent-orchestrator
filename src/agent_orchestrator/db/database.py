@@ -475,11 +475,11 @@ class Database(HistoryStore):
         return self._errors("f.task_id=?", (task_id,))
 
     def errors_by_agent(self, project_id: int, agent_name: str) -> list[ErrorReport]:
-        rows = self._all(
-            _ERROR_SELECT + " WHERE t.project_id=? AND json_extract(ia.agent_snapshot, '$.name')=?"
-            " ORDER BY f.id DESC", (project_id, agent_name),
+        """Proven ones only: a failed check without a culprit is not this agent's error."""
+        return self._errors(
+            "t.project_id=? AND f.attribution='blame' AND json_extract(ia.agent_snapshot, '$.name')=?",
+            (project_id, agent_name),
         )
-        return [ErrorReport.model_validate(dict(r)) for r in rows]
 
     # ---- logs ----
 
