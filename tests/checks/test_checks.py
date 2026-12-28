@@ -127,7 +127,8 @@ async def test_checks_and_timeout_kill_use_run_as_prefix(workspace, project, tas
     assert "/bin/sh -c echo hi" in lines
     assert any(ln.startswith("/bin/sh -c sleep 300") for ln in lines)
     kills = [ln.split() for ln in lines if ln.startswith("/bin/kill ")]
-    assert len(kills) == 1 and kills[0][:3] == ["/bin/kill", "-KILL", "--"] and kills[0][3].startswith("-")
+    assert len(kills) == 2  # leftovers of the passing check, then the timed-out one
+    assert all(k[:3] == ["/bin/kill", "-KILL", "--"] and k[3].startswith("-") for k in kills)
     assert res.outcome is Outcome.fail and "таймаут" in res.findings[0].scenario
     # the wrapper stub does not kill; our own killpg afterwards (own session only) must have
     for _ in range(50):
@@ -139,3 +140,40 @@ async def test_checks_and_timeout_kill_use_run_as_prefix(workspace, project, tas
     else:
         os.kill(pid, 9)
         pytest.fail("grandchild survived")
+
+
+# ---- final review: checks leave nothing behind, cancellation reaps ----
+
+import asyncio  # noqa: E402
+import sys  # noqa: E402
+
+from tests.fakes.procs import LEFTOVER_MARKER, alive, assert_gone, reaped  # noqa: E402
+
+LEFTOVER = (
+    f"{sys.executable} -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)'"
+    f" {LEFTOVER_MARKER} </dev/null >/dev/null 2>&1 &"
+)
+
+
+async def test_check_leftovers_are_killed_after_a_normal_exit(workspace, project, task, clone, tmp_path):
+    pidfile = tmp_path / "pid"
+    res = await run_checks(workspace, project, task, [chk("bg", f"{LEFTOVER} echo $! > {pidfile}; exit 0")])
+    assert res.outcome is Outcome.ok
+    assert_gone(int(pidfile.read_text()))
+
+
+async def test_cancelled_check_is_killed_and_reaped(workspace, project, task, clone, tmp_path):
+    pidfile = tmp_path / "pid"
+    work = asyncio.ensure_future(run_checks(
+        workspace, project, task, [chk("slow", f"echo $$ > {pidfile}; exec sleep 300", timeout_s=60)]
+    ))
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        await asyncio.sleep(0.05)
+    pid = int(pidfile.read_text())
+    work.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert reaped(pid), "the cancelled check's process was not awaited"
+    assert not alive(pid)

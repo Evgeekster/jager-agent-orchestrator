@@ -466,3 +466,21 @@ async def test_push_puts_the_remote_after_double_dash(tmp_path, project, task):
     )
     await Workspace(cfg).push_branch(project, task)
     assert f"push -q -- {project.remote_url} " in record.read_text()
+
+
+async def test_cancelled_git_run_kills_and_reaps_its_process(tmp_path):
+    import asyncio
+
+    from tests.fakes.procs import reaped
+
+    pidfile = tmp_path / "pid"
+    work = asyncio.ensure_future(git.run(["/bin/sh", "-c", f"echo $$ > {pidfile}; exec sleep 300"]))
+    for _ in range(100):
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        await asyncio.sleep(0.05)
+    pid = int(pidfile.read_text())
+    work.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert reaped(pid), "the cancelled git process was left running or unreaped"

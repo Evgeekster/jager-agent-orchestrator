@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
-import os
 import re
-import signal
 from collections import deque
 from pathlib import Path
 
@@ -23,7 +21,7 @@ from agent_orchestrator.models import (
 )
 from agent_orchestrator.models.entities import DETAIL_MAX
 from agent_orchestrator.runner.base import LineCallback
-from agent_orchestrator.runner.claude import KILL_BIN, SH_BIN, build_env
+from agent_orchestrator.runner.claude import SH_BIN, build_env, kill_group
 from agent_orchestrator.workspace.workspace import Workspace
 
 KILL_WAIT_S = 5.0
@@ -61,20 +59,6 @@ def extract_location(output: str, root: Path | None = None) -> tuple[str, int] |
     return None
 
 
-async def _kill_group(workspace: Workspace, pgid: int) -> None:
-    """Kill the check's own process group, nothing broader."""
-    run_as = workspace.config.run_as
-    if run_as:
-        with contextlib.suppress(OSError):
-            killer = await asyncio.create_subprocess_exec(
-                *run_as, KILL_BIN, "-KILL", "--", f"-{pgid}",
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            await killer.wait()
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signal.SIGKILL)
-
-
 async def _run_check(
     workspace: Workspace, clone: Path, check: Check, on_line: LineCallback | None
 ) -> tuple[int | None, bool, str]:
@@ -104,22 +88,30 @@ async def _run_check(
         await proc.wait()
 
     work = asyncio.ensure_future(pump())
+    run_as = workspace.config.run_as
     timed_out = False
     try:
         await asyncio.wait_for(asyncio.shield(work), timeout=check.timeout_s)
     except TimeoutError:
         timed_out = True
-        await _kill_group(workspace, proc.pid)
+        await kill_group(run_as, proc.pid)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(asyncio.shield(work), timeout=KILL_WAIT_S)
         work.cancel()
         await emit(LogStream.system, f"проверка {check.name}: таймаут {check.timeout_s}с, процессы убиты")
-    except BaseException:
-        await _kill_group(workspace, proc.pid)
+    except BaseException:  # cancelled: kill the group and reap the process before giving up
+        await kill_group(run_as, proc.pid)
         work.cancel()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=KILL_WAIT_S)
         raise
+    else:
+        await kill_group(run_as, proc.pid)  # whatever the check left running in its group
     with contextlib.suppress(BaseException):
         await work
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=KILL_WAIT_S)
     return proc.returncode, timed_out, "\n".join(tail)[-DETAIL_MAX:]
 
 

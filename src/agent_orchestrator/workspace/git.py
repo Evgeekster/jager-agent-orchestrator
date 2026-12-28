@@ -7,6 +7,7 @@ import contextlib
 import os
 import re
 import shutil
+import signal
 import stat
 import tempfile
 from collections.abc import Iterator, Sequence
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ERROR_MAX = 2000
+STOP_GRACE_S = 2.0
 TOKEN_ENV = "AO_GIT_TOKEN"
 ASKPASS_SCRIPT = """#!/bin/sh
 case "$1" in
@@ -82,6 +84,17 @@ def credentials(url: str, token: str | None) -> Iterator[dict[str, str]]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def _stop(proc: asyncio.subprocess.Process) -> None:
+    """SIGTERM first (sudo relays it to the command under run_as; it cannot relay SIGKILL), then SIGKILL."""
+    for sig, grace in ((signal.SIGTERM, STOP_GRACE_S), (signal.SIGKILL, None)):
+        if proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(sig)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+
+
 async def run(
     argv: Sequence[str],
     *,
@@ -98,7 +111,11 @@ async def run(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await proc.communicate()
+        try:
+            out, err = await proc.communicate()
+        except BaseException:  # cancelled: never leave the child (and its transport) running or unreaped
+            await _stop(proc)
+            raise
     except OSError as e:
         raise GitError(scrub(f"cannot run {argv[0]}: {e}", secrets)) from None
     result = GitResult(proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))

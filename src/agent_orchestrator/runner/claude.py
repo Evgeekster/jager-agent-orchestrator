@@ -217,6 +217,8 @@ class ClaudeCodeRunner:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(task, timeout=5)
             task.cancel()
+        else:
+            await kill_group(self._config.run_as, proc.pid)  # leftovers the agent left in its group
 
         exit_code = proc.returncode
         error: str | None = None
@@ -237,41 +239,59 @@ class ClaudeCodeRunner:
         )
 
     async def _terminate(self, proc: asyncio.subprocess.Process, on_line: LineCallback) -> list[str]:
-        """SIGTERM, grace, then KILL; every signal is scoped to the child's own process group."""
+        """SIGTERM, grace, then KILL the whole group even if the leader already exited (members that
+        ignore SIGTERM outlive it); every signal is scoped to the child's own process group."""
         pgid = proc.pid  # start_new_session=True makes the child its own group leader
         problems: list[str] = []
-
-        async def problem(msg: str) -> None:
-            problems.append(msg)
-            await on_line(LogStream.system, msg)
-
         try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError as e:
-            await problem(f"SIGTERM to process group {pgid} failed: {e}")
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=self._grace)
-        if proc.returncode is not None:
-            return problems
-        if self._config.run_as:
-            cmd = [*self._config.run_as, KILL_BIN, "-KILL", "--", f"-{pgid}"]
             try:
-                killer = await asyncio.create_subprocess_exec(
-                    *cmd, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                )
-                _, err = await killer.communicate()
-                if killer.returncode != 0:
-                    detail = err.decode(errors="replace").strip()
-                    await problem(f"{' '.join(cmd)} failed with exit code {killer.returncode}: {detail}")
-            except OSError as e:
-                await problem(f"{' '.join(cmd)} could not run: {e}")
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError as e:
-            await problem(f"SIGKILL to process group {pgid} failed: {e}")
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError as e:
+                problems.append(f"SIGTERM to process group {pgid} failed: {e}")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=self._grace)
+        finally:
+            problems += await kill_group(self._config.run_as, pgid)
+        for msg in problems:
+            with contextlib.suppress(Exception):  # a failing log store must not hide the kill result
+                await on_line(LogStream.system, msg)
         return problems
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # members run as another user (run_as)
+    return True
+
+
+async def kill_group(run_as: list[str], pgid: int) -> list[str]:
+    """SIGKILL process group `pgid` as the agent (run_as `kill`) and as ourselves; never anything broader.
+    Returns problems, but only for a group that existed when we started (an empty group is the normal case)."""
+    existed = _group_exists(pgid)
+    problems: list[str] = []
+    if run_as:
+        cmd = [*run_as, KILL_BIN, "-KILL", "--", f"-{pgid}"]
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await killer.communicate()
+            if killer.returncode != 0:
+                detail = err.decode(errors="replace").strip()
+                problems.append(f"{' '.join(cmd)} failed with exit code {killer.returncode}: {detail}")
+        except OSError as e:
+            problems.append(f"{' '.join(cmd)} could not run: {e}")
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as e:
+        problems.append(f"SIGKILL to process group {pgid} failed: {e}")
+    return problems if existed else []

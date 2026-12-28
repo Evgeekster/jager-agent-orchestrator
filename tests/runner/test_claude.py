@@ -318,3 +318,51 @@ async def test_exit_zero_without_result_line_is_error(config, tmp_path):
     cfg = config.model_copy(update={"claude_bin": str(script)})
     res = await ClaudeCodeRunner(cfg).run(request(tmp_path), Collector())
     assert res.exit_code == 0 and res.error
+
+
+# ---- final review: nothing of the agent survives the run ----
+
+from tests.fakes.procs import assert_gone  # noqa: E402
+
+
+async def test_leftover_child_is_killed_after_a_normal_exit(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("leave_child")
+    res = await ClaudeCodeRunner(config).run(request(tmp_path), Collector())
+    assert res.exit_code == 0 and res.error is None
+    assert_gone(int((state / "child.pid").read_text()))
+
+
+async def test_leftover_child_is_killed_when_the_leader_dies_on_sigterm(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
+    col = Collector()
+    res = await ClaudeCodeRunner(config, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), col)
+    assert res.timed_out and res.error == "timed out after 1s"
+    assert_gone(int((state / "child.pid").read_text()))
+
+
+async def test_run_as_kill_runs_even_when_the_leader_exited(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log))]})
+    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), Collector())
+    assert res.timed_out and res.error == "timed out after 1s"
+    main_line, kill_line = log.read_text().splitlines()
+    assert kill_line.split()[1:] == ["/bin/kill", "-KILL", "--", f"-{main_line.split()[0]}"]
+    assert_gone(int((state / "child.pid").read_text()))
+
+
+async def test_failing_log_callback_does_not_skip_the_kill(config, fake_claude_env, tmp_path):
+    state = fake_claude_env("leave_child", FAKE_CLAUDE_CHILD_THEN="slow", FAKE_CLAUDE_SLEEP="30")
+    log = tmp_path / "wrap.log"
+    cfg = config.model_copy(update={"run_as": [str(make_wrapper(tmp_path, log, fail_kill=True))]})
+    calls = 0
+
+    async def flaky(stream, text):
+        nonlocal calls
+        calls += 1
+        if stream is LogStream.system:
+            raise RuntimeError("log store down")
+
+    res = await ClaudeCodeRunner(cfg, kill_grace_s=0.5).run(request(tmp_path, snapshot(timeout_s=1)), flaky)
+    assert res.timed_out and calls
+    assert_gone(int((state / "child.pid").read_text()))
