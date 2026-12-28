@@ -1,0 +1,229 @@
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agent_orchestrator.models import AttributionKind, Config
+from agent_orchestrator.workspace import git
+from agent_orchestrator.workspace.workspace import Workspace
+from tests.workspace.conftest import make_attempt, sh
+
+
+async def test_sync_mirror_and_prepare_clone(workspace, project, task, config):
+    info = await workspace.prepare_clone(project, task)
+    assert info.path == config.clone_root / "demo" / "task-7"
+    assert info.branch == "ao/task-7"
+    assert (info.path / "README.md").exists()
+    assert sh(info.path, "git", "rev-parse", "--abbrev-ref", "HEAD").strip() == "ao/task-7"
+    assert sh(info.path, "git", "rev-parse", "HEAD").strip() == info.base_commit
+    assert sh(info.path, "git", "config", "core.hooksPath").strip() == "/dev/null"
+    assert sh(info.path, "git", "remote").strip() == ""  # the agent has no remote
+    assert (config.mirror_root / "demo.git").is_dir()
+    assert list((config.mirror_root / "bundles").glob("demo-task-7*.bundle"))
+
+
+async def test_prepare_clone_is_idempotent(workspace, project, task, clone):
+    (clone.path / "wip.txt").write_text("work in progress\n")
+    again = await workspace.prepare_clone(project, task)
+    assert again == clone
+    assert (clone.path / "wip.txt").read_text() == "work in progress\n"
+
+
+async def test_prepare_clone_recovers_from_interrupted_preparation(workspace, project, task, config):
+    broken = config.clone_root / "demo" / "task-7"
+    broken.mkdir(parents=True)
+    (broken / "junk").write_text("x")
+    info = await workspace.prepare_clone(project, task)
+    assert not (info.path / "junk").exists() and (info.path / "README.md").exists()
+
+
+async def test_checkpoint_writes_trailers_and_author(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("one\n")
+    attempt = make_attempt(11, number=2)
+    sha = await workspace.checkpoint(project, task, attempt, snapshot)
+    assert sha == await workspace.head(project, task) == sh(clone.path, "git", "rev-parse", "HEAD").strip()
+    msg = sh(clone.path, "git", "log", "-1", "--format=%B")
+    assert msg.splitlines()[0] == "ao: задача #7 Добавить фичу (попытка 2)"
+    trailers = sh(clone.path, "git", "log", "-1", "--format=%(trailers:only,unfold)").splitlines()
+    assert [t for t in trailers if t] == [
+        "AO-Task: 7", "AO-Attempt: 11", "AO-Step: DEV", "AO-Agent: dev-1", "AO-Role: dev", "AO-Model: sonnet",
+    ]
+    assert msg.rstrip().splitlines()[-1] == "AO-Model: sonnet"
+    assert sh(clone.path, "git", "log", "-1", "--format=%an <%ae>").strip() == "dev-1 <dev-1@agent-orchestrator.local>"
+    assert await workspace.commit_subject(project, task, sha) == "ao: задача #7 Добавить фичу (попытка 2)"
+
+
+async def test_checkpoint_without_changes_makes_no_commit(workspace, project, task, snapshot, clone):
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    assert sha == clone.base_commit
+    assert sh(clone.path, "git", "rev-list", "--count", f"{clone.base_commit}..HEAD").strip() == "0"
+
+
+async def test_diff_and_changed_files(workspace, project, task, snapshot, clone):
+    (clone.path / "README.md").write_text("# changed\n")
+    (clone.path / "new.txt").write_text("new\n")
+    assert await workspace.changed_files(project, task) == ["README.md", "new.txt"]  # uncommitted counts
+    await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    (clone.path / "later.txt").write_text("x\n")
+    assert await workspace.changed_files(project, task) == ["README.md", "later.txt", "new.txt"]
+    diff = await workspace.diff(project, task)
+    assert "+# changed" in diff and "+new" in diff and "later.txt" in diff
+
+
+async def test_reset_to_restores_state(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("one\n")
+    first = await workspace.checkpoint(project, task, make_attempt(1), snapshot)
+    (clone.path / "b.txt").write_text("two\n")
+    (clone.path / "README.md").write_text("changed\n")
+    await workspace.checkpoint(project, task, make_attempt(2, 2), snapshot)
+    (clone.path / "untracked.txt").write_text("u\n")
+    await workspace.reset_to(project, task, first)
+    assert await workspace.head(project, task) == first
+    assert (clone.path / "a.txt").exists()
+    assert not (clone.path / "b.txt").exists() and not (clone.path / "untracked.txt").exists()
+    assert (clone.path / "README.md").read_text() == "# test repo\n"
+
+
+async def test_blame_attributes_task_line_to_attempt(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("first\nsecond line\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(41), snapshot)
+    attr = await workspace.blame(project, task, "HEAD", "a.txt", 2)
+    assert attr.kind is AttributionKind.blame
+    assert (attr.attempt_id, attr.commit, attr.snippet) == (41, sha, "second line")
+    assert attr.commit_subject == "ao: задача #7 Добавить фичу (попытка 1)"
+
+
+async def test_blame_follows_later_attempt_for_modified_line(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("one\ntwo\n")
+    await workspace.checkpoint(project, task, make_attempt(41), snapshot)
+    (clone.path / "a.txt").write_text("one\nTWO\n")
+    await workspace.checkpoint(project, task, make_attempt(42, 2), snapshot)
+    assert (await workspace.blame(project, task, "HEAD", "a.txt", 1)).attempt_id == 41
+    assert (await workspace.blame(project, task, "HEAD", "a.txt", 2)).attempt_id == 42
+
+
+async def test_blame_base_line_is_preexisting(workspace, project, task, snapshot, clone):
+    (clone.path / "a.txt").write_text("x\n")
+    await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    attr = await workspace.blame(project, task, "HEAD", "README.md", 1)
+    assert attr.kind is AttributionKind.preexisting
+    assert attr.commit == clone.base_commit and attr.snippet == "# test repo" and attr.attempt_id is None
+
+
+@pytest.mark.parametrize(
+    "file,line",
+    [("README.md", 99), ("README.md", 0), ("README.md", -3), ("missing.txt", 1), ("", 1), ("../etc/passwd", 1)],
+)
+async def test_blame_bad_input_is_unknown(workspace, project, task, clone, file, line):
+    attr = await workspace.blame(project, task, "HEAD", file, line)
+    assert attr.kind is AttributionKind.unknown and attr.commit is None
+
+
+async def test_blame_bad_rev_is_unknown(workspace, project, task, clone):
+    assert (await workspace.blame(project, task, "nope", "README.md", 1)).kind is AttributionKind.unknown
+    assert (await workspace.blame(project, task, "--help", "README.md", 1)).kind is AttributionKind.unknown
+
+
+async def test_blame_uncommitted_line_is_unknown(workspace, project, task, clone):
+    (clone.path / "README.md").write_text("# edited, not committed\n")
+    assert (await workspace.blame(project, task, "HEAD", "README.md", 1)).kind is AttributionKind.preexisting
+    (clone.path / "u.txt").write_text("x\n")
+    assert (await workspace.blame(project, task, "HEAD", "u.txt", 1)).kind is AttributionKind.unknown
+
+
+async def test_export_and_push_lands_branch_in_remote(workspace, project, task, snapshot, clone, git_remote, config):
+    (clone.path / "feature.txt").write_text("feature\n")
+    sha = await workspace.checkpoint(project, task, make_attempt(), snapshot)
+    assert await workspace.export_branch(project, task) == sha
+    bundles = list((config.clone_root / "demo" / "bundles").glob("demo-task-7*.bundle"))
+    assert len(bundles) == 1
+    assert sh(workspace.mirror_path(project), "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha
+    await workspace.push_branch(project, task)
+    assert sh(git_remote, "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha
+    # re-export after a rewrite and re-push still works (branch owned by the service)
+    await workspace.reset_to(project, task, clone.base_commit)
+    (clone.path / "other.txt").write_text("o\n")
+    sha2 = await workspace.checkpoint(project, task, make_attempt(12, 2), snapshot)
+    assert await workspace.export_branch(project, task) == sha2
+    await workspace.push_branch(project, task)
+    assert sh(git_remote, "git", "rev-parse", "refs/heads/ao/task-7").strip() == sha2
+
+
+async def test_sync_mirror_picks_up_new_base_commits(workspace, project, git_remote, tmp_path):
+    mirror = await workspace.sync_mirror(project)
+    before = sh(mirror, "git", "rev-parse", "main").strip()
+    seed = tmp_path / "seed"
+    (seed / "more.txt").write_text("m\n")
+    sh(seed, "git", "add", ".")
+    sh(seed, "git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "more")
+    sh(seed, "git", "push", "-q", str(git_remote), "main")
+    await workspace.sync_mirror(project)
+    assert sh(mirror, "git", "rev-parse", "main").strip() != before
+
+
+async def test_run_as_prefixes_every_agent_command(tmp_path, project, task, git_remote):
+    """A recording `run_as` wrapper must see every command touching the clone."""
+    log = tmp_path / "run_as.log"
+    wrapper = tmp_path / "wrap.sh"
+    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexec "$@"\n')
+    wrapper.chmod(0o755)
+    cfg = Config(
+        db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c2",
+        mirror_root=tmp_path / "m2", run_as=[str(wrapper)],
+    )
+    ws = Workspace(cfg)
+    info = await ws.prepare_clone(project, task)
+    task.base_commit = info.base_commit
+    await ws.head(project, task)
+    lines = log.read_text().splitlines()
+    assert lines and all(ln.split()[0] in {"git", "mkdir", "rm"} for ln in lines)
+    assert any(" clone " in f" {ln} " for ln in lines) and any("rev-parse HEAD" in ln for ln in lines)
+    assert not any("fetch" in ln or "bundle create" in ln and "mirror" in ln for ln in lines)
+
+
+# --- credentials: the token never reaches argv, URLs, errors or surviving files -----------
+
+def test_credentials_only_for_https_and_cleaned_up():
+    with git.credentials("/some/local/path", "sekret") as env:
+        assert "GIT_ASKPASS" not in env and "sekret" not in str(env.values())
+    with git.credentials("https://github.com/o/r.git", "sekret") as env:
+        script = Path(env["GIT_ASKPASS"])
+        assert env[git.TOKEN_ENV] == "sekret"
+        assert stat.S_IMODE(script.parent.stat().st_mode) == 0o700
+        assert "sekret" not in script.read_text()
+        out = subprocess.run([str(script), "Password for 'https://x@github.com': "], env=env, capture_output=True, text=True)
+        assert out.stdout == "sekret"
+        user = subprocess.run([str(script), "Username for 'https://github.com': "], env=env, capture_output=True, text=True)
+        assert user.stdout == "x-access-token"
+    assert not script.parent.exists()
+
+
+async def test_token_stays_out_of_argv_and_errors(tmp_path, monkeypatch, project):
+    record = tmp_path / "record"
+    fake = tmp_path / "fakegit.sh"
+    fake.write_text(
+        '#!/bin/sh\n'
+        f'echo "$@" >> {record}.argv\n'
+        f'echo "$AO_GIT_TOKEN|$GIT_ASKPASS" >> {record}.env\n'
+        'echo "fatal: auth failed with $AO_GIT_TOKEN" >&2\nexit 1\n'
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("AO_GITHUB_TOKEN", "ghp_SECRET123")
+    cfg = Config(
+        db_path=tmp_path / "s.db", socket_path=tmp_path / "a.sock", clone_root=tmp_path / "c",
+        mirror_root=tmp_path / "m", git_bin=str(fake),
+    )
+    (cfg.mirror_root / "demo.git").mkdir(parents=True)
+    proj = project.model_copy(update={"remote_url": "https://github.com/owner/demo.git"})
+    ws = Workspace(cfg)
+    with pytest.raises(git.GitError) as e:
+        await ws.sync_mirror(proj)
+    assert "ghp_SECRET123" not in str(e.value) and "***" in str(e.value)
+    assert "ghp_SECRET123" not in Path(f"{record}.argv").read_text()
+    assert Path(f"{record}.env").read_text().startswith("ghp_SECRET123|")  # reached git via env only
+    askpass_dir = Path(Path(f"{record}.env").read_text().split("|")[1]).parent
+    assert not askpass_dir.exists()
+    assert not any(b"ghp_SECRET123" in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.name != "record.env")
+    assert os.environ["AO_GITHUB_TOKEN"] == "ghp_SECRET123"
