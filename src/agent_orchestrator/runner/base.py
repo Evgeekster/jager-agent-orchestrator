@@ -14,6 +14,7 @@ class RunRequest(BaseModel):
     prompt: str
     cwd: Path
     json_schema: dict | None = None
+    ro_paths: list[Path] = Field(default_factory=list)  # the project's sandbox_ro_paths
     extra_env: dict[str, str] = Field(default_factory=dict)
 
 

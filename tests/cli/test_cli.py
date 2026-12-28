@@ -46,11 +46,13 @@ async def test_project_save_from_toml(ao, facade):
     code, out, err = await ao("project", "save", str(EXAMPLE))
     assert code == 0, err
     names = [c[0] for c in facade.calls]
-    assert names == ["list_projects", "save_project", "list_agents", "save_agent", "save_agent"]
+    assert names == ["list_projects", "save_project", "list_agents", "save_agent", "save_agent", "save_agent",
+                     "list_agents"]
     project, checks = facade.calls[1][1]
     assert project.name == "my-service" and [c.name for c in checks] == ["tests", "lint"]
     assert [c.position for c in checks] == [0, 1]
-    assert [c[1][0].name for c in facade.calls[3:]] == ["dev", "reviewer"]
+    assert [c[1][0].name for c in facade.calls[3:6]] == ["dev", "reviewer", "security"]
+    assert "Нет агента безопасности" not in out
     # saving again updates by name instead of duplicating
     facade.calls.clear()
     assert (await ao("project", "save", str(EXAMPLE)))[0] == 0
@@ -156,7 +158,8 @@ async def test_default_socket_from_env(monkeypatch):
     monkeypatch.setenv("AO_SOCKET", "/tmp/x.sock")
     assert default_socket() == "/tmp/x.sock"
     monkeypatch.delenv("AO_SOCKET")
-    assert default_socket() == "/run/agent-orchestrator/api.sock"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/7")
+    assert default_socket() == "/run/user/7/agent-orchestrator/api.sock"
 
 
 async def test_log_follow_until_attempt_finishes(ao, facade, bus):
@@ -185,3 +188,16 @@ async def test_log_follow_on_finished_attempt_exits(ao, facade):
     facade.attempt_status = AttemptStatus.finished
     code, out, _ = await asyncio.wait_for(ao("log", "7", "--follow"), 10)
     assert code == 0 and out.splitlines() == ["[0] line 0", "[1] line 1"]
+
+
+async def test_project_save_offers_a_security_agent(ao, facade, tmp_path):
+    from agent_orchestrator.security.prompt import SECURITY_AGENT_PROMPT
+
+    text = EXAMPLE.read_text()
+    without = tmp_path / "p.toml"
+    without.write_text(text[: text.rindex("# Mandatory")])
+    code, out, _ = await ao("project", "save", str(without))
+    assert code == 0 and "Нет агента безопасности" in out and SECURITY_AGENT_PROMPT.splitlines()[0] in out
+    without.write_text(text[: text.rindex("# Mandatory")] + out[out.index("[[agents]]"):])  # what it prints can be pasted
+    code, out, _ = await ao("project", "save", str(without))
+    assert code == 0 and "Нет агента безопасности" not in out

@@ -23,7 +23,9 @@ def parse_findings(result: RunResult) -> list[FindingIn]:
     try:
         bases = [FindingBase.model_validate(item) for item in items]
     except ValidationError as e:
-        raise ReviewParseError(f"invalid finding: {e}") from e
+        # never str(e): it quotes the input, cut in the middle, where no redaction could recognise a token
+        problems = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:5])
+        raise ReviewParseError(f"invalid finding: {problems}") from None
     return [FindingIn(**b.model_dump()) for b in bases]
 
 

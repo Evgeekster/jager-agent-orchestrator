@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from types import MappingProxyType
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from agent_orchestrator.paths import Paths
 
 
 class Config(BaseModel):
-    model_config = ConfigDict(extra="forbid")  # a misspelt key (e.g. run_as) must fail, not be ignored
+    model_config = ConfigDict(extra="forbid")  # a misspelt key must fail, not be ignored
 
     db_path: Path
     socket_path: Path
     clone_root: Path
     mirror_root: Path
-    run_as: list[str] = Field(default_factory=list)
     claude_bin: str = "claude"
     git_bin: str = "git"
     log_cap_bytes: int = 5 * 1024 * 1024
@@ -35,23 +38,35 @@ class Config(BaseModel):
             raise ValueError('githost = "fake-file" requires fake_githost_path')
         return self
 
+    @model_validator(mode="before")
     @classmethod
-    def load(cls, path: str | Path) -> Config:
-        with open(path, "rb") as f:
-            return cls(**tomllib.load(f))
+    def _no_run_as(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "run_as" in data:
+            raise ValueError(
+                "run_as больше не поддерживается: агенты работают в песочнице от вашего пользователя, "
+                "удалите эту строку из конфига"
+            )
+        return data
 
     @classmethod
-    def production_defaults(cls) -> Config:
-        return cls(
-            db_path=Path("/var/lib/agent-orchestrator/state.db"),
-            socket_path=Path("/run/agent-orchestrator/api.sock"),
-            clone_root=Path("/home/agent/clones"),
-            mirror_root=Path("/var/lib/agent-orchestrator/mirrors"),
-            run_as=["sudo", "-n", "-u", "agent"],
-        )
+    def load(cls, path: str | Path, paths: Paths | None = None) -> Config:
+        """Locations missing from the file come from `paths` (default: the XDG directories)."""
+        with open(path, "rb") as f:
+            return cls.with_defaults(paths, tomllib.load(f))
+
+    @classmethod
+    def with_defaults(cls, paths: Paths | None = None, data: Mapping[str, Any] = MappingProxyType({})) -> Config:
+        p = paths or Paths.from_env()
+        return cls(**{"db_path": p.db, "socket_path": p.socket, "clone_root": p.clones, "mirror_root": p.mirrors, **data})
 
     def github_token(self) -> str | None:
-        return os.environ.get("AO_GITHUB_TOKEN")
+        return os.environ.get("AO_GITHUB_TOKEN") or None
 
     def telegram_token(self) -> str | None:
-        return os.environ.get("AO_TELEGRAM_TOKEN")
+        return os.environ.get("AO_TELEGRAM_TOKEN") or None
+
+    def tokens(self) -> list[str]:
+        return [t for t in (self.github_token(), self.telegram_token(), self.claude_token()) if t]
+
+    def claude_token(self) -> str | None:
+        return os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or None

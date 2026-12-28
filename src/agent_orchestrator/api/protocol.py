@@ -68,8 +68,9 @@ METHODS = (
 TASK_CHANGED = "task_changed"
 ATTEMPT_CHANGED = "attempt_changed"
 LOG = "log"
+SERVICE_STOPPING = "service_stopping"  # no data; the service goes down on purpose, its clients must not restart it
 HELLO = "hello"
-EVENTS = (TASK_CHANGED, ATTEMPT_CHANGED, LOG, HELLO)
+EVENTS = (TASK_CHANGED, ATTEMPT_CHANGED, LOG, SERVICE_STOPPING, HELLO)
 
 # Error codes
 BAD_REQUEST = "bad_request"

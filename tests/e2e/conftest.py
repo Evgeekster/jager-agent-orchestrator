@@ -26,9 +26,7 @@ from tests.conftest import FAKE_CLAUDE, _git
 
 DEFAULT_TIMEOUT_S = 40.0
 REPO_ROOT = Path(__file__).parents[2]
-# SECURITY has no executor yet: by default the service runs with a stub that passes. Production has no such switch.
-STUB_SECURITY_ENTRY = "tests.fakes.service_main"
-PRODUCTION_ENTRY = "agent_orchestrator.service"
+ENTRY = "tests.fakes.service_main"  # the real service and sandbox; see there for what is fake
 
 
 def project_toml(name: str, remote: Path, checks: list[tuple[str, str]], repo: str = "owner/demo") -> str:
@@ -71,7 +69,6 @@ timeout_s = 120
 class Harness:
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.entry = STUB_SECURITY_ENTRY
         self.socket = root / "api.sock"
         self.config_path = root / "config.toml"
         self.prs_path = root / "prs.json"
@@ -95,7 +92,7 @@ class Harness:
         self._log_files.append(log)
         with open(log, "wb") as out:
             self.proc = subprocess.Popen(
-                [sys.executable, "-m", self.entry, "serve", "--config", str(self.config_path)],
+                [sys.executable, "-m", ENTRY, "serve", "--config", str(self.config_path)],
                 env=env, cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
             )
 

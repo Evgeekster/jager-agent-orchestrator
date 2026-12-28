@@ -162,7 +162,6 @@ def test_unknown_flags_ignored(tmp_path):
 
 
 def test_config_fixture(config: Config, tmp_path):
-    assert config.run_as == []
     assert Path(config.claude_bin) == FAKE.resolve()
     assert str(config.db_path).startswith(str(tmp_path))
 

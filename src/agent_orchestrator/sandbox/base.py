@@ -43,6 +43,11 @@ class SandboxProcess(Protocol):
         ...
 
 
+def sandbox_failure(process: SandboxProcess) -> str | None:
+    """Why the sandbox itself broke while the program ran, if it did: then the exit code blames nobody."""
+    return getattr(process, "failure", None)
+
+
 class Sandbox(Protocol):
     async def start(
         self, spec: SandboxSpec, *, stdin: int | None, stdout: int | None, stderr: int | None, limit: int

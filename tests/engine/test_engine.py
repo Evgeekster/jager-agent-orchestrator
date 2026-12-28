@@ -108,14 +108,15 @@ async def test_agent_timeout_uses_agent_setting(db, project, task, make_engine):
     assert t.crashes == 1 and "таймаут" in db.list_attempts(task.id)[0].error
 
 
-async def test_missing_agent_crashes(db, project, task, make_engine):
+async def test_missing_agent_blocks_at_once(db, project, task, make_engine):
     from agent_orchestrator.models import Role
 
     db.save_agent(db.active_agent(project.id, Role.dev).model_copy(update={"active": False}))
     engine, ex, _ = make_engine()
     t = await engine.run_one_step(task)
     t = await engine.run_one_step(t)
-    assert t.crashes == 1 and ex[Step.DEV].calls == []
+    assert t.state == TaskState.BLOCKED and t.blocked_step == Step.DEV and t.crashes == 0 and ex[Step.DEV].calls == []
+    assert "нет активного агента роли dev" in t.blocked_reason
     assert db.list_attempts(task.id)[0].error == "нет активного агента роли dev"
 
 

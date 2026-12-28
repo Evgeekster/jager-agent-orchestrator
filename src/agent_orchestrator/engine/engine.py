@@ -27,6 +27,8 @@ from agent_orchestrator.models import (
     retry_blocked,
 )
 
+from agent_orchestrator.security.redact import Redactor
+
 from .events import EventBus
 from .executors import StepContext, StepExecutor
 
@@ -62,6 +64,7 @@ def role_for(step: Step) -> Role | None:
 @dataclass
 class _Running:
     task_id: int
+    attempt_id: int
     work: asyncio.Task[StepResult]
     stopped: bool = False
     done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -77,6 +80,7 @@ class Engine:
         poll_interval: float = 1.0,
         agentless_timeout_s: float = AGENTLESS_TIMEOUT_S,
         agent_timeout_margin_s: float = AGENT_TIMEOUT_MARGIN_S,
+        redactor: Redactor | None = None,
         on_recover: Callable[[Task], Awaitable[None] | None] | None = None,
     ) -> None:
         self.db = db
@@ -86,8 +90,14 @@ class Engine:
         self.agentless_timeout_s = agentless_timeout_s
         self.agent_timeout_margin_s = agent_timeout_margin_s
         self.on_recover = on_recover
+        self.redactor = redactor or Redactor([])
         self._lock = asyncio.Lock()  # one step at a time
         self._running: _Running | None = None
+
+    @property
+    def running(self) -> tuple[int, int] | None:
+        """(task id, attempt id) of the step being executed."""
+        return (self._running.task_id, self._running.attempt_id) if self._running else None
 
     # ---- loop ----
 
@@ -163,7 +173,10 @@ class Engine:
     ) -> Task:
         self._publish_attempt(attempt)
 
+        hide = {stream: self.redactor.line_filter() for stream in LogStream}
+
         async def on_line(stream: LogStream, text: str) -> None:
+            text = hide[stream](text).encode("utf-8", "replace").decode("utf-8")  # lone surrogates cannot be stored
             line = self.db.append_log(attempt.id, stream, text)
             if line is not None:
                 self.bus.publish(LOG, line)
@@ -171,7 +184,9 @@ class Engine:
         if role is not None and agent is None:
             error = f"нет активного агента роли {role.value}"
             await on_line(LogStream.system, error)
-            return self._finish(task, project, attempt, StepResult(outcome=Outcome.crash, error=error))
+            reason = f"{error}: добавьте его в проект и повторите задачу"  # trying again by itself cannot help
+            result = StepResult(outcome=Outcome.crash, error=error, block_reason=reason)
+            return self._finish(task, project, attempt, result, blocked_step=step)
 
         ctx = StepContext(
             project=project,
@@ -185,7 +200,7 @@ class Engine:
             record_prompt=_drop_prompt,
         )
         timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
-        running = _Running(task.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
+        running = _Running(task.id, attempt.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
         self._running = running
         try:
             try:
@@ -218,8 +233,11 @@ class Engine:
             log.exception("step %s crashed", step)
             return StepResult(outcome=Outcome.crash, error=f"{type(exc).__name__}: {exc}")
 
-    def _finish(self, task: Task, project, attempt: Attempt, result: StepResult) -> Task:
+    def _finish(
+        self, task: Task, project, attempt: Attempt, result: StepResult, blocked_step: Step | None = None
+    ) -> Task:
         step = Step(task.state.value)
+        result = self.redactor.model(result)  # everything a step says is stored from here
         if result.head_commit and step != Step.DEV and result.head_commit != task.head_commit:
             result = StepResult(
                 outcome=Outcome.crash, cost_usd=result.cost_usd,
@@ -229,6 +247,8 @@ class Engine:
             task, step, result.outcome, project.enabled_steps, project.max_returns, result.findings,
             result.block_reason,
         )
+        if blocked_step is not None:  # where a retry goes on; a block normally means a new DEV round
+            transition.blocked_step = blocked_step
         updates = {}
         if result.head_commit and step == Step.DEV:  # only DEV moves the head
             updates["head_commit"] = result.head_commit
