@@ -257,3 +257,39 @@ async def test_cancelling_engine_interrupts_attempt(db, task, make_engine):
         await loop
     assert db.list_attempts(task.id)[0].status == AttemptStatus.interrupted
     assert db.get_task(task.id).state == TaskState.DEV
+
+
+def _running(db, task_id):
+    return [a for a in db.list_attempts(task_id) if a.status == AttemptStatus.running]
+
+
+async def test_pre_executor_db_failure_closes_attempt_as_crash(db, task, make_engine, monkeypatch):
+    engine, ex, _ = make_engine()
+    t = await engine.run_one_step(task)
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(db, "list_checks", boom)
+    for i in range(3):
+        t = await engine.run_one_step(db.get_task(task.id))
+        assert _running(db, task.id) == []
+        assert len(db.list_attempts(task.id)) == i + 1
+    assert t.state == TaskState.BLOCKED and t.blocked_step == Step.DEV
+    assert ex[Step.DEV].calls == []
+
+
+async def test_finish_step_failure_interrupts_attempt_and_does_not_accumulate(db, task, make_engine, monkeypatch):
+    engine, _, _ = make_engine()
+    t = await engine.run_one_step(task)
+
+    def boom(*a, **k):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(db, "finish_step", boom)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            await engine.run_one_step(db.get_task(task.id))
+        assert _running(db, task.id) == []
+    assert [a.status for a in db.list_attempts(task.id)] == [AttemptStatus.interrupted] * 3
+    assert db.get_task(task.id).state == TaskState.DEV

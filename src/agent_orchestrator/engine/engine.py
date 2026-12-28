@@ -12,6 +12,7 @@ from agent_orchestrator.api.protocol import ATTEMPT_CHANGED, LOG, TASK_CHANGED, 
 from agent_orchestrator.db import Database
 from agent_orchestrator.models import (
     Attempt,
+    AttemptStatus,
     FindingStatus,
     LogStream,
     Outcome,
@@ -110,6 +111,41 @@ class Engine:
         role = role_for(step)
         agent = self.db.active_agent(project.id, role) if role else None
         attempt = self.db.start_attempt(task.id, step, agent)
+        try:
+            return await self._run_attempt(task, project, step, role, agent, attempt)
+        except Exception:
+            log.exception("step %s of task %s failed outside the executor", step, task.id)
+            closed = self._close_failed(task.id, project, attempt, f"внутренний сбой движка в шаге {step.value}")
+            if closed is None:
+                raise
+            return closed
+
+    def _close_failed(self, task_id: int, project, attempt: Attempt, error: str) -> Task | None:
+        """Never leave an attempt `running`: finish it as a crash, else interrupt it.
+
+        Returns the updated task if the crash was committed, None otherwise (caller re-raises).
+        """
+        try:
+            current = self.db.get_attempt(attempt.id)
+            if current is None or current.status != AttemptStatus.running:
+                return None
+            task = self.db.get_task(task_id)
+            result = StepResult(outcome=Outcome.crash, error=error)
+            transition = decide(
+                task, Step(task.state.value), result.outcome, project.enabled_steps, project.max_returns
+            )
+            return self.db.finish_step(attempt.id, result, transition, {})
+        except Exception:
+            log.exception("could not finish attempt %s as a crash; interrupting it", attempt.id)
+            try:
+                self.db.interrupt_attempt(attempt.id)
+            except Exception:
+                log.exception("could not interrupt attempt %s", attempt.id)
+            return None
+
+    async def _run_attempt(
+        self, task: Task, project, step: Step, role: Role | None, agent, attempt: Attempt
+    ) -> Task:
         self._publish_attempt(attempt)
 
         async def on_line(stream: LogStream, text: str) -> None:
