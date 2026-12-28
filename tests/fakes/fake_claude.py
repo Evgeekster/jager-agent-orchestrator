@@ -147,7 +147,7 @@ def run_ok(edit=False, structured=None):
         path = Path("fake_change.txt")
         previous = path.read_text() if path.exists() else ""
         path.write_text(previous + "change\n")
-        tool_call(t, "Write", {"file_path": "fake_change.txt"})
+        tool_call(t, "Write", {"file_path": os.path.abspath(path)})  # as the real one names files
     emit(assistant_text(t, "Done."))
     emit(_line(t.rate_limit))
     emit_result(t, "Done.")

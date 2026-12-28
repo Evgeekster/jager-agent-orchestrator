@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from agent_orchestrator.models import AgentSnapshot, LogStream, Role
+from agent_orchestrator.runner import claude
 from agent_orchestrator.runner.base import RunRequest
 from agent_orchestrator.runner.claude import ClaudeCodeRunner, render_line
 from agent_orchestrator.sandbox.base import Profile, SandboxError
@@ -479,3 +480,28 @@ async def test_actions_are_redacted_before_they_are_parsed(config, fake_claude_e
 
     await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
     assert any("***" in e.payload for e in events) and not any(token[:8] in e.payload for e in events)
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+async def test_an_end_that_could_not_be_read_is_noted(config, tmp_path, monkeypatch, how):
+    monkeypatch.setattr(claude, "DRAIN_S", 0.2)
+    cfg = scripted(config, tmp_path, """
+for i in range(300): say(type="assistant", message={"content": [{"type": "text", "text": f"act {i}"}]})
+time.sleep(60)
+""")
+    events, started = [], asyncio.Event()
+
+    async def on_event(e):
+        events.append(e)
+        started.set()
+        await asyncio.sleep(0.05)
+
+    run = asyncio.create_task(ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path, snapshot(timeout_s=1)), Collector(), on_event))
+    if how == "cancel":
+        await started.wait()
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert (await run).timed_out
+    assert len(events) < 300 and events[-1].tool == "orchestrator" and "не прочитан" in events[-1].payload

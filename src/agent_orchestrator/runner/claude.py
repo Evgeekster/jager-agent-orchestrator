@@ -22,6 +22,7 @@ from agent_orchestrator.sandbox.bwrap import HOME
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob")
 WRITE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
 KILL_GRACE_S = 5.0
+DRAIN_S = 5.0  # for what a killed agent wrote last
 CLAUDE_TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 MAX_LINE = 4 * 1024 * 1024  # bytes of one stream-json line; parsing a longer one costs too much memory
 MAX_COST_USD = 10_000.0  # of one run; more is not a cost
@@ -241,13 +242,21 @@ class ClaudeCodeRunner:
         work = asyncio.gather(
             feed_stdin(), pump(proc.stdout, LogStream.stdout), pump(proc.stderr, LogStream.stderr), proc.wait()
         )
+
+        async def drain() -> None:
+            await asyncio.wait({work}, timeout=DRAIN_S)
+            if not work.done() and on_event is not None:
+                work.cancel()
+                with contextlib.suppress(Exception):
+                    await on_event(service_note("конец вывода агента не прочитан, последние действия не записаны"))
+
         problems: list[str] = []
         try:
             done, _ = await asyncio.wait({work}, timeout=request.snapshot.timeout_s)
             timed_out = not done
             if timed_out:
                 problems = await process.terminate(self._grace)
-                await asyncio.wait({work}, timeout=5)
+                await drain()
                 for msg in problems:
                     with contextlib.suppress(Exception):  # a failing log store must not hide the kill result
                         await on_line(LogStream.system, msg)
@@ -257,7 +266,7 @@ class ClaudeCodeRunner:
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await process.terminate(self._grace)
-                await asyncio.wait({work}, timeout=5)  # the end of its output
+                await drain()
             raise
         finally:
             work.cancel()
