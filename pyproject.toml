@@ -12,8 +12,14 @@ dependencies = [
 ao = "agent_orchestrator.cli.main:main"
 agent-orchestrator = "agent_orchestrator.service.__main__:main"
 
+[project.optional-dependencies]
+app = [
+    "pyside6-essentials>=6.8",
+]
+
 [dependency-groups]
 dev = [
+    "pyside6-essentials>=6.8",
     "pytest",
     "pytest-asyncio",
 ]
