@@ -1,7 +1,7 @@
-"""Process 1 of the outer namespaces: finishes the network, then becomes bwrap.
+"""Process 1 of the outer namespaces: finishes and filters the network, then becomes bwrap.
 
 Run as a script by sandbox/runner.py (`python -I -S helper.py CONF ARGV...`), standard library only. It is root
-in a user namespace that owns the network namespace, which is what lets it add routes; bwrap then creates an
+in a user namespace that owns the network namespace, which is what lets it add the filter; bwrap then creates an
 inner user namespace without any capability over them.
 """
 
@@ -24,7 +24,7 @@ def main() -> None:
         sys.exit("the service went away")
     os.close(conf["go"])
     for args in conf["setup"]:
-        subprocess.run([conf["ip"], *args], check=True, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        subprocess.run(args, check=True, env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     if conf["setup"] and os.path.exists("/proc/sys/net/ipv6"):
         for name in ("all", "default"):
             with open(f"/proc/sys/net/ipv6/conf/{name}/disable_ipv6", "w") as f:

@@ -27,15 +27,16 @@ from .bwrap import DNS, SYSTEM_PATH, build
 
 HELPER = Path(__file__).with_name("helper.py")
 PROGRAMS = {"bwrap": "bubblewrap", "slirp4netns": "slirp4netns", "unshare": "util-linux", "setpriv": "util-linux",
-            "ip": "iproute2"}  # program -> package
+            "ip": "iproute2", "tc": "iproute2"}  # program -> package
 SETUP_TIMEOUT_S = 20.0  # for each stage of the setup
 REAP_TIMEOUT_S = 10.0
 ERROR_MAX = 2000
 SLIRP_NET = "10.0.2.0/24"
-# Private, link-local, carrier NAT and other special ranges: the author's network and machine.
+# Everything that is not globally routable: the author's machine and network, and what could lead there.
 BLOCKED = (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
-    "192.0.0.0/24", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+    "224.0.0.0/4", "240.0.0.0/4",
 )
 
 
@@ -55,28 +56,54 @@ def _programs() -> dict[str, str]:
     return found  # type: ignore[return-value]
 
 
-async def host_addresses() -> list[str]:
-    """This machine's own IPv4 addresses, loopback excluded."""
+async def host_networks() -> list[str]:
+    """The IPv4 networks this machine's own addresses belong to, loopback excluded: itself and its neighbours."""
     proc = await asyncio.create_subprocess_exec(
         _programs()["ip"], "-j", "-4", "addr", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env={"PATH": SYSTEM_PATH},
     )
     out, _ = await proc.communicate()
     try:
-        found = [a["local"] for link in json.loads(out) for a in link.get("addr_info", [])]
+        found = [
+            ipaddress.ip_interface(f"{a['local']}/{a['prefixlen'] if a['prefixlen'] >= 8 else 32}")
+            for link in json.loads(out) for a in link.get("addr_info", [])
+        ]
     except (ValueError, KeyError, TypeError):
         raise SandboxError("не удалось узнать адреса этой машины, без них их не закрыть") from None
-    return [a for a in found if not ipaddress.ip_address(a).is_loopback]
+    return [str(a.network) for a in found if not a.ip.is_loopback]
 
 
 async def _network_setup() -> list[list[str]]:
-    """`ip` commands for the outer namespace. The rules leave of slirp's own subnet only DNS."""
+    """`tc` and `ip` commands for the outer namespace, run after slirp4netns has made tap0.
+
+    The filter on tap0 is what decides: it sees every packet, however the program made the kernel send it. Routes
+    cannot do that: with SO_BINDTODEVICE or IP_UNICAST_IF the kernel skips the local table (127.0.0.1 then goes out
+    through tap0, and slirp4netns connects to the real one) and takes an unreachable target for a neighbour.
+    They are here only so that an ordinary attempt fails at once instead of timing out.
+    """
     nets = [ipaddress.ip_network(n) for n in BLOCKED]
-    own = [a for a in await host_addresses() if not any(ipaddress.ip_address(a) in n for n in nets)]
-    commands = [["route", "add", "unreachable", target] for target in (*BLOCKED, *own)]
+    own = sorted({n for n in await host_networks() if not any(ipaddress.ip_network(n).subnet_of(b) for b in nets)})
+    commands = [["tc", "qdisc", "add", "dev", "tap0", "clsact"]]
+
+    def rule(*match: str, action: str) -> None:
+        pref = str(len(commands))
+        commands.append(["tc", "filter", "add", "dev", "tap0", "egress", "pref", pref, *match, "action", action])
+
+    rule("protocol", "arp", "matchall", action="ok")
+    # IPv4 options would move the ports, and a later fragment has none: DNS needs neither
+    plain = ("match", "u8", "0x45", "0xff", "at", "0")
+    for proto in ("17", "6"):
+        rule("protocol", "ip", "u32", *plain, "match", "u16", "0", "0x3fff", "at", "6", "match", "ip", "dst", DNS + "/32",
+             "match", "ip", "protocol", proto, "0xff", "match", "ip", "dport", "53", "0xffff", action="ok")
+    for net in (*BLOCKED, *own):
+        rule("protocol", "ip", "u32", "match", "ip", "dst", net, action="drop")
+    rule("protocol", "ip", "u32", *plain, action="ok")
+    rule("protocol", "all", "matchall", action="drop")
+
+    commands += [["ip", "route", "add", "unreachable", target] for target in (*BLOCKED, *own)]
     for i, proto in enumerate(("udp", "tcp")):
-        commands.append(["rule", "add", "pref", str(10 + i), "to", DNS, "ipproto", proto, "dport", "53", "lookup", "main"])
-    commands.append(["rule", "add", "pref", "12", "to", SLIRP_NET, "unreachable"])
+        commands.append(["ip", "rule", "add", "pref", str(10 + i), "to", DNS, "ipproto", proto, "dport", "53", "lookup", "main"])
+    commands.append(["ip", "rule", "add", "pref", "12", "to", SLIRP_NET, "unreachable"])
     return commands
 
 
@@ -252,7 +279,7 @@ class BwrapSandbox:
             names = {f"{{fd:{i}}}": str(fd) for i, fd in enumerate(files)}
             split = command.argv.index("--")  # everything after it is the program's own argv
             argv = [names.get(a, a) for a in command.argv[1:split]] + command.argv[split:]
-            conf = {"up": up_w, "go": go_r, "ready": ready_w, "keep": files, "ip": programs["ip"], "setup": setup}
+            conf = {"up": up_w, "go": go_r, "ready": ready_w, "keep": files, "setup": [[programs[c[0]], *c[1:]] for c in setup]}
             try:
                 proc = await asyncio.create_subprocess_exec(
                     programs["setpriv"], "--pdeathsig", "KILL", "--",

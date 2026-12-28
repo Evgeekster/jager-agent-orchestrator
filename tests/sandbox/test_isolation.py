@@ -224,6 +224,147 @@ async def test_udp_to_the_resolver_address_reaches_only_dns(clone):
     s.close()
 
 
+# Every way an ordinary program can influence where a packet goes. Routing alone does not decide: with a forced
+# interface the kernel skips the local table and even an `unreachable` route (it assumes the target is on the link).
+ATTACK = r"""
+import json, socket, struct, sys
+tag, targets = sys.argv[1], json.loads(sys.argv[2])
+IDX = socket.if_nametoindex("tap0")
+NOP4 = b"\x01" * 4
+FAKE53 = b"\x01\x01\x00\x35"  # at the place of the ports for a filter that ignores the header length
+WAYS = {
+    "plain": [],
+    "bindtodevice": [(socket.SOL_SOCKET, 25, b"tap0")],
+    "unicast_if": [(socket.IPPROTO_IP, 50, struct.pack("!I", IDX))],
+    "multicast_if": [(socket.IPPROTO_IP, 32, socket.inet_aton("10.0.2.100"))],
+    "dontroute": [(socket.SOL_SOCKET, 5, 1)],
+    "options": [(socket.SOL_SOCKET, 25, b"tap0"), (socket.IPPROTO_IP, 4, NOP4)],
+    "fake port": [(socket.SOL_SOCKET, 25, b"tap0"), (socket.IPPROTO_IP, 4, FAKE53)],
+}
+for way, options in WAYS.items():
+    for source in (None, "10.0.2.100", "127.0.0.1"):
+        for kind in ("udp", "tcp"):
+            for host, port in targets[kind]:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    for o in options: s.setsockopt(*o)
+                    if source: s.bind((source, 0))
+                    data = f"{tag} {way} {source} {host}".encode()
+                    if kind == "udp":
+                        s.sendto(data, (host, port))
+                        s.sendto(data + b"." * 3000, (host, port))  # in fragments where the MTU asks for it
+                    else:
+                        s.setblocking(False)
+                        s.connect_ex((host, port))
+                        KEEP = globals().setdefault("KEEP", []); KEEP.append((s, host, way, source)); continue
+                except OSError: pass
+                s.close()
+import time; time.sleep(3)
+for s, host, way, source in KEEP:
+    try: s.send(b"x"); print("OPEN", host, way, source)
+    except OSError: pass
+"""
+
+
+class HostListeners:
+    """TCP and UDP on several addresses of the real machine; `hits` is what arrived."""
+
+    def __init__(self, addresses):
+        self.hits, self.sockets, self.ports = [], [], {"tcp": set(), "udp": set()}
+        for address in addresses:
+            t = socket.create_server((address, 0), backlog=512)
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.bind((address, 0))
+            for kind, s in (("tcp", t), ("udp", u)):
+                self.ports[kind].add(s.getsockname()[1])
+                self.sockets.append(s)
+                threading.Thread(target=self._take, args=(kind, address, s), daemon=True).start()
+
+    def _take(self, kind, address, s):
+        with contextlib.suppress(OSError):
+            while True:
+                if kind == "tcp":
+                    c, peer = s.accept()
+                    self.hits.append((kind, address, peer))
+                    c.close()
+                else:
+                    self.hits.append((kind, address, s.recvfrom(100)[0]))
+
+    def close(self):
+        for s in self.sockets:
+            with contextlib.suppress(OSError):
+                s.shutdown(socket.SHUT_RDWR)
+            s.close()
+
+
+@pytest.mark.parametrize("profile", [Profile.dev, Profile.review, Profile.checks])
+async def test_no_socket_option_reaches_the_host(clone, profile):
+    lan = lan_addresses()
+    assert lan
+    host = HostListeners(["127.0.0.1", "127.0.0.2", "127.0.0.53", "0.0.0.0", *lan])
+    try:
+        for kind, ports in host.ports.items():  # the listeners do work
+            for port in ports:
+                for address in ("127.0.0.1", "127.0.0.2", "127.0.0.53", *lan):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
+                    s.connect_ex((address, port)) if kind == "tcp" else s.sendto(b"control", (address, port))
+                    s.close()
+        await asyncio.sleep(0.3)
+        assert {(k, a) for k, a, _ in host.hits} == {
+            (k, a) for k in ("tcp", "udp") for a in ("127.0.0.1", "127.0.0.2", "127.0.0.53", "0.0.0.0", *lan)}
+        host.hits.clear()
+        where = ["127.0.0.1", "127.0.0.2", "127.0.0.53", "127.255.255.254", "0.0.0.0", "0.0.0.1", "10.0.2.2", "10.0.2.3",
+                 "10.0.2.77", "10.0.2.255", "255.255.255.255", "224.0.0.1", "239.255.255.250", *lan]
+        targets = {kind: [(a, p) for a in where for p in ports] for kind, ports in host.ports.items()}
+        out = await py(clone, ATTACK, "attack", json.dumps(targets), profile=profile)
+        await asyncio.sleep(0.5)
+        assert host.hits == [] and out == ""
+    finally:
+        host.close()
+
+
+async def test_the_filter_itself_drops_whatever_the_routes_say(clone, monkeypatch):
+    """The packet filter does not rely on the routes, which only make refusals fast."""
+    real = runner_mod._network_setup
+
+    async def without_routes():
+        return [c for c in await real() if c[0] == "tc"]
+
+    monkeypatch.setattr(runner_mod, "_network_setup", without_routes)
+    lan = lan_addresses()
+    host = HostListeners(["127.0.0.1", "0.0.0.0"])
+    try:
+        targets = {kind: [(a, p) for a in ("127.0.0.1", "10.0.2.2", "10.0.2.3", *lan) for p in ports]
+                   for kind, ports in host.ports.items()}
+        out = await py(clone, ATTACK, "attack", json.dumps(targets))
+        assert host.hits == [] and out == ""
+    finally:
+        host.close()
+
+
+async def test_the_sandbox_has_a_working_loopback_of_its_own(clone):
+    out = await py(clone, """
+import socket, threading
+for address in ("127.0.0.1", "127.0.0.2"):
+    t = socket.create_server((address, 0)); u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind((address, 0))
+    c = socket.create_connection(t.getsockname(), 3); s, _ = t.accept(); s.sendall(b"tcp"); print(c.recv(3))
+    socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"udp", u.getsockname()); u.settimeout(3); print(u.recv(3))
+""")
+    assert out.split() == ["b'tcp'", "b'udp'"] * 2
+
+
+async def test_a_filter_that_cannot_be_installed_is_an_error(clone, tmp_path, monkeypatch):
+    fake = tmp_path / "tc"
+    fake.write_text("#!/bin/sh\necho 'no such qdisc' >&2; exit 2\n")
+    fake.chmod(0o755)
+    real = shutil.which
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda n, **kw: str(fake) if n == "tc" else real(n, **kw))
+    with pytest.raises(SandboxError, match="no such qdisc"):
+        await run(clone, "touch", str(clone / "ran"))
+    assert not (clone / "ran").exists()
+
+
 async def test_abstract_sockets_such_as_x11_are_unreachable(clone):
     name = "\0/tmp/.X11-unix/ao-test-" + uuid.uuid4().hex
     s = socket.socket(socket.AF_UNIX)
@@ -248,12 +389,13 @@ async def test_routes_cannot_be_changed(clone):
 
 
 async def test_public_host_addresses_are_blocked_too(clone, monkeypatch):
-    async def addresses():
-        return ["203.0.113.7", "192.168.5.5"]
+    async def networks():
+        return ["198.50.1.0/24", "192.168.5.0/24"]
 
-    monkeypatch.setattr(runner_mod, "host_addresses", addresses)
+    monkeypatch.setattr(runner_mod, "host_networks", networks)
     _, out, _ = await sh(clone, "ip route")
-    assert "unreachable 203.0.113.7" in out and "192.168.5.5" not in out
+    assert "unreachable 198.50.1.0/24" in out and "192.168.5.0" not in out
+    assert any("198.50.1.0/24" in c and "drop" in c for c in await runner_mod._network_setup())
 
 
 async def test_git_profile_has_no_network(clone):
@@ -343,7 +485,7 @@ async def test_service_dying_before_go_never_starts_the_program(clone):
     up_r, up_w = os.pipe()
     go_r, go_w = os.pipe()
     ready_r, ready_w = os.pipe()
-    conf = json.dumps({"up": up_w, "go": go_r, "ready": ready_w, "keep": [], "ip": "/usr/sbin/ip", "setup": []})
+    conf = json.dumps({"up": up_w, "go": go_r, "ready": ready_w, "keep": [], "setup": []})
     p = subprocess.Popen([sys.executable, "-I", "-S", str(runner_mod.HELPER), conf, "/usr/bin/touch", str(clone / "ran")],
                          pass_fds=(up_w, go_r, ready_w), stderr=subprocess.DEVNULL)
     for fd in (up_w, go_r, ready_w):
@@ -368,7 +510,7 @@ async def test_network_helper_dying_ends_the_step_without_orphans(clone):
 
 # --- failures are errors, never a run without a sandbox ---
 
-@pytest.mark.parametrize("name", ["bwrap", "slirp4netns", "unshare", "setpriv", "ip"])
+@pytest.mark.parametrize("name", ["bwrap", "slirp4netns", "unshare", "setpriv", "ip", "tc"])
 async def test_missing_program_is_a_clear_error(clone, monkeypatch, name):
     real = shutil.which
     monkeypatch.setattr(runner_mod.shutil, "which", lambda n, **kw: None if n == name else real(n, **kw))
