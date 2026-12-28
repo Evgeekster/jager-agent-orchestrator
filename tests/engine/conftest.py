@@ -9,7 +9,7 @@ from agent_orchestrator.models import Agent, LogStream, Outcome, Project, Role, 
 
 @pytest.fixture
 def db(tmp_path):
-    d = Database(tmp_path / "state.db")
+    d = Database(tmp_path / "state.db", redact=str)
     d.migrate()
     yield d
     d.close()

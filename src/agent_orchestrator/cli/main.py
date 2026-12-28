@@ -73,8 +73,9 @@ def render_task_detail(d: dict) -> str:
               a["status"], a["outcome"], (a["commit_sha"] or "")[:7] or None, f"${a['cost_usd']:.2f}"]
              for a in d["attempts"]],
         )]
-    if d["open_findings"]:
-        out += ["", f"Open findings: {len(d['open_findings'])} (see `ao task errors {t['id']}`)"]
+    if d["open_findings"] or d["open_findings_omitted"]:
+        total = len(d["open_findings"]) + d["open_findings_omitted"]
+        out += ["", f"Open findings: {total} (see `ao task errors {t['id']}`)"]
     return "\n".join(out)
 
 
@@ -214,7 +215,8 @@ async def _task(client: ApiClient, args: argparse.Namespace) -> None:
         emit(args, r, render_task_detail(r))
     elif sub == "errors":
         r = await client.call(p.TASK_ERRORS, task_id=args.id)
-        emit(args, r, render_errors(r["errors"]))
+        more = f"\n\nПоказаны самые серьёзные; не показано: {r['omitted']}" if r["omitted"] else ""
+        emit(args, r, render_errors(r["errors"]) + more)
     else:
         method = {"stop": p.TASK_STOP, "resume": p.TASK_RESUME, "retry": p.TASK_RETRY}[sub]
         r = await client.call(method, task_id=args.id)

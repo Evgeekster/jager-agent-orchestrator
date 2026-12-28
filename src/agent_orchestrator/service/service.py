@@ -92,7 +92,7 @@ class Service:
     ) -> None:
         self.config = config
         self.redactor = Redactor(config.tokens())  # before the database: its store redacts as well
-        self.db = Database(config.db_path, log_cap_bytes=config.log_cap_bytes)
+        self.db = Database(config.db_path, log_cap_bytes=config.log_cap_bytes, redact=self.redactor.redact)
         self.bus = EventBus(queue_size=config.client_queue_max)
         self.private_dirs = [config.db_path.parent, config.clone_root, config.mirror_root, config.socket_path.parent]
         self.sandbox = sandbox or BwrapSandbox(self.private_dirs)

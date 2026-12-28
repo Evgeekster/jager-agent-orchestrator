@@ -7,12 +7,13 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from agent_orchestrator.api.protocol import ATTEMPT_CHANGED, LOG, TASK_CHANGED, ApiError
 from agent_orchestrator.db import Database
+from agent_orchestrator.history import service_note
 from agent_orchestrator.models import (
     Attempt,
-    AttemptEventIn,
     AttemptStatus,
     FindingStatus,
     LogStream,
@@ -31,6 +32,7 @@ from agent_orchestrator.security.redact import Redactor
 
 from .events import EventBus
 from .executors import StepContext, StepExecutor
+from .recorder import EventRecorder
 
 log = logging.getLogger(__name__)
 
@@ -47,14 +49,6 @@ ROLE_FOR_STEP: dict[Step, Role | None] = {
     Step.CHECKS: None,
     Step.PUBLISH: None,
 }
-
-
-async def _drop_event(event: AttemptEventIn) -> None:
-    """Until the history store exists, agent actions are not recorded."""
-
-
-def _drop_prompt(prompt: str, input_finding_ids: list[int]) -> None:
-    """Until the history store exists, prompts are not recorded."""
 
 
 def role_for(step: Step) -> Role | None:
@@ -188,6 +182,7 @@ class Engine:
             result = StepResult(outcome=Outcome.crash, error=error, block_reason=reason)
             return self._finish(task, project, attempt, result, blocked_step=step)
 
+        recorder = EventRecorder(self.db, attempt.id)
         ctx = StepContext(
             project=project,
             task=task,
@@ -196,8 +191,8 @@ class Engine:
             agent=agent,
             findings=self.db.list_findings(task.id, FindingStatus.open),
             log=on_line,
-            record_event=_drop_event,
-            record_prompt=_drop_prompt,
+            record_event=recorder.add,
+            record_prompt=partial(self.db.record_prompt, attempt.id),
         )
         timeout = float(agent.timeout_s) + self.agent_timeout_margin_s if agent else self.agentless_timeout_s
         running = _Running(task.id, attempt.id, asyncio.ensure_future(self._execute(step, ctx, timeout)))
@@ -206,7 +201,8 @@ class Engine:
             try:
                 result = await running.work
             except asyncio.CancelledError:
-                if not running.stopped:  # the engine itself is being cancelled (shutdown)
+                cancelled = await recorder.close()  # the actions first: the attempt is over once it is interrupted
+                if cancelled or not running.stopped:  # the engine itself is being cancelled (shutdown)
                     running.work.cancel()
                     self.db.interrupt_attempt(attempt.id)
                     raise
@@ -215,7 +211,11 @@ class Engine:
                 task = self.db.get_task(task.id)
                 self._publish_task(task)
                 return task
-            return self._finish(task, project, attempt, result)
+            cancelled = await recorder.close()
+            task = self._finish(task, project, attempt, result)
+            if cancelled:  # only now: the executor has already acted on its result
+                raise asyncio.CancelledError
+            return task
         finally:
             self._running = None
             running.done.set()
@@ -312,6 +312,8 @@ class Engine:
     async def recover(self) -> None:
         """At startup: attempts left `running` by a dead process become interrupted; the step re-runs."""
         for attempt in self.db.running_attempts():
+            if attempt.agent_snapshot is not None:
+                self.db.append_event(attempt.id, service_note("служба остановилась внезапно, последние действия могли не записаться"))
             self.db.interrupt_attempt(attempt.id)
             self._publish_attempt(self.db.get_attempt(attempt.id))
             task = self._get(attempt.task_id)

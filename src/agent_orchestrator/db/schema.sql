@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS findings (
     attribution TEXT NOT NULL DEFAULT 'unknown',
     snippet TEXT,
     commit_subject TEXT,
-    category TEXT
+    category TEXT,
+    origin_file TEXT                       -- the file's name in introduced_commit, if renamed since
 );
 CREATE INDEX IF NOT EXISTS findings_introduced_attempt ON findings(introduced_attempt_id);
 

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 
 from agent_orchestrator.checks import run_checks
 from agent_orchestrator.db import Database
+from agent_orchestrator.db.history import DIFF_MAX_BYTES, cut_utf8
 from agent_orchestrator.engine import StepContext
 from agent_orchestrator.models import (
     AgentSnapshot,
     Attribution,
     AttributionKind,
+    CommitDetail,
     Finding,
     FindingBase,
     FindingIn,
@@ -24,7 +27,7 @@ from agent_orchestrator.models import (
 )
 from agent_orchestrator.publish import publish
 from agent_orchestrator.review.findings import ReviewParseError, parse_findings, review_outcome
-from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, build_dev_prompt, build_review_prompt
+from agent_orchestrator.review.prompts import FINDINGS_SCHEMA, build_dev_prompt, build_review_prompt, dev_findings
 from agent_orchestrator.runner.base import AgentRunner, RunRequest, RunResult
 from agent_orchestrator.security.prompt import CATEGORIES, SECRET, SECURITY_SCHEMA, build_security_prompt, system_prompt
 from agent_orchestrator.security.secrets import SecretHit
@@ -113,13 +116,15 @@ class DevExecutor(_Base):
         task = await self._prepare(ctx)
         base = await self._reset_to_head(ctx, task)
         self.db.set_attempt_commits(ctx.attempt.id, base, None)  # type: ignore[arg-type]
+        to_fix = [f.id for f in dev_findings(ctx.findings) if f.id is not None]
         request = RunRequest(
             snapshot=snapshot,
             prompt=build_dev_prompt(task, ctx.findings),
             cwd=self.workspace.clone_path(ctx.project, task),
             ro_paths=_tool_paths(ctx),
         )
-        res = await self.runner.run(request, ctx.log)
+        await asyncio.to_thread(ctx.record_prompt, request.prompt, to_fix)
+        res = await self.runner.run(request, ctx.log, ctx.record_event)
         if (error := _run_error(res)) is not None:
             return _crash(error, res.cost_usd)
         try:
@@ -128,11 +133,23 @@ class DevExecutor(_Base):
             return StepResult(
                 outcome=Outcome.crash, error=str(e), cost_usd=res.cost_usd, findings=_secret_findings(e.hits)
             )
+        record = await self._record(ctx, task, base, commit) if commit != base else None  # may fail: before any change
         self.db.set_attempt_commits(ctx.attempt.id, base, commit)  # type: ignore[arg-type]
-        fixed = [f.id for f in ctx.findings if f.severity.blocking and f.id is not None]
-        self.db.set_findings_status(fixed, FindingStatus.fixed)
+        self.db.set_findings_status(to_fix, FindingStatus.fixed)
         return StepResult(
-            outcome=Outcome.ok, summary=res.result_text[:500], cost_usd=res.cost_usd, head_commit=commit
+            outcome=Outcome.ok, summary=res.result_text[:500], cost_usd=res.cost_usd, head_commit=commit, commit=record
+        )
+
+    async def _record(self, ctx: StepContext, task: Task, parent: str, sha: str) -> CommitDetail:
+        """The commit as the history keeps it."""
+        diff = await self.workspace.commit_diff(ctx.project, task, parent, sha)
+        # cut here, or everything on the way to the database would redact all of it again
+        diff, cut = await asyncio.to_thread(lambda: cut_utf8(self.workspace.redactor.redact(diff), DIFF_MAX_BYTES))
+        return CommitDetail(
+            sha=sha, parent=parent, task_id=task.id, attempt_id=ctx.attempt.id,  # type: ignore[arg-type]
+            subject=await self.workspace.commit_subject(ctx.project, task, sha),
+            agent_name=ctx.attempt.agent_snapshot.name,  # type: ignore[union-attr]
+            files=await self.workspace.commit_files(ctx.project, task, parent, sha), diff=diff, diff_truncated=cut,
         )
 
 
@@ -182,6 +199,10 @@ class ReviewExecutor(_Base):
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
         return build_review_prompt(task, await self.workspace.diff(ctx.project, task, reviewed))
 
+    def _told(self, request: RunRequest) -> str:
+        """What the history keeps as the prompt; the agent's own settings are in the attempt already."""
+        return request.prompt
+
     def _parse(self, res: RunResult) -> list[FindingIn]:
         findings = parse_findings(res)
         for f in findings:
@@ -202,7 +223,8 @@ class ReviewExecutor(_Base):
             ro_paths=_tool_paths(ctx),
             json_schema=self.schema,
         )
-        res = await self.runner.run(request, ctx.log)
+        await asyncio.to_thread(ctx.record_prompt, self._told(request), [])  # no earlier findings are shown to it
+        res = await self.runner.run(request, ctx.log, ctx.record_event)
         if (error := _run_error(res)) is not None:
             return _crash(error, res.cost_usd)
         try:
@@ -239,6 +261,9 @@ class SecurityExecutor(ReviewExecutor):
 
     def _snapshot(self, snapshot: AgentSnapshot) -> AgentSnapshot:
         return snapshot.model_copy(update={"prompt": system_prompt(snapshot.prompt)})
+
+    def _told(self, request: RunRequest) -> str:
+        return f"[системный промпт]\n{request.snapshot.prompt}\n\n[промпт]\n{request.prompt}"
 
     async def _prompt(self, ctx: StepContext, task: Task, reviewed: str) -> str:
         diff = await self.workspace.diff(ctx.project, task, reviewed)

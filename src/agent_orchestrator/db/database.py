@@ -85,7 +85,7 @@ SELECT f.id AS finding_id, f.severity, f.title, f.scenario, f.detail, f.file, f.
        json_extract(ia.agent_snapshot, '$.model') AS introduced_agent_model,
        fa.id AS attempt_id, fa.step AS attempt_step, fa.number AS attempt_number,
        json_extract(fa.agent_snapshot, '$.name') AS attempt_agent_name,
-       f.status, f.category, f.task_id, t.title AS task_title
+       f.status, f.category, f.origin_file, f.task_id, t.title AS task_title
 FROM findings f
 JOIN tasks t ON t.id = f.task_id
 JOIN attempts fa ON fa.id = f.attempt_id
@@ -99,8 +99,8 @@ class Database(HistoryStore):
     recognised any more."""
 
     def __init__(
-        self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES, *, event_cap_bytes: int = EVENT_CAP_BYTES,
-        redact: Callable[[str], str] = lambda text: text,
+        self, path: str | Path, log_cap_bytes: int = LOG_CAP_BYTES, *, redact: Callable[[str], str],
+        event_cap_bytes: int = EVENT_CAP_BYTES,
     ) -> None:
         self._path = Path(path)
         self._log_cap_bytes = log_cap_bytes
@@ -196,6 +196,7 @@ class Database(HistoryStore):
             commit_subject=d.pop("commit_subject"),
             attempt_id=d.pop("introduced_attempt_id"),
             snippet=d.pop("snippet"),
+            origin_file=d.pop("origin_file"),
         )
         return Finding.model_validate(d)
 
@@ -432,11 +433,11 @@ class Database(HistoryStore):
         a = f.attribution or Attribution(kind=AttributionKind.unknown)
         c.execute(
             "INSERT INTO findings(task_id, attempt_id, severity, file, line, scenario, title, status, detail,"
-            " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject, category)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " introduced_commit, introduced_attempt_id, attribution, snippet, commit_subject, category,"
+            " origin_file) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (task_id, attempt_id, f.severity.value, f.file, f.line, f.scenario, f.title,
              FindingStatus.open.value, f.detail, a.commit, a.attempt_id, a.kind.value, a.snippet, a.commit_subject,
-             f.category),
+             f.category, a.origin_file),
         )
 
     @staticmethod

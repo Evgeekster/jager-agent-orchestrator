@@ -286,3 +286,17 @@ def test_context_events_are_capped_by_count_and_by_size(w, db):
     assert 0 < len(small.file_events) < 4 and len(small.model_dump_json()) < 20_000
     none = db.error_context(fid, max_bytes=10)  # the rest of the reply already uses up the space
     assert none.file_events == [] and none.events_recorded
+
+
+def test_the_old_name_of_a_renamed_file_is_kept_and_used(w, db):
+    dev = w.dev()
+    f = finding(kind=AttributionKind.blame, by=dev, file="renamed.py")
+    f.attribution.origin_file = FILE
+    (fid,) = w.find(f)
+    ctx = db.error_context(fid)
+    assert (ctx.error.file, ctx.error.origin_file) == ("renamed.py", FILE)
+    assert ctx.file_events and {e.file for e in ctx.file_events} == {FILE}
+    assert db.list_findings(w.task.id)[0].attribution.origin_file == FILE
+    f.attribution.origin_file = "п" * 10_000
+    (fid,) = w.find(f)
+    assert len(db.error_context(fid).error.origin_file.encode()) < 5000

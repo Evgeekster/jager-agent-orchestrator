@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import signal
@@ -404,3 +405,77 @@ async def test_oversized_line_is_skipped_but_a_lost_result_is_an_error(config, t
         assert error in res.error
     else:
         assert res.error is None and res.result_text == "fine" and res.cost_usd == 0.5
+
+
+def scripted(config, tmp_path, body):
+    script = tmp_path / "claude_py"
+    script.write_text("#!/usr/bin/python3\nimport json, signal, sys, time\ndef say(**d): print(json.dumps(d), flush=True)\n" + body)
+    script.chmod(0o755)
+    return config.model_copy(update={"claude_bin": str(script)})
+
+
+async def test_actions_are_reported_before_the_run_ends(config, fake_claude_env, tmp_path):
+    fake_claude_env("edit")
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert [(e.kind, e.tool, e.file) for e in events] == [
+        ("text", None, None), ("tool_use", "Read", "README.md"), ("tool_result", "Read", "README.md"),
+        ("tool_use", "Write", "fake_change.txt"), ("tool_result", "Write", "fake_change.txt"), ("text", None, None),
+    ]
+
+
+async def test_a_skipped_line_is_noted_among_the_actions(config, tmp_path):
+    cfg = scripted(config, tmp_path, "print('x' * (5 * 2**20))\nsay(type='result', result='ok')\n")
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert [(e.tool, "пропущена" in e.payload) for e in events] == [("orchestrator", True)]
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+async def test_what_the_agent_said_last_is_not_lost(config, tmp_path, how):
+    """The reader is far behind when the run is cut short."""
+    cfg = scripted(config, tmp_path, """
+def text(s): say(type="assistant", message={"content": [{"type": "text", "text": s}]})
+for i in range(300): text(f"act {i}")
+signal.signal(signal.SIGTERM, lambda *a: (text("last words"), sys.exit(1)))
+text("ready")
+time.sleep(60)
+""")
+    said, started = [], asyncio.Event()
+
+    async def on_event(e):
+        started.set()
+        await asyncio.sleep(0.005)
+        said.append(e.payload)
+
+    run = asyncio.create_task(ClaudeCodeRunner(cfg, DirectSandbox()).run(request(tmp_path, snapshot(timeout_s=1)), Collector(), on_event))
+    if how == "cancel":
+        await started.wait()
+        await asyncio.sleep(0.5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        assert (await run).timed_out
+    assert said == [f"act {i}" for i in range(300)] + ["ready", "last words"]
+
+
+async def test_actions_are_redacted_before_they_are_parsed(config, fake_claude_env, tmp_path, monkeypatch):
+    token = "runner-token-0123456789-abcdef"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    fake_claude_env("write", FAKE_CLAUDE_CONTENT=token)
+    events = []
+
+    async def on_event(e):
+        events.append(e)
+
+    await ClaudeCodeRunner(config, DirectSandbox()).run(request(tmp_path), Collector(), on_event)
+    assert any("***" in e.payload for e in events) and not any(token[:8] in e.payload for e in events)

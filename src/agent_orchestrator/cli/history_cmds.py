@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import re
 import shlex
-import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -14,6 +12,7 @@ from agent_orchestrator.api.client import ApiClient
 from agent_orchestrator.cli.common import CliError, call_service, emit, indent, table
 from agent_orchestrator.history import SERVICE, resolve_file
 from agent_orchestrator.models import HistoryKind
+from agent_orchestrator.textsafe import plain
 
 NOT_RECORDED = "не записано"
 KIND_TEXT = {"commit": "коммит", "finding": "замечание", "crash": "сбой"}
@@ -23,67 +22,11 @@ NO_CULPRIT = {
     "preexisting": "существовало до задачи",
     "unknown": "виновник не установлен",
 }
+# With Bash a dev agent can write any line into the stream these actions are read from.
+CLAIM = "по отчёту самого агента, это не доказательство"
 BASH_NOTE = ("Здесь видны только действия, назвавшие файл его обычным путём: правки через Bash, по ссылке или через /proc "
              "сюда не попадают.")
 PAYLOAD_PREVIEW = 2000
-
-
-def _hidden(char: str) -> bool:
-    """Controls, reordering marks, and characters that look like nothing or like a space."""
-    code = ord(char)
-    return char not in "\t\n" and (
-        unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") or char in "\u115f\u1160\u2800\u3164\uffa0"
-        or char in "\u180b\u180c\u180d\u180f" or 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
-    )
-
-
-class _Visible(dict):
-    """str.translate table: hidden characters become `<U+XXXX>`, the rest stays."""
-
-    def __missing__(self, code: int) -> str:
-        char = chr(code)
-        self[code] = f"<U+{code:04X}>" if _hidden(char) else char
-        return self[code]
-
-
-_VISIBLE = _Visible()
-_EMOJI_GLUE = re.compile("[\ufe0f\u200d]")
-
-
-def _is_symbol(char: str) -> bool:
-    return char in "\u203c\u2049\u3030" or (unicodedata.category(char) in ("So", "Sm") and not _hidden(char))
-
-
-def _inside_emoji(text: str, i: int) -> bool:
-    """Is the colour selector or the joiner at `i` a part of an emoji, as in a warning sign or a person at a laptop?"""
-    before, after = text[i - 1:i] if i else "", text[i + 1:i + 2]
-    if not before:
-        return False
-    if text[i] == "\ufe0f":
-        return _is_symbol(before) or (before in "0123456789#*" and after == "\u20e3")
-    skin_tone = "\U0001f3fb" <= before <= "\U0001f3ff"
-    joinable = _is_symbol(before) or skin_tone or (before == "\ufe0f" and _inside_emoji(text, i - 1))
-    return joinable and bool(after) and _is_symbol(after)
-
-
-def plain(text: str) -> str:
-    """Agent-made text that can neither drive the terminal nor hide or reorder a part of itself."""
-    out, start = [], 0
-    for m in _EMOJI_GLUE.finditer(text):
-        if _inside_emoji(text, m.start()):
-            out += [text[start:m.start()].translate(_VISIBLE), m[0]]
-            start = m.end()
-    return "".join([*out, text[start:].translate(_VISIBLE)])
-
-
-def _block(text: str, prefix: str = "    ") -> str:
-    """Multi-line agent text. Everything in it is indented, so lines of the service itself start further left."""
-    return indent(plain(text), prefix)  # plain first: `indent` would break lines at some of the hidden characters
-
-
-def _show(args: argparse.Namespace, result: Any, text: str) -> None:
-    """The only way out of this module: nothing is printed without `plain`."""
-    emit(args, result, plain(text))
 
 
 def _line(value: Any) -> str:
@@ -108,7 +51,7 @@ def _attempt(a: dict) -> str:
 
 
 def _section(title: str, body: str | None) -> list[str]:
-    return ["", f"{title}:", _block(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
+    return ["", f"{title}:", indent(body)] if body else ["", f"{title}: {NOT_RECORDED}"]
 
 
 # --- rendering ---------------------------------------------------------------
@@ -158,7 +101,7 @@ def render_events(events: list[dict], preview: int | None = None) -> str:
         head = [f"[{e['seq']}]", _time(e["ts"]), EVENT_TEXT[e["kind"]], *(_line(e[k]) for k in ("tool", "file") if e[k])]
         payload = e["payload"]
         shortened = preview is not None and len(payload) > preview
-        out += [" ".join(head), _block(payload[:preview] if shortened else payload)]
+        out += [" ".join(head), indent(payload[:preview] if shortened else payload)]
         if shortened:
             out.append("[показано начало, целиком: --events]")
         elif e["truncated"]:
@@ -173,9 +116,11 @@ def _file_actions(ctx: dict, more: bool) -> list[str]:
     if not e["file"]:
         return ["", *incomplete, f"Замечание не называет файл. {everything}"]
     out = ["", *incomplete]
+    if e["origin_file"]:
+        out.append(f"В этом коммите файл назывался {_line(e['origin_file'])}.")
     if commit:
         changed, complete = [f["path"] for f in commit["files"]], not commit["files_omitted"]
-        name = resolve_file(e["file"], changed, e["task_id"], complete=complete)
+        name = resolve_file(e["origin_file"] or e["file"], changed, e["task_id"], complete=complete)
         note = None
         if complete and name not in changed:
             note = ("Имя файла в замечании не совпало с файлами попытки: файл могли переименовать."
@@ -187,7 +132,7 @@ def _file_actions(ctx: dict, more: bool) -> list[str]:
             if not shown:
                 return [*out, everything]
     if shown:
-        out += ["Действия с этим файлом:", indent(render_events(shown, PAYLOAD_PREVIEW), "  ")]
+        out += [f"Действия с этим файлом ({CLAIM}):", indent(render_events(shown, PAYLOAD_PREVIEW), "  ")]
         if more:
             out.append(f"Показаны первые {len(shown)}.")
     elif more:
@@ -239,7 +184,7 @@ def render_error(ctx: dict, events: list[dict] | None, more: bool = False) -> st
         if not ctx["events_recorded"]:
             out += _section("Действия агента", None)
         elif events is not None:
-            out += ["", "Все действия попытки:", indent(render_events(events), "  ")]
+            out += ["", f"Все действия попытки ({CLAIM}):", indent(render_events(events), "  ")]
         else:
             out += _file_actions(ctx, more)
     if commit:
@@ -278,13 +223,13 @@ async def _history(client: ApiClient, args: argparse.Namespace) -> int:
     text = render_history(r["items"])
     if r["next_cursor"]:
         text += f"\n\nДальше: {_next_page(args, r['next_cursor'])}"
-    _show(args, r, text)
+    emit(args, r, text)
     return 0
 
 
 async def _commit_show(client: ApiClient, args: argparse.Namespace) -> int:
     r = await client.call(p.COMMIT_GET, sha=args.sha.lower())
-    _show(args, r, render_commit(r))
+    emit(args, r, render_commit(r))
     return 0
 
 
@@ -307,10 +252,10 @@ async def _errors_show(client: ApiClient, args: argparse.Namespace) -> int:
         r["events"] = events
     elif r["introduced_by"] and r["error"]["file"] and not args.json:
         seen = r["file_events"][-1]["seq"] + 1 if r["file_events"] else 0
-        rest = await client.call(p.ATTEMPT_EVENTS, attempt_id=r["introduced_by"]["id"], file=r["error"]["file"],
+        rest = await client.call(p.ATTEMPT_EVENTS, attempt_id=r["introduced_by"]["id"], file=r["error"]["origin_file"] or r["error"]["file"],
                                  from_seq=seen, limit=1)
         more = bool(rest["events"])
-    _show(args, r, render_error(r, events, more))
+    emit(args, r, render_error(r, events, more))
     return 0
 
 

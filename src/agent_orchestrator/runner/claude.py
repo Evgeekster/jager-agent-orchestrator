@@ -9,7 +9,8 @@ import shutil
 from collections import deque
 from pathlib import Path
 
-from agent_orchestrator.models import Config, LogStream, Role
+from agent_orchestrator.history import EventParser, service_note
+from agent_orchestrator.models import AttemptEventIn, Config, LogStream, Role
 from agent_orchestrator.runner.base import EventCallback, LineCallback, RunRequest, RunResult
 from agent_orchestrator.runner.lines import CUT_MARK, read_lines
 from agent_orchestrator.security.redact import Redactor
@@ -188,7 +189,6 @@ class ClaudeCodeRunner:
     async def run(
         self, request: RunRequest, on_line: LineCallback, on_event: EventCallback | None = None
     ) -> RunResult:
-        # on_event is accepted but not called yet: the event parser arrives with the history stream
         claude = await asyncio.to_thread(find_claude, self._config.claude_bin)
         if claude is None:
             return RunResult(exit_code=None, error=f"не найден claude: {self._config.claude_bin}")
@@ -204,7 +204,7 @@ class ClaudeCodeRunner:
         except SandboxError as e:
             return RunResult(exit_code=None, error=str(e))
         proc = process.proc
-        parser = StreamParser()
+        parser, actions = StreamParser(), EventParser()
         stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL)
 
         async def feed_stdin() -> None:
@@ -217,17 +217,24 @@ class ClaudeCodeRunner:
 
         async def pump(stream: asyncio.StreamReader, kind: LogStream) -> None:
             hide = self._redactor.line_filter()
+            events: list[AttemptEventIn]
             async for raw, cut in read_lines(stream, MAX_LINE):  # redacted before anything cuts, parses or keeps it
+                events = []
                 if kind is LogStream.stdout and cut:
                     parser.skipped()
                     text = f"строка вывода claude длиннее {MAX_LINE // 2**20} МБ пропущена"
+                    events = [service_note(text)]
                 elif kind is LogStream.stdout:
                     line = self._redactor.redact_line(raw)
                     parser.feed(line)
+                    events = actions.feed(line)
                     text = render_line(line)
                 else:
                     text = hide(raw) + (CUT_MARK if cut else "")
                     stderr_tail.append(text)
+                if on_event is not None:
+                    for event in events:
+                        await on_event(event)
                 if text is not None:
                     await on_line(kind, text)
 
@@ -250,6 +257,7 @@ class ClaudeCodeRunner:
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await process.terminate(self._grace)
+                await asyncio.wait({work}, timeout=5)  # the end of its output
             raise
         finally:
             work.cancel()

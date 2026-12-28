@@ -24,6 +24,7 @@ _V2_TO_V3 = (
     "ALTER TABLE attempts ADD COLUMN input_finding_ids TEXT",
     "ALTER TABLE attempts ADD COLUMN error TEXT",
     "ALTER TABLE findings ADD COLUMN category TEXT",
+    "ALTER TABLE findings ADD COLUMN origin_file TEXT",
     """CREATE TABLE commits (
         attempt_id INTEGER PRIMARY KEY REFERENCES attempts(id),
         sha TEXT NOT NULL,

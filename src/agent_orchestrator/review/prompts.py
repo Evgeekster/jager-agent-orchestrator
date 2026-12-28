@@ -48,9 +48,14 @@ def _location(f: Finding) -> str:
     return f" ({f.file}:{f.line})" if f.line else f" ({f.file})"
 
 
+def dev_findings(findings: list[Finding]) -> list[Finding]:
+    """The ones a DEV attempt is told to fix."""
+    return [f for f in findings if f.status is FindingStatus.open and f.severity.blocking]
+
+
 def build_dev_prompt(task: Task, open_findings: list[Finding]) -> str:
     parts = [task_block(task)]
-    blocking = [f for f in open_findings if f.status is FindingStatus.open and f.severity.blocking]
+    blocking = dev_findings(open_findings)
     if blocking:
         lines = [f"- [{f.severity.value}] {f.title}{_location(f)}: {f.scenario}" for f in blocking]
         parts.append("## Review findings\nFix these before anything else:\n" + "\n".join(lines) + "\n")

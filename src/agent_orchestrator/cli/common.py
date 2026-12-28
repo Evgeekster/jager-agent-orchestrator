@@ -5,35 +5,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import unicodedata
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agent_orchestrator.api.client import ApiClient, ProtocolMismatch
 from agent_orchestrator.launcher import ensure_running
 from agent_orchestrator.paths import Paths
+from agent_orchestrator.textsafe import plain
 
 
 class CliError(Exception):
     """User-facing failure; printed to stderr, exit code 1."""
-
-
-class _Visible(dict):
-    """str.translate table: controls, invisible and reordering characters become `<U+XXXX>`, the rest stays."""
-
-    def __missing__(self, code: int) -> str:
-        char = chr(code)
-        hidden = char not in "\t\n" and unicodedata.category(char) in ("Cc", "Cf", "Cs", "Zl", "Zp")
-        self[code] = f"<U+{code:04X}>" if hidden else char
-        return self[code]
-
-
-_VISIBLE = _Visible()
-
-
-def plain(text: str) -> str:
-    """Agent-made text that can neither drive the terminal nor hide or reorder a part of itself."""
-    return text.translate(_VISIBLE)
 
 
 def one_line(value: Any) -> str:

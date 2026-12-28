@@ -295,6 +295,7 @@ class ErrorReport(BaseModel):
     task_id: int
     task_title: str
     category: str | None = None
+    origin_file: str | None = None  # the file's name in introduced_commit, when it was renamed since
 
 
 class AttemptDetail(Attempt):

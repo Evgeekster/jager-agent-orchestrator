@@ -166,6 +166,46 @@ def run_write():
     return 0
 
 
+def run_say():
+    """FAKE_CLAUDE_PAD filler characters, then FAKE_CLAUDE_CONTENT: in the text, a tool call, stderr and the result."""
+    t = Templates()
+    emit_preamble(t)
+    said = "x" * int(os.environ.get("FAKE_CLAUDE_PAD", "0")) + os.environ.get("FAKE_CLAUDE_CONTENT", "")
+    Path("fake_change.txt").write_text("change\n")
+    emit(assistant_text(t, said))
+    tool_call(t, "Write", {"file_path": "fake_change.txt", "content": said})
+    sys.stderr.write(said + "\n")
+    emit_result(t, said)
+    return 0
+
+
+def run_rename():
+    """Give the file of the "edit" scenario another name, content untouched."""
+    t = Templates()
+    emit_preamble(t)
+    os.rename("fake_change.txt", "renamed.txt")
+    tool_call(t, "Bash", {"command": "mv fake_change.txt renamed.txt"})
+    emit_result(t, "Renamed.")
+    return 0
+
+
+def run_delete():
+    """Delete the file named by FAKE_CLAUDE_CONTENT."""
+    t = Templates()
+    emit_preamble(t)
+    os.unlink(os.environ["FAKE_CLAUDE_CONTENT"])
+    emit_result(t, "Deleted.")
+    return 0
+
+
+def run_tool_crash():
+    """Die right after an action."""
+    t = Templates()
+    emit_preamble(t)
+    tool_call(t, "Edit", {"file_path": "fake_change.txt", "new_string": "last words"})
+    return 1
+
+
 def run_slow():
     t = Templates()
     emit_preamble(t)
@@ -250,6 +290,10 @@ def run(scenario, state_dir=None):
         return run_switch_branch()
     if scenario == "set_base":
         return run_set_base()
+    if scenario in ("say", "rename", "delete", "tool_crash"):
+        return globals()[f"run_{scenario}"]()
+    if scenario == "findings_renamed":
+        return run_ok(structured={"findings": [dict(FINDING_HIGH, file="renamed.txt", title="Still unhandled")]})
     if scenario == "write":
         return run_write()
     if scenario == "leave_child":
