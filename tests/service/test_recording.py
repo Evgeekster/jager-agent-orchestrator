@@ -69,7 +69,7 @@ async def test_two_rounds_leave_prompts_inputs_commits_and_actions(service, git_
     assert [(f.path, f.added, f.deleted) for c in commits for f in c.files] == [("fake_change.txt", 1, 0)] * 2
     for c in commits:
         assert c.agent_name == "dev-1" and c.subject == git_out(clone, "log", "-1", "--format=%s", c.sha)
-        assert service.db.find_commits(c.sha)[0].diff.strip() == git_out(clone, "diff", c.parent, c.sha).strip()
+        assert service.db.find_commits(c.sha)[0].diff.strip() == git_out(clone, "diff", "--full-index", c.parent, c.sha).strip()
     for a in (one, two):
         assert [(e.kind, e.file) for e in service.db.read_events(a.id, 0, 100, file="fake_change.txt")] == [
             ("tool_use", "fake_change.txt"), ("tool_result", "fake_change.txt")]
